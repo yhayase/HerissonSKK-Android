@@ -1,0 +1,107 @@
+package se.haya.skk
+
+import android.app.Activity
+import android.graphics.Matrix
+import android.graphics.Rect
+import android.graphics.RectF
+import android.os.Binder
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.CursorAnchorInfo
+import android.widget.EditText
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import se.haya.skk.input.EditorSession
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [26, 35])
+class TouchCandidateOverlayTest {
+    @Test fun `候補窓は切り欠きを避け文字面上端に接し入力先へのフォーカスを維持する`() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup()
+        val field = EditText(activity.get())
+        activity.get().setContentView(field)
+        field.requestFocus()
+        val rows = CandidateStatusView(activity.get()).apply { reserveTouchViewport = true }
+        val overlay = TouchCandidateOverlay(activity.get(), rows)
+        val area = TouchCandidateOverlay.availableAboveKeys(Rect(34, 22, 450, 600), 12, 460, 480)
+        val active = CandidateStatusPresentation("", menuItems = listOf(CandidateMenuItem(' ', "候補",
+            annotation = "注釈", target = CandidateTapTarget(1, 1, 0, "候補", 0))))
+        try {
+            assertEquals(Rect(34, 22, 450, 460), area)
+            overlay.show(field, area, CandidateStatusPresentation(""), null, null)
+            assertNull(rows.parent)
+
+            rows.show(active)
+            overlay.show(field, area, active, EditorSession.TouchComposition("こうほ", 3), null)
+            val params = rows.layoutParams as WindowManager.LayoutParams
+            assertEquals(34, params.x)
+            assertEquals(416, params.width)
+            assertEquals(460, params.y + params.height)
+            assertTrue(params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0)
+            assertTrue(params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL != 0)
+            assertFalse(params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE != 0)
+            assertTrue(field.hasFocus())
+
+            assertTrue(descendants(rows).single { it.isLongClickable }.performLongClick())
+            val annotation = requireNotNull(rows.annotationPopup)
+            assertTrue(annotation.isShowing)
+            assertEquals(field.windowToken, (annotation.content.rootView.layoutParams as WindowManager.LayoutParams).token)
+            annotation.dismiss()
+
+            overlay.show(field, area, active, EditorSession.TouchComposition("こうほ", 3), anchor(120f))
+            assertTrue(rows.layoutParams === params)
+            overlay.show(field, area, CandidateStatusPresentation(""), null, null)
+            assertNull(rows.parent)
+            assertTrue(field.hasFocus())
+        } finally {
+            overlay.dismiss()
+            activity.destroy()
+        }
+        val previewFlags = TouchCandidateOverlay.layoutParams(area, Binder(), touchable = false).flags
+        assertTrue(previewFlags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE != 0)
+    }
+
+    @Test fun `候補に隠れる文字やカーソルと座標不明時に読みを添える`() {
+        val rows = Rect(0, 300, 500, 370)
+        assertTrue(TouchCandidateOverlay.needsPreview(null, rows))
+        assertTrue(TouchCandidateOverlay.needsPreview(anchor(120f, invisible = true), rows))
+        assertTrue(TouchCandidateOverlay.needsPreview(anchor(290f, offset = 20f), rows))
+        assertTrue(TouchCandidateOverlay.needsPreview(anchor(180f, character = RectF(10f, 316f, 20f, 332f)), rows))
+        assertTrue(TouchCandidateOverlay.needsPreview(anchor(120f), rows))
+        assertFalse(TouchCandidateOverlay.needsPreview(anchor(120f, character = RectF(10f, 120f, 20f, 140f)), rows))
+    }
+
+    @Test fun `未確定文字をカーソル付近で書記素境界と表示幅に収める`() {
+        val family = "👨‍👩‍👧‍👦"
+        val tiny = EditorSession.TouchComposition("左${family}右", 1 + family.length)
+        assertEquals("左${family}│右", TouchCandidateOverlay.previewText(tiny) { true })
+        assertEquals("左${family}右", TouchCandidateOverlay.previewText(tiny.copy(cursor = 2)) { true })
+        val wide = EditorSession.TouchComposition("前".repeat(40) + family + "後".repeat(40), 40 + family.length)
+        assertEquals("…${family}│後…", TouchCandidateOverlay.previewText(wide) { it.length <= family.length + 4 })
+        assertEquals("", TouchCandidateOverlay.previewText(tiny) { false })
+        val firstTooLong = EditorSession.TouchComposition("a" + "\u0301".repeat(4096), 4097)
+        assertEquals("", TouchCandidateOverlay.previewText(firstTooLong) { true })
+    }
+
+    private fun descendants(view: View): List<View> = listOf(view) +
+        if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
+
+    private fun anchor(top: Float, invisible: Boolean = false, offset: Float = 0f,
+                       character: RectF? = null): CursorAnchorInfo = CursorAnchorInfo.Builder()
+        .setSelectionRange(1, 1)
+        .setComposingText(0, "候")
+        .setMatrix(Matrix().apply { setTranslate(0f, offset) })
+        .setInsertionMarkerLocation(20f, top, top + 10f, top + 20f,
+            if (invisible) CursorAnchorInfo.FLAG_HAS_INVISIBLE_REGION else CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION)
+        .apply { character?.let { addCharacterBounds(0, it.left, it.top, it.right, it.bottom,
+            CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION) } }
+        .build()
+}

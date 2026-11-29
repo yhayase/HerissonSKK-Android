@@ -358,6 +358,7 @@ class EditorSession(
         editPort.close()
         connectionEpoch++
         connection = newConnection
+        clearTouchComposition()
         synchronized(externalSelections) { externalSelections.clear() }
         queuedExternalCommands.clear()
         expectedSelections.clear()
@@ -408,6 +409,29 @@ class EditorSession(
             else view.candidate?.committedText ?: view.composing.orEmpty()
     val hasComposition: Boolean
         get() = displayedComposition.isNotEmpty() || engine.state.phase != InputPhase.IDLE || view.registration != null
+
+    data class TouchComposition(val text: String, val cursor: Int?)
+
+    private var previewComposition: TouchComposition? = null
+    val touchComposition: TouchComposition?
+        get() = previewComposition.takeIf {
+            active && !failed && !protectedInput && !externalPending && hasEditorComposition &&
+                touchCandidatePresentation && view.registration == null
+        }
+
+    fun clearTouchComposition() {
+        previewComposition = null
+    }
+
+    /** 構成変更で照合済みの本文と選択位置を、現在の接続の表示へ引き継ぎます。 */
+    fun restoreTouchCompositionAfterConfiguration() {
+        val checkpoint = configurationCheckpoint() ?: return
+        if (!touchCandidatePresentation || view.registration != null || externalPending) return
+        val cursor = (checkpoint.selectionStart - checkpoint.composingStart).takeIf {
+            checkpoint.selectionStart == checkpoint.selectionEnd && it in 0..checkpoint.composingText.length
+        }
+        previewComposition = TouchComposition(checkpoint.composingText, cursor)
+    }
 
     /** 遅延した座標通知を現在の入力接続・セッションへ結び付けるための期待値です。 */
     val expectedCursorSelection: Pair<Int, Int>
@@ -924,6 +948,7 @@ class EditorSession(
 
     private fun applyResult(result: BasicSkkResult): Boolean {
         if (!result.handled) return false
+        clearTouchComposition()
         cachedConfigurationCheckpoint = null
         publishEditState(invalidate = true)
         view = result.view
@@ -947,8 +972,14 @@ class EditorSession(
                 lastEditorMarkerLength = prefix.length
                 if (text.isEmpty()) {
                     connection.finishComposingText()
-                } else if (!placeInternalCursor(text)) {
-                    return fail()
+                } else {
+                    val requested = if (view.candidate != null) text.length else
+                        view.cursor?.plus(lastEditorMarkerLength) ?: text.length
+                    if (!placeInternalCursor(text, requested)) return fail()
+                    if (touchCandidatePresentation && !protectedInput && view.registration == null) {
+                        val cursor = requested.takeIf { it == text.length || composingStart >= 0 }
+                        previewComposition = TouchComposition(text, cursor)
+                    }
                 }
             }
         } finally {
@@ -1119,6 +1150,7 @@ class EditorSession(
         if (invalidateQueuedInput) invalidateDictionaryRead()
         if (!active) return
         cachedConfigurationCheckpoint = null
+        clearTouchComposition()
         publishEditState(invalidate = true)
         val finish = hasEditorComposition || composingStart >= 0
         val markerRemoved = removeCompositionMarker()
@@ -1177,9 +1209,7 @@ class EditorSession(
         editPort.close()
     }
 
-    private fun placeInternalCursor(text: String): Boolean {
-        val requested = if (view.candidate != null) text.length else
-            view.cursor?.plus(lastEditorMarkerLength) ?: text.length
+    private fun placeInternalCursor(text: String, requested: Int): Boolean {
         if (requested !in 0..text.length) return false
         if (requested == text.length || composingStart < 0 || composingEnd < composingStart) return true
         val absolute = composingStart + requested

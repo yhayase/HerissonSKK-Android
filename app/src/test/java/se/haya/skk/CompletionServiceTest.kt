@@ -37,7 +37,6 @@ class CompletionServiceTest {
     @Test fun `動的補完設定は入力欄ごとに固定し保護欄では候補表示を隠す`() {
         val context = RuntimeEnvironment.getApplication()
         val preferences = context.getSharedPreferences("settings", 0)
-        // Robolectric の IME ウィンドウにはトークンがないため、本文表示は TextView を直接更新します。
         preferences.edit().clear().putBoolean("show_status", false)
             .putBoolean("dynamic_completion", false).commit()
         val databaseName = "completion-service-${System.nanoTime()}.db"
@@ -60,8 +59,14 @@ class CompletionServiceTest {
         val activityController = Robolectric.buildActivity(android.app.Activity::class.java).setup()
         val inputView = service.onCreateInputView()
         activityController.get().setContentView(inputView)
-        val status = inputView.findViewById<TextView>(R.id.input_status)
-        val candidateSurface = inputView.findViewById<View>(R.id.candidate_status_container)
+        val candidateSurface = ReflectionHelpers.getField<CandidateStatusView>(service, "candidateStatusView")
+        val overlay = ReflectionHelpers.getField<TouchCandidateOverlay>(service, "touchCandidateOverlay")
+        val status = ReflectionHelpers.getField<TextView>(overlay, "status")
+        // 入力ビューを実際の Activity 窓へ接続し、その窓を親とする候補表示を検証します。
+        inputView.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.AT_MOST))
+        inputView.layout(0, 320, 320, 320 + inputView.measuredHeight)
+        service.onWindowShown()
 
         try {
             attach(service, Connection())
@@ -69,8 +74,8 @@ class CompletionServiceTest {
             ReflectionHelpers.setField(service, "mInputEditorInfo", firstInfo)
             service.onStartInput(firstInfo, false)
             assertTrue(service.onShowInputRequested(0, false))
-            // タッチ入力では候補が空でも固定の候補領域を確保します。
-            assertEquals(View.VISIBLE, candidateSurface.visibility)
+            assertNull(candidateSurface.parent)
+            assertNull(status.rootView.parent)
             preferences.edit().putBoolean("dynamic_completion", true).commit()
             val oldSession = session(service)
             // 画面予測とは別の、物理キーボード用動的補完の設定を検証します。
@@ -88,12 +93,18 @@ class CompletionServiceTest {
             updateStatus(service)
             assertEquals("ほん", newSession.view.completion?.suffix)
             assertTrue(status.text.contains("補完候補: に【ほん】"))
+            assertNotNull(status.rootView.parent)
             assertTrue(status.text.contains("Right: 受諾 / Tab: 通常補完"))
             val styled = status.text as Spanned
             val suffixStart = styled.indexOf("ほん")
             assertTrue(suffixStart >= 0)
             assertTrue(styled.getSpans(suffixStart, suffixStart + 2, StyleSpan::class.java)
                 .any { it.style == Typeface.BOLD_ITALIC })
+
+            newSession.setTouchCandidatePresentation(true)
+            newSession.handle(BasicSkkAction.Text("hon "))
+            updateStatus(service)
+            assertNotNull(candidateSurface.parent)
 
             preferences.edit().putBoolean("show_status", true).commit()
             attach(service, Connection())
@@ -103,8 +114,8 @@ class CompletionServiceTest {
             service.onStartInput(passwordInfo, false)
             assertTrue(session(service).protectedInput)
             assertEquals("", status.text.toString())
-            // 保護欄では内容を消去し、候補領域の高さは維持します。
-            assertEquals(View.VISIBLE, candidateSurface.visibility)
+            assertNull(status.rootView.parent)
+            assertNull(candidateSurface.parent)
             assertTrue(service.onShowInputRequested(0, false))
         } finally {
             // サービス管理外で作った入力ビューを先に外してから、サービスを破棄します。

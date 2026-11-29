@@ -16,7 +16,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import se.haya.skk.input.KeyboardColors
 
-/** 入力接続を維持したまま、文字キーより上の入力先を覆う登録専用の子窓です。 */
+/** 入力接続を維持したまま、キーボードの上端より上の入力先を覆う登録専用の子窓です。 */
 internal class TouchRegistrationModal(context: Context, onCandidate: (CandidateTapTarget) -> Unit) {
     private val windows = context.getSystemService(WindowManager::class.java)
     val content = CandidateStatusView(context).apply {
@@ -54,11 +54,10 @@ internal class TouchRegistrationModal(context: Context, onCandidate: (CandidateT
         footer.setPadding(dp(16), dp(8), dp(16), dp(8))
     }
 
-    fun show(parent: View, candidateStrip: View, presentation: CandidateStatusPresentation, mode: String) {
+    fun show(parent: View, keyboardAnchor: View, presentation: CandidateStatusPresentation, mode: String) {
         val token = parent.windowToken ?: return
-        val location = IntArray(2).also(candidateStrip::getLocationOnScreen)
-        // 候補の予約高はそのまま保ち、その下端までを覆って文字キーへ操作欄を寄せます。
-        val box = bounds(viewport(parent), location[1] + candidateStrip.height)
+        val location = IntArray(2).also(keyboardAnchor::getLocationOnScreen)
+        val box = bounds(viewport(parent), location[1])
         if (box.isEmpty) { dismiss(); return }
         configureAvailableHeight(box.height())
         content.show(presentation)
@@ -79,6 +78,7 @@ internal class TouchRegistrationModal(context: Context, onCandidate: (CandidateT
             if (isShowing) windows.updateViewLayout(root, params) else windows.addView(root, params)
             attachedBox = Rect(box)
             attachedToken = token
+            content.annotationWindowParent = parent
         } catch (_: WindowManager.BadTokenException) { dismiss() }
     }
 
@@ -96,6 +96,7 @@ internal class TouchRegistrationModal(context: Context, onCandidate: (CandidateT
 
     fun dismiss() {
         content.closeDetail()
+        content.annotationWindowParent = null
         val wasShowing = isShowing
         attachedBox = null
         attachedToken = null
@@ -105,7 +106,7 @@ internal class TouchRegistrationModal(context: Context, onCandidate: (CandidateT
     private fun dp(value: Int) = (value * root.resources.displayMetrics.density).toInt()
 
     companion object {
-        private fun viewport(parent: View): Rect {
+        internal fun viewport(parent: View): Rect {
             val metrics = DisplayMetrics().apply { setTo(parent.resources.displayMetrics) }
             @Suppress("DEPRECATION")
             parent.display?.getRealMetrics(metrics)

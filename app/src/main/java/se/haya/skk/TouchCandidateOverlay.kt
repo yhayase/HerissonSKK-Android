@@ -1,0 +1,233 @@
+package se.haya.skk
+
+import android.content.Context
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.RectF
+import android.os.Build
+import android.os.IBinder
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inputmethod.CursorAnchorInfo
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import com.ibm.icu.text.BreakIterator
+import com.ibm.icu.util.ULocale
+import se.haya.skk.input.EditorSession
+import se.haya.skk.input.KeyboardColors
+
+/** 入力先の予約領域を広げず、文字面の上端に候補を表示します。 */
+internal class TouchCandidateOverlay(context: Context, private val rows: CandidateStatusView) {
+    private val windows = context.getSystemService(WindowManager::class.java)
+    private val statusDensity = context.resources.displayMetrics.density
+    private val status = TextView(context).apply {
+        id = R.id.input_status
+        textSize = 18f
+        setPadding(dp(16), dp(4), dp(16), dp(4))
+    }
+    private val statusScroll = ScrollView(context).apply {
+        isFocusable = false
+        addView(status)
+    }
+    private val preview = TextView(context).apply {
+        id = R.id.candidate_composition_preview
+        textSize = 16f
+        maxLines = 1
+        setTextIsSelectable(false)
+        isFocusable = false
+        isClickable = false
+        setPadding(dp(16), dp(4), dp(16), dp(4))
+    }
+    private val supplementary = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        isFocusable = false
+        addView(statusScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0))
+        addView(preview, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0))
+    }
+    private data class Attachment(val box: Rect, val token: IBinder, val touchable: Boolean)
+    private val attachments = mutableMapOf<View, Attachment>()
+
+    fun available(parent: View, keyAnchor: View): Rect {
+        val viewport = TouchRegistrationModal.viewport(parent)
+        val location = IntArray(2).also(keyAnchor::getLocationOnScreen)
+        return availableAboveKeys(viewport, location[0], location[1], keyAnchor.width)
+    }
+
+    fun show(parent: View, area: Rect, presentation: CandidateStatusPresentation,
+             source: EditorSession.TouchComposition?, cursor: CursorAnchorInfo?) {
+        val token = parent.windowToken
+        if (token == null || area.isEmpty) return dismiss()
+
+        val width = area.width()
+        val widthSpec = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY)
+        var above = area.bottom
+        if (presentation.menuItems.isNotEmpty()) {
+            rows.measure(widthSpec, View.MeasureSpec.makeMeasureSpec(area.height(), View.MeasureSpec.AT_MOST))
+            val box = Rect(area.left, above - rows.measuredHeight, area.right, above)
+            if (attach(rows, token, box, touchable = true)) {
+                rows.annotationWindowParent = parent
+                above = box.top
+                val colors = KeyboardColors.resolve(parent.context)
+                preview.setTextColor(colors.text)
+                preview.setBackgroundColor(colors.functionBackground)
+                preview.text = source?.takeIf { needsPreview(cursor, box) }?.let {
+                    previewText(it) { text ->
+                        preview.paint.measureText(text) <= width - preview.paddingLeft - preview.paddingRight
+                    }
+                }.orEmpty()
+            } else preview.text = ""
+        } else {
+            remove(rows)
+            preview.text = ""
+        }
+
+        val remaining = above - area.top
+        val previewMinimum = preview.lineHeight + preview.paddingTop + preview.paddingBottom
+        val statusMinimum = if (presentation.text.isEmpty()) 0 else status.lineHeight + status.paddingTop + status.paddingBottom
+        val previewHeight = if (preview.text.isEmpty() || previewMinimum > remaining - statusMinimum) 0
+            else measuredHeight(preview, widthSpec, remaining - statusMinimum)
+        if (previewHeight == 0) preview.text = ""
+        preview.layoutParams.height = previewHeight
+        status.text = presentation.text
+        val statusHeight = if (status.text.isEmpty()) 0 else {
+            val colors = KeyboardColors.resolve(parent.context)
+            status.setTextColor(colors.text)
+            status.setBackgroundColor(colors.panelBackground)
+            measuredHeight(statusScroll, widthSpec, minOf(remaining - previewHeight, dp(96)))
+        }
+        statusScroll.layoutParams.height = statusHeight
+        val supplementaryHeight = previewHeight + statusHeight
+        if (supplementaryHeight > 0) {
+            supplementary.requestLayout()
+            attach(supplementary, token, Rect(area.left, above - supplementaryHeight, area.right, above),
+                touchable = statusHeight > 0)
+        } else remove(supplementary)
+    }
+
+    fun dismiss() {
+        preview.text = ""
+        status.text = ""
+        remove(supplementary)
+        remove(rows)
+    }
+
+    private fun measuredHeight(view: View, widthSpec: Int, limit: Int): Int {
+        if (limit <= 0) return 0
+        view.measure(widthSpec, View.MeasureSpec.makeMeasureSpec(limit, View.MeasureSpec.AT_MOST))
+        return view.measuredHeight
+    }
+
+    private fun attach(view: View, token: IBinder, box: Rect, touchable: Boolean): Boolean {
+        if (box.isEmpty) {
+            remove(view)
+            return false
+        }
+        val next = Attachment(box, token, touchable)
+        val previous = attachments[view]
+        if (previous == next) return true
+        if (previous != null && (previous.token != token ||
+                Build.VERSION.SDK_INT == 26 && (previous.box.left != box.left || previous.box.top != box.top))) {
+            remove(view)
+        }
+        val params = layoutParams(box, token, touchable)
+        return try {
+            if (view in attachments) windows.updateViewLayout(view, params)
+            else windows.addView(view, params)
+            attachments[view] = next
+            true
+        } catch (_: WindowManager.BadTokenException) {
+            remove(view)
+            false
+        }
+    }
+
+    private fun remove(view: View) {
+        if (view === rows) rows.annotationWindowParent = null
+        if (attachments.remove(view) != null) windows.removeViewImmediate(view)
+    }
+
+    private fun dp(value: Int) = (value * statusDensity).toInt()
+
+    companion object {
+        private val lineBreaks = Regex("[\\r\\n\\u0085\\u2028\\u2029]")
+        private const val MAX_PREVIEW_UTF16 = 96
+        private const val PREVIEW_CLUSTERS_PER_SIDE = 10
+
+        internal fun layoutParams(box: Rect, token: IBinder, touchable: Boolean): WindowManager.LayoutParams =
+            TouchRegistrationModal.layoutParams(box, token).apply {
+                flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    (if (touchable) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+                title = "SKK 候補"
+            }
+
+        internal fun availableAboveKeys(viewport: Rect, keyLeft: Int, keyTop: Int, keyWidth: Int): Rect {
+            if (viewport.isEmpty || keyWidth <= 0) return Rect()
+            return Rect(maxOf(viewport.left, keyLeft), viewport.top,
+                minOf(viewport.right, keyLeft + keyWidth), minOf(keyTop, viewport.bottom))
+        }
+
+        internal fun needsPreview(info: CursorAnchorInfo?, rows: Rect): Boolean {
+            if (info == null || info.selectionStart != info.selectionEnd || info.selectionStart < 0) return true
+            fun isVisible(flags: Int): Boolean = flags and CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION != 0 &&
+                flags and CursorAnchorInfo.FLAG_HAS_INVISIBLE_REGION == 0
+            if (!isVisible(info.insertionMarkerFlags)) return true
+            val start = info.composingTextStart
+            val length = info.composingText?.length ?: return true
+            if (start < 0 || length !in 1..CandidateTextBounds.NORMAL_SCAN_UTF16 ||
+                start > Int.MAX_VALUE - length || info.selectionStart !in start..start + length) return true
+            val matrix = info.matrix
+            fun isUsable(rect: RectF): Boolean {
+                matrix.mapRect(rect)
+                return rect.left.isFinite() && rect.right.isFinite() && rect.top.isFinite() &&
+                    rect.bottom.isFinite() && rect.bottom > rect.top
+            }
+            fun overlaps(rect: RectF): Boolean = rect.right >= rows.left && rect.left < rows.right &&
+                rect.bottom > rows.top && rect.top < rows.bottom
+            val caret = RectF(info.insertionMarkerHorizontal, info.insertionMarkerTop,
+                info.insertionMarkerHorizontal, info.insertionMarkerBottom)
+            if (!isUsable(caret) || overlaps(caret)) return true
+            for (index in start until start + length) {
+                val bounds = info.getCharacterBounds(index) ?: return true
+                if (!isVisible(info.getCharacterBoundsFlags(index)) || !isUsable(bounds) || overlaps(bounds)) return true
+            }
+            return false
+        }
+
+        internal fun previewText(source: EditorSession.TouchComposition, fits: (String) -> Boolean): String {
+            val original = source.text
+            val sample = if (original.length <= CandidateTextBounds.NORMAL_SCAN_UTF16) original else {
+                val prefix = CandidateTextBounds.preview(original, PREVIEW_CLUSTERS_PER_SIDE).text
+                if (prefix == CandidateTextBounds.LONG_GRAPHEME_PLACEHOLDER) return ""
+                prefix
+            }
+            val iterator = BreakIterator.getCharacterInstance(ULocale.ROOT).apply { setText(sample) }
+            val cursor = source.cursor?.takeIf {
+                it in 0..sample.length && (it < sample.length || sample.length == original.length) &&
+                    iterator.isBoundary(it)
+            }
+            val center = cursor ?: 0
+            var start = center
+            var end = center
+            fun display(left: Int, right: Int): String = buildString {
+                if (left > 0) append('…')
+                val caret = cursor ?: left
+                append(original, left, caret)
+                if (cursor != null) append('│')
+                append(original, caret, right)
+                if (right < original.length) append('…')
+            }.replace(lineBreaks, " ")
+            repeat(PREVIEW_CLUSTERS_PER_SIDE) {
+                val previous = if (start > 0) iterator.preceding(start) else BreakIterator.DONE
+                if (previous != BreakIterator.DONE && end - previous <= MAX_PREVIEW_UTF16 &&
+                    fits(display(previous, end))) start = previous
+                val next = if (end < sample.length) iterator.following(end) else BreakIterator.DONE
+                if (next != BreakIterator.DONE && next - start <= MAX_PREVIEW_UTF16 &&
+                    fits(display(start, next))) end = next
+            }
+            return if (start < end) display(start, end) else ""
+        }
+    }
+}

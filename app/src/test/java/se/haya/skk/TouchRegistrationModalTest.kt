@@ -73,7 +73,7 @@ class TouchRegistrationModalTest {
             assertEquals(WindowManager.LayoutParams.TYPE_APPLICATION_ATTACHED_DIALOG, params.type)
             assertTrue(params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0)
             val location = IntArray(2).also(strip::getLocationOnScreen)
-            assertEquals(location[1] + strip.height, params.y + params.height)
+            assertEquals(location[1], params.y + params.height)
             assertTrue(modal.root.isClickable)
         }
     }
@@ -163,7 +163,7 @@ class TouchRegistrationModalTest {
             val viewport = PhysicalInputPopup.viewport(host)
             val hostLocation = IntArray(2).also(host::getLocationOnScreen)
             val bottom = viewport.top + 106 - hostLocation[1]
-            strip.layout(0, bottom - 96, 480, bottom)
+            strip.layout(0, bottom, 480, bottom + 96)
             val initial = RegistrationPresentation.from(session.view.registration!!, true)
             for (text in listOf("", "長い本文\n".repeat(80))) {
                 val value = initial.copy(titleReading = "長い読み".repeat(80), parentReading = "親の読み".repeat(80),

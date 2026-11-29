@@ -556,7 +556,7 @@ class TouchKeyboardViewTest {
         }
     }
 
-    @Test @Config(sdk = [35]) fun `10キーの最大高さは候補とOSボタン領域を除く高さに収まる`() {
+    @Test @Config(sdk = [35]) fun `10キーの最大高さはOSボタン領域を除く高さに収まる`() {
         val view = view().apply {
             configure(TouchKeyboardSettings(layout = ScreenKeyboardLayout.TEN_KEY, tenKeyHeightDp = 400))
         }
@@ -568,19 +568,40 @@ class TouchKeyboardViewTest {
         view.layout(0, 0, view.measuredWidth, view.measuredHeight)
         val area = view.getChildAt(1) as ViewGroup
         val keyboard = area.getChildAt(0)
-        assertEquals(300 - view.candidateStatusView.measuredHeight - reserve, keyboard.measuredHeight)
+        assertEquals(300 - reserve, keyboard.measuredHeight)
         assertEquals(reserve, view.paddingBottom)
         assertTrue(area.top + keyboard.bottom <= view.height - reserve)
         assertTrue(view.height <= 300)
     }
 
-    @Test fun `非表示候補の古い測定値は10キーの高さを減らさない`() {
+    @Test @Config(sdk = [35], qualifiers = "w600dp-h320dp-land")
+    fun `低い画面でも候補を入れる空きが入力先に残る`() {
+        val view = view().apply {
+            configure(TouchKeyboardSettings(layout = ScreenKeyboardLayout.TEN_KEY, tenKeyHeightDp = 400))
+        }
+        val metrics = view.resources.displayMetrics
+        view.measure(View.MeasureSpec.makeMeasureSpec(metrics.widthPixels, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(metrics.heightPixels, View.MeasureSpec.AT_MOST))
+        view.layout(0, 0, view.measuredWidth, view.measuredHeight)
+        val freeHeight = metrics.heightPixels - view.height
+        assertTrue(freeHeight >= view.candidateStatusView.touchOverlayHeight(view.width))
+        assertEquals(0, view.candidateAnchor.height)
+        assertEquals(0, view.characterArea.top)
+    }
+
+    @Test fun `候補の測定値があっても10キーの高さと上端は変わらない`() {
         val view = view().apply { configure(TouchKeyboardSettings(layout = ScreenKeyboardLayout.TEN_KEY)) }
         val width = View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY)
         val height = View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.AT_MOST)
         view.measure(width, height)
-        view.candidateStatusView.visibility = View.GONE
+        view.candidateStatusView.show(se.haya.skk.CandidateStatusPresentation("",
+            menuItems = listOf(se.haya.skk.CandidateMenuItem(' ', "候補"))))
+        view.candidateStatusView.measure(width, height)
+        assertTrue(view.candidateStatusView.measuredHeight > 0)
+        view.requestLayout()
         view.measure(width, height)
+        view.layout(0, 0, view.measuredWidth, view.measuredHeight)
+        assertEquals(view.characterArea.top, view.candidateAnchor.bottom)
         val keyboard = (view.getChildAt(1) as ViewGroup).getChildAt(0)
         assertEquals((256 * view.resources.displayMetrics.density).toInt(), keyboard.measuredHeight)
         assertEquals(keyboard.measuredHeight + view.paddingBottom, view.measuredHeight)
@@ -734,14 +755,14 @@ class TouchKeyboardViewTest {
                 assertEquals(expected, slider.progress)
                 assertTrue(descendants(panel).filterIsInstance<TextView>().any { it.text == "高さ $expected dp" })
                 assertEquals(expected, area.height)
-                assertEquals(keyboard.candidateStatusView.bottom, panel.top)
+                assertEquals(keyboard.candidateAnchor.bottom, panel.top)
                 assertTrue(panel.height >= 60)
                 assertTrue(panel.getChildAt(0).height > panel.height)
                 assertEquals(keyboard.height - keyboard.paddingBottom, area.bottom)
                 if (expected < 200) assertTrue(slider.onKeyDown(right.keyCode, right))
             }
 
-            measure(keyboard.candidateStatusView.height + keyboard.paddingBottom + 80)
+            measure(keyboard.paddingBottom + 80)
             assertEquals(40, panel.height)
             assertEquals(40, area.height)
         }
@@ -775,7 +796,7 @@ class TouchKeyboardViewTest {
             measureWideQwerty(keyboard, window)
             val area = keyboard.getChildAt(1)
             val expectedWidth = window * keyPercent / 100
-            assertEquals(window, keyboard.candidateStatusView.width)
+            assertEquals(window, keyboard.candidateAnchor.width)
             assertEquals(expectedWidth, area.width)
             assertEquals(window - expectedWidth, area.left)
             assertEquals((224 * scale).toInt(), area.height)
