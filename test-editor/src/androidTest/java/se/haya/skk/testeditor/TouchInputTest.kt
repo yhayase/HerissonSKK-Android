@@ -3,6 +3,8 @@ package se.haya.skk.testeditor
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Rect
 import android.os.SystemClock
+import android.view.KeyCharacterMap
+import android.widget.ScrollView
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.InputDevice
@@ -41,6 +43,248 @@ class TouchInputTest {
 
     @Before fun showTouchKeysWithHardwareKeyboard() {
         enableTouchKeysThroughSettings(instrumentation)
+    }
+
+    /** 実際の別アプリの座標配送と表示領域を、両配列・座標通知不可の入力先で確認します。 */
+    @Test fun candidateTransitionsPreserveHostTouchAndKeyboardGeometry() {
+        var diagnostics = "開始前"
+        try {
+            for (noAnchor in listOf(false, true)) {
+                for (tenKey in listOf(false, true)) {
+                    val intent = android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
+                        .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
+                        .putExtra(InputTestActivity.EXTRA_CONNECTION_MODE, if (noAnchor) "no_anchor" else "")
+                    ActivityScenario.launch<InputTestActivity>(intent).use { scenario ->
+                        val editor = scenario.editorStartingWith("複数行 A")
+                        requestKeyboard(editor)
+                        awaitKey("q")
+                        if (tenKey) tap("10キーへ切替")
+                        val firstKey = if (tenKey) "ABC" else "q"
+                        awaitKey(firstKey)
+                        device.waitForIdle()
+                        val initialKey = Rect().also(awaitKey(firstKey)::getBoundsInScreen)
+                        // ボタンの上余白ではなく、複数の文字キーを持つ最初の行の境界を測ります。
+                        var row: AccessibilityNodeInfo? = awaitKey(firstKey).parent
+                        val peer = if (tenKey) "か" else "w"
+                        while (row != null && accessibilityDescendants(checkNotNull(row)).none {
+                            it.text?.toString() == peer || it.contentDescription?.toString() == peer
+                        }) row = row?.parent
+                        val firstRow = checkNotNull(row) { "文字キー行を特定できません: $firstKey" }
+                        val region = Rect().also(firstRow::getBoundsInScreen)
+                        fun viewport(): Rect {
+                            val frame = Rect()
+                            scenario.onActivity { activity ->
+                                descendants(activity.window.decorView).filterIsInstance<ScrollView>().first()
+                                    .getGlobalVisibleRect(frame)
+                            }
+                            return frame
+                        }
+                        fun imeInsets(): String {
+                            var value = "API<30"
+                            if (android.os.Build.VERSION.SDK_INT >= 30) scenario.onActivity { activity ->
+                                val insets = activity.window.decorView.rootWindowInsets
+                                value = "${insets?.getInsets(android.view.WindowInsets.Type.ime())}/" +
+                                    "${insets?.isVisible(android.view.WindowInsets.Type.ime())}"
+                            }
+                            return value
+                        }
+                        val initialViewport = viewport()
+                        val hostFrame = Rect()
+                        scenario.onActivity { activity ->
+                            activity.window.decorView.getGlobalVisibleRect(hostFrame)
+                            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                                val insets = activity.window.decorView.rootWindowInsets
+                                val imeTop = activity.windowManager.currentWindowMetrics.bounds.bottom -
+                                    checkNotNull(insets).getInsets(android.view.WindowInsets.Type.ime()).bottom
+                                assertEquals("IMEのInsetsと文字キー領域の境界が一致しません", region.top, imeTop)
+                            }
+                        }
+                        val initialInsets = imeInsets()
+                        // 空の候補用ウィンドウが透明でもタッチを奪う退行を、ホストへの配送で検出します。
+                        val x = initialKey.centerX()
+                        val y = region.top - 1
+                        diagnostics = "noAnchor=$noAnchor tenKey=$tenKey display=${device.displayWidth}x${device.displayHeight} " +
+                            "key=$initialKey row=$region rowClass=${firstRow.className} viewport=$initialViewport " +
+                            "host=$hostFrame imeInsets=$initialInsets tap=($x,$y)"
+                        assertTrue("境界直上の座標が入力先ウィンドウ外です: $diagnostics", hostFrame.contains(x, y))
+                        var before = 0
+                        scenario.onActivity { before = it.receivedTouchDowns.size }
+                        assertTrue(device.click(x, y))
+                        awaitCondition("空候補領域の座標タップが入力先へ届きません: $diagnostics") {
+                            var delivered = false
+                            scenario.onActivity { activity ->
+                                delivered = activity.receivedTouchDowns.drop(before).any {
+                                    kotlin.math.abs(it.first - x) <= 1f && kotlin.math.abs(it.second - y) <= 1f
+                                }
+                            }
+                            if (!delivered) scenario.onActivity {
+                                diagnostics = diagnostics.substringBefore(" received=") + " received=${it.receivedTouchDowns}"
+                            }
+                            delivered
+                        }
+                        // ホストでのタップ位置に依存せず、同じ入力接続へ戻します。
+                        requestKeyboard(editor)
+                        instrumentation.waitForIdleSync()
+                        device.waitForIdle()
+                        awaitCondition("入力先のIME接続が準備できません: $diagnostics") {
+                            var ready = false
+                            instrumentation.runOnMainSync {
+                                ready = editor.hasFocus() && editor.isAttachedToWindow &&
+                                    editor.context.getSystemService(InputMethodManager::class.java).isActive(editor)
+                            }
+                            ready
+                        }
+                        fun stableGeometry() {
+                            device.waitForIdle()
+                            assertEquals("候補の遷移でキー座標が移動しました", initialKey,
+                                Rect().also(awaitKey(firstKey)::getBoundsInScreen))
+                            assertEquals("候補の遷移で入力先の表示領域が変わりました", initialViewport, viewport())
+                            assertEquals("候補の遷移でIMEのInsetsが変わりました", initialInsets, imeInsets())
+                        }
+                        fun candidatesAdjacent() {
+                            val container = awaitImeId("candidate_status_container")
+                            val frame = Rect().also(container::getBoundsInScreen)
+                            assertTrue("候補行がキーの直上にありません: $frame / $initialKey",
+                                kotlin.math.abs(frame.bottom - region.top) <= 1)
+                            assertTrue("候補が画面外です", frame.top >= 0 && frame.right <= device.displayWidth)
+                            if (!noAnchor) {
+                                scenario.onActivity {
+                                    val location = IntArray(2).also(editor::getLocationOnScreen)
+                                    val line = editor.layout.getLineForOffset(editor.selectionStart)
+                                    val caretX = location[0] + editor.totalPaddingLeft +
+                                        editor.layout.getPrimaryHorizontal(editor.selectionStart).toInt() - editor.scrollX
+                                    val caretY = location[1] + editor.totalPaddingTop +
+                                        editor.layout.getLineBaseline(line) - editor.scrollY
+                                    assertFalse("通常の入力先のカーソルを候補が覆っています", frame.contains(caretX, caretY))
+                                }
+                            }
+                            if (noAnchor) assertCompositionPreviewVisible(frame)
+                        }
+                        // 入力方式と独立した同じ読みを送り、候補UIの配列差だけを比較します。
+                        fun reading() {
+                            KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents("Ni".toCharArray())!!
+                                .forEach(instrumentation::sendKeySync)
+                            awaitText(editor, "に")
+                            awaitNode("日本", exact = false)
+                            stableGeometry()
+                            candidatesAdjacent()
+                        }
+                        reading()
+                        KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents("honn".toCharArray())!!
+                            .forEach(instrumentation::sendKeySync)
+                        awaitText(editor, "にほん")
+                        stableGeometry()
+                        candidatesAdjacent()
+                        val convert = if (tenKey || device.findObject(UiSelector().text("変換")).exists()) "変換" else "空白"
+                        tap(convert)
+                        awaitNode("次の候補ページ", exact = true)
+                        stableGeometry()
+                        candidatesAdjacent()
+                        val now = SystemClock.uptimeMillis()
+                        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                            instrumentation.sendKeySync(KeyEvent(now, now, action, KeyEvent.KEYCODE_G, 0,
+                                KeyEvent.META_CTRL_ON))
+                        }
+                        awaitText(editor, "にほん")
+                        stableGeometry()
+                        candidatesAdjacent()
+                        tapTextPrefix("日本")
+                        awaitText(editor, "日本")
+                        awaitNoComposition(editor)
+                        awaitCondition("確定後も候補一覧が表示されています") {
+                            automation.windows.mapNotNull { it.root }.none { root ->
+                                root.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/candidate_status_container")
+                                    .any { it.isVisibleToUser }
+                            }
+                        }
+                        stableGeometry()
+                        tap(if (tenKey) "あ" else "a")
+                        awaitText(editor, "日本あ")
+                        scenario.onActivity {
+                            assertEquals("候補確定で入力先アクションが配送されました", 0, it.editorActionCount)
+                        }
+                        if (tenKey) tap("QWERTYへ切替")
+                    }
+                }
+            }
+        } catch (error: Throwable) {
+            val windows = automation.windows.joinToString("\n") { window ->
+                val bounds = Rect().also(window::getBoundsInScreen)
+                "type=${window.type} bounds=$bounds root=${window.root?.packageName}"
+            }
+            saveScreenshot("candidate-transition-failure.png")
+            val file = java.io.File(instrumentation.targetContext.getExternalFilesDir(null), "candidate-transition-failure.xml")
+            device.dumpWindowHierarchy(file)
+            throw AssertionError("${error.message}\n$diagnostics\n$windows", error)
+        }
+    }
+
+    private fun assertCompositionPreviewVisible(rows: Rect) {
+        try {
+            // Android は操作不可の窓を読み上げツリーから除くため、実ウィンドウと描画も検査します。
+            val preview = automation.windows.mapNotNull { it.root }.flatMap {
+                it.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/candidate_composition_preview")
+            }.firstOrNull { it.isVisibleToUser }
+            if (preview != null) {
+                val bounds = Rect().also(preview::getBoundsInScreen)
+                assertTrue("読みプレビューが空です", !bounds.isEmpty && !preview.text.isNullOrEmpty())
+                return
+            }
+            val windows = device.executeShellCommand("dumpsys window windows")
+            val boxes = windows.split(Regex("(?m)^  Window #\\d+ ")).filter {
+                it.substringBefore("\n").contains("SKK 候補") && it.contains("package=$SKK_PACKAGE ") &&
+                    it.contains("NOT_TOUCHABLE") && it.contains("mHasSurface=true") &&
+                    it.contains("isOnScreen=true") && it.contains("isVisible=true")
+            }.mapNotNull { block ->
+                Regex("mFrame=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\]")
+                    .find(block)?.groupValues?.drop(1)?.map(String::toInt)?.let {
+                        Rect(it[0], it[1], it[2], it[3])
+                    }
+            }
+            val box = boxes.firstOrNull {
+                it.bottom == rows.top && it.left == rows.left && it.right == rows.right &&
+                    !it.isEmpty && it.top >= 0
+            }
+            assertTrue("候補行の直上に可視の読みプレビュー窓がありません: $boxes / $rows", box != null)
+            val bounds = checkNotNull(box)
+            val bitmap = checkNotNull(automation.takeScreenshot()) { "読みプレビューを撮影できません" }
+            try {
+                val background = bitmap.getPixel(bounds.right - 2, bounds.centerY())
+                var ink = 0
+                for (y in bounds.top + 1 until bounds.bottom - 1) {
+                    for (x in bounds.left + 1 until bounds.right - 1) {
+                        val pixel = bitmap.getPixel(x, y)
+                        val difference = kotlin.math.abs(android.graphics.Color.red(pixel) - android.graphics.Color.red(background)) +
+                            kotlin.math.abs(android.graphics.Color.green(pixel) - android.graphics.Color.green(background)) +
+                            kotlin.math.abs(android.graphics.Color.blue(pixel) - android.graphics.Color.blue(background))
+                        if (difference > 120) ink++
+                    }
+                }
+                assertTrue("読みプレビュー窓に文字・カーソルの描画がありません: $bounds", ink > 20)
+            } finally { bitmap.recycle() }
+        } catch (error: Throwable) {
+            val folder = java.io.File(instrumentation.targetContext.filesDir, "candidate-transitions").apply { mkdirs() }
+            automation.takeScreenshot()?.let { bitmap ->
+                java.io.File(folder, "preview.png").outputStream().use {
+                    bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+                }
+                bitmap.recycle()
+            }
+            device.dumpWindowHierarchy(java.io.File(folder, "preview.xml"))
+            java.io.File(folder, "windows.txt").writeText(device.executeShellCommand("dumpsys window windows"))
+            throw error
+        }
+    }
+
+    private fun awaitImeId(name: String): AccessibilityNodeInfo {
+        var node: AccessibilityNodeInfo? = null
+        awaitCondition("IMEに表示がありません: $name") {
+            node = automation.windows.mapNotNull { it.root }.flatMap {
+                it.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/$name")
+            }.firstOrNull { it.isVisibleToUser }
+            node != null
+        }
+        return checkNotNull(node)
     }
 
     @Test fun touchOnlyConversionCandidateAndRecursiveRegistration() {

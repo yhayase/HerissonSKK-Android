@@ -3,6 +3,7 @@ package se.haya.skk.testeditor
 import android.app.Activity
 import android.os.Bundle
 import android.text.InputType
+import android.view.MotionEvent
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -21,6 +22,12 @@ class InputTestActivity : Activity() {
     /** IME が現在の接続でセッションを準備し、座標監視を開始したことを試験から確認します。 */
     interface ImeConnectionProbe {
         val imeConnectionReady: Boolean
+    }
+
+    val receivedTouchDowns = mutableListOf<Pair<Float, Float>>()
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) receivedTouchDowns.add(event.rawX to event.rawY)
+        return super.dispatchTouchEvent(event)
     }
 
     var editorActionCount = 0
@@ -55,7 +62,7 @@ class InputTestActivity : Activity() {
                             if (cursorUpdateMode != 0 && connectionSerial.get() == serial) {
                                 monitoredSerial.set(serial)
                             }
-                            return super.requestCursorUpdates(cursorUpdateMode)
+                            return if (mode == "no_anchor") false else super.requestCursorUpdates(cursorUpdateMode)
                         }
 
                         @android.annotation.TargetApi(33)
@@ -63,7 +70,7 @@ class InputTestActivity : Activity() {
                             if (cursorUpdateMode != 0 && connectionSerial.get() == serial) {
                                 monitoredSerial.set(serial)
                             }
-                            return super.requestCursorUpdates(cursorUpdateMode, cursorUpdateFilter)
+                            return if (mode == "no_anchor") false else super.requestCursorUpdates(cursorUpdateMode, cursorUpdateFilter)
                         }
 
                         override fun closeConnection() {

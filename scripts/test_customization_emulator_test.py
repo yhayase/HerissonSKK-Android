@@ -4,6 +4,7 @@ import importlib.util
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -41,6 +42,15 @@ def command_path(arguments):
 
 
 class CustomizationRunnerTest(unittest.TestCase):
+    def test_method_filter_rejects_multiple_targets_before_adb(self):
+        with mock.patch.object(sys, "argv", [str(SCRIPT), "--serial", "emulator-5558",
+                "--test-class", "se.haya.skk.testeditor.TouchInputTest",
+                "--test-method", "first,second"]), mock.patch.object(RUNNER.subprocess, "run") as run:
+            with self.assertRaises(SystemExit) as error:
+                RUNNER.main()
+            self.assertEqual(2, error.exception.code)
+            run.assert_not_called()
+
     def test_dictionary_reset_is_limited_to_backed_up_database_family(self):
         calls = []
         RUNNER.reset_dictionary(lambda *args, **kwargs: calls.append(args) or completed())
