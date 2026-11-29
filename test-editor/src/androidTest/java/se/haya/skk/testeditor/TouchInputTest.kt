@@ -307,11 +307,35 @@ class TouchInputTest {
             awaitNode("▶", exact = true)
             device.waitForIdle()
             val candidateBounds = Rect().also(awaitNode("日本", exact = false)::getBoundsInScreen)
-            assertTrue(device.swipe(candidateBounds.centerX(), candidateBounds.centerY(),
-                candidateBounds.centerX(), candidateBounds.centerY(), 140))
-            awaitKey("閉じる")
-            assertEquals("長押しの指離しで候補を確定しません", "にほん", text(editor))
-            tap("閉じる")
+            val annotation = "国名・限定試験辞書"
+            fun annotationVisible(): Boolean = automation.windows.mapNotNull { it.root }
+                .filter { it.packageName?.toString() == SKK_PACKAGE }
+                .any { root -> accessibilityDescendants(root).any {
+                    it.isVisibleToUser && it.text?.toString() == annotation
+                } }
+            val down = SystemClock.uptimeMillis()
+            fun injectCandidateTouch(action: Int) {
+                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
+                    candidateBounds.centerX().toFloat(), candidateBounds.centerY().toFloat(), 0).apply {
+                    source = InputDevice.SOURCE_TOUCHSCREEN
+                }
+                try { assertTrue(automation.injectInputEvent(event, true)) } finally { event.recycle() }
+            }
+            // 注釈の子ウィンドウが開くまで押し続け、指離し前後の読みを確認します。
+            injectCandidateTouch(MotionEvent.ACTION_DOWN)
+            var fingerDown = true
+            try {
+                awaitCondition("候補の注釈が表示されません") { annotationVisible() }
+                assertEquals("長押し中に候補を確定しません", "にほん", text(editor))
+                injectCandidateTouch(MotionEvent.ACTION_UP)
+                fingerDown = false
+                assertEquals("長押しの指離しで候補を確定しません", "にほん", text(editor))
+                assertTrue("指離しで注釈が閉じています", annotationVisible())
+            } finally {
+                if (fingerDown) runCatching { injectCandidateTouch(MotionEvent.ACTION_CANCEL) }
+            }
+            assertTrue(device.pressBack())
+            awaitCondition("戻る操作で注釈が閉じません") { !annotationVisible() }
             tap("確定")
             awaitText(editor, "日本")
             awaitNoComposition(editor)
