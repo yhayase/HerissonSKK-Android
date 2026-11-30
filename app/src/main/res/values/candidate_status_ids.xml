@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <item name="candidate_composition_preview" type="id" />
     <item name="candidate_status_container" type="id" />
     <item name="candidate_full_detail" type="id" />
     <item name="candidate_detail_text" type="id" />

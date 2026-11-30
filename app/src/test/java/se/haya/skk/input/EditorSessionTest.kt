@@ -258,6 +258,46 @@ class EditorSessionTest {
         assertEquals("にほん", current.displayedComposition)
     }
 
+    @Test fun `読みのプレビューは接続が受け入れた未確定文字とカーソルだけを公開する`() {
+        val connection = Connection()
+        val current = session(connection)
+        current.setTouchCandidatePresentation(true)
+        current.type("Nihongo")
+        val queries = connection.textQueries
+        assertEquals(EditorSession.TouchComposition("にほんご", 4), current.touchComposition)
+        assertEquals(queries, connection.textQueries)
+
+        assertTrue(current.handleTouchMoveCursor(EditCommand.LEFT))
+        assertEquals(EditorSession.TouchComposition("にほんご", 3), current.touchComposition)
+        current.clearTouchComposition()
+        assertNull(current.touchComposition)
+
+        current.handle(BasicSkkAction.Text("a"))
+        assertNotNull(current.touchComposition)
+        connection.rejectComposing = true
+        current.handle(BasicSkkAction.Text("k"))
+        assertTrue(current.failed)
+        assertNull(current.touchComposition)
+    }
+
+    @Test fun `保護欄と絶対位置不明時の未適用カーソルをプレビューへ渡さない`() {
+        val protectedConnection = Connection()
+        val protected = EditorSession(1, protectedConnection, true, false, 0, 0)
+        protected.setTouchCandidatePresentation(true)
+        protected.handleTouchText("秘密")
+        assertNull(protected.touchComposition)
+        assertEquals(0, protectedConnection.textQueries)
+
+        val absoluteUnknown = EditorSession(2, Connection(), false, false, -1, -1)
+        absoluteUnknown.setTouchCandidatePresentation(true)
+        absoluteUnknown.type("Nihongo")
+        assertEquals(EditorSession.TouchComposition("にほんご", 4), absoluteUnknown.touchComposition)
+        assertTrue(absoluteUnknown.handleTouchMoveCursor(EditCommand.LEFT))
+        assertEquals(EditorSession.TouchComposition("にほんご", null), absoluteUnknown.touchComposition)
+        absoluteUnknown.close()
+        assertNull(absoluteUnknown.touchComposition)
+    }
+
     @Test fun `画面の上下移動は保留ローマ字と読みと候補を入力先に漏らさない`() {
         for (text in listOf("k", "Ka", "Ka ")) {
             for (command in listOf(EditCommand.UP, EditCommand.DOWN)) {
@@ -523,6 +563,9 @@ class EditorSessionTest {
             windowStart = 3
         }
         assertTrue(current.rebindAfterConfiguration(checkpoint, replacement))
+        assertNull(current.touchComposition)
+        current.restoreTouchCompositionAfterConfiguration()
+        assertEquals(EditorSession.TouchComposition("か", 1), current.touchComposition)
         assertEquals(6 to 7, replacement.region)
         assertEquals("prefixか", replacement.editable.toString())
         assertEquals(InputPhase.READING, current.engine.state.phase)

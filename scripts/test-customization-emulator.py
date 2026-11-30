@@ -52,10 +52,15 @@ def main():
                         choices=("se.haya.skk.testeditor.CustomizationE2eTest",
                                  "se.haya.skk.testeditor.CandidateDisplayE2eTest",
                                  "se.haya.skk.testeditor.TouchInputTest",
+                                 "se.haya.skk.testeditor.TenKeyInputTest",
                                  "se.haya.skk.testeditor.PhysicalPopupLifecycleTest",
                                  "se.haya.skk.testeditor.SettingsLayoutTest",
                                  "se.haya.skk.testeditor.KeyboardVisibilityTest"))
+    parser.add_argument("--test-method", help="指定したクラス内で実行する試験メソッド")
     args = parser.parse_args()
+    if args.test_method and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.test_method):
+        parser.error("試験メソッドには単一のメソッド名を指定してください")
+    test_target = args.test_class + ("#" + args.test_method if args.test_method else "")
     if not re.fullmatch(r"emulator-[0-9]+", args.serial):
         parser.error("設定ファイルを一時変更するため、専用エミュレーターを指定してください")
     root = Path(__file__).resolve().parents[1]
@@ -117,7 +122,7 @@ def main():
         print(adb("shell", "ime", "set", IME), end="")
         result = adb(
             "shell", "am", "instrument", "-w", "-r", "-e", "class",
-            args.test_class,
+            test_target,
             "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
         )
         report_root.mkdir(parents=True, exist_ok=True)
@@ -126,6 +131,7 @@ def main():
         metadata = {
             "serial": args.serial,
             "test_class": args.test_class,
+            "test_method": args.test_method,
             "api": adb("shell", "getprop", "ro.build.version.sdk").strip(),
             "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
             "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)),

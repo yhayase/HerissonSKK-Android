@@ -59,10 +59,10 @@ internal class CandidateAnnotationPopup(
     }
     val isShowing: Boolean get() = window.isShowing
 
-    fun show(anchor: View) {
-        if (anchor.windowToken == null) return
+    fun show(anchor: View, parent: View = anchor) {
+        if (parent.windowToken == null) return
         val frame = Rect()
-        anchor.getWindowVisibleDisplayFrame(frame)
+        parent.getWindowVisibleDisplayFrame(frame)
         val metrics = context.resources.displayMetrics
         if (frame.isEmpty) frame.set(0, 0, metrics.widthPixels, metrics.heightPixels)
         val maxWidth = minOf(dp(420), frame.width()).coerceAtLeast(1)
@@ -77,18 +77,20 @@ internal class CandidateAnnotationPopup(
         val height = minOf(cap, dp(16) +
             if (body.adapter.count > 1) cap else sample.measuredHeight)
         val location = IntArray(2)
-        val locationInWindow = IntArray(2)
+        val parentScreen = IntArray(2)
+        val parentWindow = IntArray(2)
         anchor.getLocationOnScreen(location)
-        anchor.getLocationInWindow(locationInWindow)
+        parent.getLocationOnScreen(parentScreen)
+        parent.getLocationInWindow(parentWindow)
         val screenX = location[0].coerceIn(frame.left, (frame.right - width).coerceAtLeast(frame.left))
         val screenY = (location[1] - height).coerceIn(frame.top,
             (frame.bottom - height).coerceAtLeast(frame.top))
         window.width = width
         window.height = height
-        // showAtLocation は親ウィンドウ基準なので、IME の画面上の原点を差し引きます。
-        window.showAtLocation(anchor, Gravity.TOP or Gravity.START,
-            screenX - (location[0] - locationInWindow[0]),
-            screenY - (location[1] - locationInWindow[1]))
+        // 候補窓から開く場合も、親となる IME 窓の画面上の原点を差し引きます。
+        window.showAtLocation(parent, Gravity.TOP or Gravity.START,
+            screenX - (parentScreen[0] - parentWindow[0]),
+            screenY - (parentScreen[1] - parentWindow[1]))
     }
 
     fun dismiss(): Unit = window.dismiss()

@@ -6,9 +6,12 @@ import android.view.KeyEvent
 import android.view.InputDevice
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import android.widget.Button
+import android.widget.SeekBar
 import android.widget.TextView
 import java.io.File
 import java.util.concurrent.Executor
@@ -26,6 +29,7 @@ import se.haya.skk.core.dictionary.SkkDictionaryEntry
 import se.haya.skk.dictionary.DictionaryManager
 import se.haya.skk.dictionary.SQLiteDictionaryRepository
 import se.haya.skk.input.EditorSession
+import se.haya.skk.input.TouchKeyboardView
 import se.haya.skk.settings.CustomizationStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -193,7 +197,8 @@ class CandidateStatusServiceTest {
         val service = controller.get()
         val root = service.onCreateInputView()
         val activity = Robolectric.buildActivity(android.app.Activity::class.java).setup()
-        activity.get().setContentView(root)
+        val surface = candidateSurface(root)
+        activity.get().setContentView(surface)
         val connection = Connection()
         val session = EditorSession(7, connection, false, false, 0, 0)
         try {
@@ -202,9 +207,9 @@ class CandidateStatusServiceTest {
             session.setTouchCandidatePresentation(true)
             session.handle(BasicSkkAction.Text("Tesuto "))
             ReflectionHelpers.callInstanceMethod<Unit>(service, "updateStatus")
-            root.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
+            surface.measure(View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.AT_MOST))
-            root.layout(0, 0, root.measuredWidth, root.measuredHeight)
+            surface.layout(0, 0, surface.measuredWidth, surface.measuredHeight)
             val tile = candidateTile(root, "候補1")
             assertTrue("実際に接続されたビューへ押下します", tile.isAttachedToWindow)
             val downTime = android.os.SystemClock.uptimeMillis()
@@ -384,7 +389,7 @@ class CandidateStatusServiceTest {
         ReflectionHelpers.setField(service, "dictionaries", manager)
         ReflectionHelpers.setField(service, "customization", customization)
         val inputView = service.onCreateInputView()
-        val surface = inputView.findViewById<CandidateStatusView>(R.id.candidate_status_container)
+        val surface = candidateSurface(inputView)
         val connection = Connection()
         try {
             attach(service, connection)
@@ -463,7 +468,7 @@ class CandidateStatusServiceTest {
             while (pending.isNotEmpty()) pending.removeFirst().run()
             update()
         }
-        fun arrow(description: String) = descendants(root).first {
+        fun arrow(description: String) = descendants(candidateSurface(root)).first {
             it.contentDescription?.toString() == description
         }
         try {
@@ -510,9 +515,9 @@ class CandidateStatusServiceTest {
                 View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.AT_MOST))
             root.layout(0, 0, root.measuredWidth, root.measuredHeight)
             val keyboard = descendants(root).filterIsInstance<se.haya.skk.input.TouchKeyboardView>().single()
-            assertEquals(View.VISIBLE, keyboard.candidateStatusView.visibility)
-            return listOf(root.height, keyboard.height, keyboard.candidateStatusView.height,
-                keyboard.getChildAt(1).top, keyboard.getChildAt(1).bottom)
+            assertTrue(root.findViewById<CandidateStatusView>(R.id.candidate_status_container) == null)
+            assertEquals(0, keyboard.candidateAnchor.height)
+            return listOf(root.height, keyboard.height, keyboard.characterArea.top, keyboard.characterArea.bottom)
         }
         try {
             attach(service, connection)
@@ -538,9 +543,99 @@ class CandidateStatusServiceTest {
         } finally { controller.destroy() }
     }
 
+    @Test @Config(qualifiers = "w480dp-h800dp-mdpi")
+    fun `調整面を開いたまま登録してもスライダーを操作できる`() {
+        withAttachedKeyboard { service, root, keyboard, session ->
+            keyboard.showGeometryAdjustment()
+            layoutAboveBottom(root)
+            session.handle(BasicSkkAction.Text("Mitorokupamyu "))
+            assertEquals(1, session.view.registration?.depth)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "updateStatus")
+            val modal = ReflectionHelpers.getField<TouchRegistrationModal>(service, "touchRegistrationModal")
+            val slider = descendants(keyboard).filterIsInstance<SeekBar>().first().apply { keyProgressIncrement = 20 }
+            fun screenTop(view: View) = IntArray(2).also(view::getLocationOnScreen)[1]
+            fun modalBottom(): Int {
+                assertTrue(modal.isShowing)
+                val params = modal.root.layoutParams as WindowManager.LayoutParams
+                return params.y + params.height
+            }
+
+            assertEquals(screenTop(keyboard.candidateAnchor), modalBottom())
+            assertTrue(modalBottom() < screenTop(slider))
+            val progress = slider.progress
+            assertTrue(slider.onKeyDown(KeyEvent.KEYCODE_DPAD_RIGHT, key(KeyEvent.KEYCODE_DPAD_RIGHT, 200)))
+            assertTrue(slider.progress > progress)
+            layoutAboveBottom(root)
+            assertEquals(screenTop(keyboard.candidateAnchor), modalBottom())
+            assertTrue(modalBottom() < screenTop(slider))
+
+            descendants(keyboard).filterIsInstance<Button>().single { it.text == "調整を閉じる" }.performClick()
+            layoutAboveBottom(root)
+            assertEquals(screenTop(keyboard.characterArea), modalBottom())
+            assertEquals(1, session.view.registration?.depth)
+        }
+    }
+
+    @Test @Config(qualifiers = "w480dp-h800dp-mdpi")
+    fun `変換中に物理側から画面側へ戻すと座標がなくても読みを表示する`() {
+        withAttachedKeyboard { service, root, keyboard, session ->
+            fun presentation(touch: Boolean) =
+                ReflectionHelpers.callInstanceMethod<Unit>(service, "applyPresentationMode",
+                    ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, touch))
+
+            assertTrue(keyboard.candidateAnchor.width > 0)
+            presentation(false)
+            session.handle(BasicSkkAction.Text("Tesuto "))
+            assertEquals("候補1", session.view.candidate?.committedText)
+            assertEquals(null, session.touchComposition)
+
+            presentation(true)
+            layoutAboveBottom(root)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "updateStatus")
+            val overlay = ReflectionHelpers.getField<TouchCandidateOverlay>(service, "touchCandidateOverlay")
+            val preview = ReflectionHelpers.getField<TextView>(overlay, "preview")
+            assertTrue(keyboard.candidateStatusView.parent != null)
+            assertTrue(preview.rootView.parent != null)
+            assertEquals("てすと│", preview.text.toString())
+        }
+    }
+
+    private fun layoutAboveBottom(root: View) {
+        root.measure(View.MeasureSpec.makeMeasureSpec(480, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(760, View.MeasureSpec.AT_MOST))
+        root.layout(0, 760 - root.measuredHeight, 480, 760)
+    }
+
+    private fun withAttachedKeyboard(
+        block: (SkkInputMethodService, View, TouchKeyboardView, EditorSession) -> Unit,
+    ) {
+        val controller = Robolectric.buildService(SkkInputMethodService::class.java).create()
+        val activity = Robolectric.buildActivity(android.app.Activity::class.java).setup()
+        val service = controller.get()
+        val root = service.onCreateInputView()
+        activity.get().setContentView(root)
+        val keyboard = descendants(root).filterIsInstance<TouchKeyboardView>().single()
+        val connection = Connection().apply { supportsCursor = false }
+        val session = EditorSession(7, connection, false, false, 0, 0, registrationSaver = { _, _ -> })
+        try {
+            attach(service, connection)
+            ReflectionHelpers.setField(service, "session", session)
+            session.setTouchCandidatePresentation(true)
+            layoutAboveBottom(root)
+            service.onWindowShown()
+            block(service, root, keyboard, session)
+        } finally {
+            controller.destroy()
+            activity.destroy()
+        }
+    }
+
     private fun key(code: Int, time: Long) = KeyEvent(time, time, KeyEvent.ACTION_DOWN, code, 0)
 
-    private fun candidateTile(root: View, prefix: String): View = descendants(root).first {
+    private fun candidateSurface(root: View) = descendants(root)
+        .filterIsInstance<se.haya.skk.input.TouchKeyboardView>().single().candidateStatusView
+
+    private fun candidateTile(root: View, prefix: String): View = descendants(candidateSurface(root)).first {
         it.isClickable && it.contentDescription?.toString()?.startsWith(prefix) == true
     }
 

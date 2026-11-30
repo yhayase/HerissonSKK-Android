@@ -104,6 +104,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private var physicalHostRequested = false
     private var changingPhysicalHost = false
     private var inputHost: FrameLayout? = null
+    private var touchCandidateOverlay: TouchCandidateOverlay? = null
     private var touchRegistrationModal: TouchRegistrationModal? = null
     private var touchRegistrationBackCallback: PhysicalBackCallback? = null
     private var touchRegistrationBackDown: Triple<Int, Long, RegistrationView>? = null
@@ -117,6 +118,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private var physicalHostWindowToken: () -> IBinder? = { window?.window?.attributes?.token }
     private var cursorAnchor: CursorAnchorInfo? = null
     private var cursorMonitorGeneration: Long? = null
+    private var cursorMonitorTouch = false
     private var renderedPresentation = CandidateStatusPresentation("")
     /** 描画した登録枠。遅れて届いたポップアップ操作を別の枠へ適用しないために使います。 */
     private var renderedRegistration: RegistrationView? = null
@@ -174,6 +176,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        touchCandidateOverlay?.dismiss()
+        session?.clearTouchComposition()
         keyboardTouchWindowCallback?.reset()
         val pending = configurationRestart
         if (restarting && pending != null && pending.session === session &&
@@ -184,6 +188,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                     pending.session.rebindAfterConfiguration(pending.checkpoint, connection))) {
                 if (connection !== pending.connection) configurationRestart = null
                 super.onStartInput(attribute, restarting)
+                pending.session.restoreTouchCompositionAfterConfiguration()
                 clearInlineAnnotation()
                 render()
                 return
@@ -392,6 +397,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         shouldShowTouchCharacters()
 
     override fun onWindowHidden() {
+        touchCandidateOverlay?.dismiss()
+        if (!changingConfiguration) session?.clearTouchComposition()
         dismissTouchRegistrationModal()
         inputWindowVisible = false
         keyboardTouchWindowCallback?.reset()
@@ -423,7 +430,20 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         renderPhysicalPopup()
     }
 
+    override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInputView(info, restarting)
+        // 入力欄だけ切り替わる場合は、IME 窓の表示通知が再び来るとは限りません。
+        if (isInputViewShown) {
+            inputWindowVisible = true
+            renderTouchCandidates()
+            renderTouchRegistrationModal()
+            updateInlineAnnotation()
+        }
+    }
+
     override fun onFinishInputView(finishingInput: Boolean) {
+        touchCandidateOverlay?.dismiss()
+        if (!changingConfiguration) session?.clearTouchComposition()
         dismissTouchRegistrationModal()
         inputWindowVisible = false
         keyboardTouchWindowCallback?.reset()
@@ -435,16 +455,20 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
 
     override fun onUpdateCursorAnchorInfo(cursorAnchorInfo: CursorAnchorInfo?) {
         super.onUpdateCursorAnchorInfo(cursorAnchorInfo)
-        if (!shouldShowTouchCharacters()) {
-            val current = session
-            cursorAnchor = cursorAnchorInfo.takeIf {
-                current?.active == true && cursorMonitorGeneration == current.generation &&
-                    annotationConnection != null && annotationConnection === currentInputConnection &&
-                    CursorAnchorAcceptance.matches(it, current.expectedCursorSelection, current.expectedCursorComposition)
-            }
+        val touch = shouldShowTouchCharacters()
+        val current = session
+        cursorAnchor = cursorAnchorInfo.takeIf {
+            current?.active == true && cursorMonitorGeneration == current.generation &&
+                cursorMonitorTouch == touch && annotationConnection != null &&
+                annotationConnection === currentInputConnection &&
+                (!touch || current.expectedCursorComposition != null) &&
+                CursorAnchorAcceptance.matches(it, current.expectedCursorSelection, current.expectedCursorComposition)
+        }
+        if (!touch) {
             renderPhysicalPopup()
             return
         }
+        renderTouchCandidates()
         val target = annotationTarget ?: return
         if (cursorAnchorInfo == null || target != currentAnnotationTarget()) {
             inlineAnnotation?.dismiss()
@@ -456,6 +480,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onCreateInputView(): View {
+        touchCandidateOverlay?.dismiss()
         dismissTouchRegistrationModal()
         keyboardTouchWindowCallback?.reset()
         touchKeyboardView?.cancelInteractions()
@@ -473,11 +498,15 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             }
             keyboard.configure(sessionTouchSettings, orientation)
             touchKeyboardView = keyboard
+            touchCandidateOverlay = TouchCandidateOverlay(this, keyboard.candidateStatusView)
             candidateStatusView = keyboard.candidateStatusView
             statusView = keyboard.candidateStatusView.statusTextView
             keyboard.candidateStatusView.setOnCandidateTapListener(::onCandidateTapped)
-            keyboard.candidateStatusView.onTouchViewportChanged = {
-                if (touchKeyboardView === keyboard && session?.repaginateTouchMenu() == true) render()
+            keyboard.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (touchKeyboardView === keyboard) {
+                    renderTouchCandidates()
+                    renderTouchRegistrationModal()
+                }
             }
             keyboard.candidateStatusView.setOnPageListeners(
                 { configurationRestart = null; session?.handleTouch(BasicSkkAction.PreviousCandidatePage); render() },
@@ -491,6 +520,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 renderPhysicalPopup()
+                renderTouchCandidates()
                 renderTouchRegistrationModal()
             }
             updateTouchKeyboardVisibility()
@@ -529,13 +559,50 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
 
     override fun onComputeInsets(outInsets: Insets) {
         super.onComputeInsets(outInsets)
+        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+        outInsets.touchableRegion.setEmpty()
+        val host = inputHost
         if (!shouldShowTouchCharacters()) {
             val height = window?.window?.decorView?.height ?: 0
             outInsets.contentTopInsets = height
             outInsets.visibleTopInsets = height
-            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
-            outInsets.touchableRegion.setEmpty()
+        } else if (host != null && host.isShown && host.height > 0) {
+            val location = IntArray(2).also(host::getLocationInWindow)
+            val top = location[1].coerceAtLeast(0)
+            outInsets.contentTopInsets = top
+            outInsets.visibleTopInsets = top
+            outInsets.touchableRegion.set(location[0], top, location[0] + host.width, location[1] + host.height)
+        } else {
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_VISIBLE
         }
+    }
+
+    private fun renderTouchCandidates() {
+        val overlay = touchCandidateOverlay ?: return
+        val keyboard = touchKeyboardView
+        val parent = keyboard?.rootView
+        val current = session
+        if (!inputWindowVisible || !shouldShowTouchCharacters() || current?.active != true ||
+            current.protectedInput || keyboard == null ||
+            !keyboard.isShown || parent?.windowToken == null) {
+            overlay.dismiss()
+            return
+        }
+        val area = overlay.available(parent, keyboard.candidateAnchor)
+        if (area.width() > 0 && keyboard.candidateStatusView.setTouchViewportWidth(area.width()) &&
+            current.repaginateTouchMenu()) {
+            updateStatus()
+            return
+        }
+        val validAnchor = cursorAnchor.takeIf {
+            cursorMonitorTouch && annotationConnection != null &&
+                annotationConnection === currentInputConnection &&
+                current.expectedCursorComposition != null &&
+                CursorAnchorAcceptance.matches(it, current.expectedCursorSelection, current.expectedCursorComposition)
+        }
+        if (renderedRegistration == null) {
+            overlay.show(parent, area, renderedPresentation, current.touchComposition, validAnchor)
+        } else overlay.dismiss()
     }
 
     private fun renderPhysicalPopup() {
@@ -562,7 +629,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private fun renderTouchRegistrationModal() {
         val current = session
         val keyboard = touchKeyboardView
-        val parent = window?.window?.decorView
+        val parent = keyboard?.rootView
         if (!inputWindowVisible || !shouldShowTouchCharacters() || current?.active != true ||
             current.failed || current.protectedInput || renderedRegistration == null || keyboard == null ||
             parent == null || !keyboard.isShown || keyboard.height <= 0 || parent.windowToken == null) {
@@ -577,12 +644,13 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 { cancelTouchRegistrationModal(renderedRegistration) })
         }
         bindRegistrationCallbacks(modal.content, renderedRegistration)
-        modal.show(parent, keyboard.candidateStatusView, renderedPresentation, renderedMode)
+        // 調整面を開いたまま登録しても、調整の操作欄は登録窓の外に残します。
+        modal.show(parent, keyboard.candidateAnchor, renderedPresentation, renderedMode)
         if (Build.VERSION.SDK_INT >= 33 && modal.isShowing) {
             val callback = touchRegistrationBackCallback ?: PhysicalBackCallback {
                 cancelTouchRegistrationModal(renderedRegistration)
             }.also { touchRegistrationBackCallback = it }
-            callback.register(window!!.window!!.onBackInvokedDispatcher)
+            parent.findOnBackInvokedDispatcher()?.let(callback::register)
         }
     }
 
@@ -777,6 +845,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
+        touchCandidateOverlay?.dismiss()
         clearInlineAnnotation()
         touchKeyboardView?.cancelInteractions()
         if (sessionTouchOrientation != newConfig.orientation) {
@@ -861,6 +930,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onDestroy() {
+        touchCandidateOverlay?.dismiss()
         dismissTouchRegistrationModal()
         keyboardTouchWindowCallback?.dispose()
         keyboardTouchWindowCallback = null
@@ -901,8 +971,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     private fun render() {
-        updateStatus()
         updateTouchKeyboardVisibility()
+        updateStatus()
         updateInlineAnnotation()
         updatePhysicalHostVisibility()
     }
@@ -974,6 +1044,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     private fun clearStatusWindow() {
+        touchCandidateOverlay?.dismiss()
         dismissTouchRegistrationModal()
         candidatePresentationBoundary = null
         renderedPresentation = CandidateStatusPresentation("")
@@ -1002,31 +1073,35 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     private fun updateInlineAnnotation() {
-        if (!shouldShowTouchCharacters()) {
-            val current = session?.takeIf { it.active } ?: run {
-                clearInlineAnnotation()
-                return
-            }
-            val connection = currentInputConnection ?: return
-            if (annotationConnection !== connection) {
-                annotationConnection = connection
-                cursorMonitorGeneration = current.generation
-                cursorAnchor = null
-                annotationMonitor.start(connection) { accepted ->
-                    if (!accepted && annotationConnection === connection) {
-                        cursorAnchor = null
-                        renderPhysicalPopup()
-                    }
-                }
-            }
+        val touch = shouldShowTouchCharacters()
+        val current = session?.takeIf { it.active && !it.failed && !it.protectedInput }
+        val connection = currentInputConnection
+        if (current == null || connection == null ||
+            (touch && (!inputWindowVisible || renderedPresentation.menuItems.isEmpty() ||
+                current.touchComposition == null))) {
+            clearInlineAnnotation()
             return
         }
-        inlineAnnotation?.dismiss()
+        if (touch) inlineAnnotation?.dismiss()
+        if (annotationConnection !== connection || cursorMonitorGeneration != current.generation ||
+            cursorMonitorTouch != touch) {
+            clearInlineAnnotation()
+            annotationConnection = connection
+            cursorMonitorGeneration = current.generation
+            cursorMonitorTouch = touch
+            annotationMonitor.start(connection) { accepted ->
+                if (!accepted && annotationConnection === connection) {
+                    cursorAnchor = null
+                    if (touch) renderTouchCandidates() else renderPhysicalPopup()
+                }
+            }
+        }
     }
 
     private fun clearInlineAnnotation() {
         annotationTarget = null
         cursorMonitorGeneration = null
+        cursorMonitorTouch = false
         cursorAnchor = null
         inlineAnnotation?.dismiss()
         annotationConnection = null
@@ -1166,9 +1241,14 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         } }.orEmpty()
         candidateStatusView?.let {
             bindRegistrationCallbacks(it, renderedRegistration)
-            it.show(if (touch && renderedRegistration != null) CandidateStatusPresentation("") else presentation)
+            it.show(when {
+                !touch -> presentation
+                renderedRegistration != null -> CandidateStatusPresentation("")
+                else -> presentation.copy(text = "")
+            })
         } ?: run { statusView?.text = presentation.text }
         renderPhysicalPopup()
+        renderTouchCandidates()
         renderTouchRegistrationModal()
         val statusEnabled = getSharedPreferences("settings", Context.MODE_PRIVATE)
             .getBoolean("show_status", true)
@@ -1302,15 +1382,19 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private fun updateTouchKeyboardVisibility() = applyPresentationMode(shouldShowTouchCharacters())
 
     private fun applyPresentationMode(touch: Boolean) {
+        val keyboard = touchKeyboardView
+        if (keyboard != null && (keyboard.visibility == View.VISIBLE) != touch) {
+            session?.clearTouchComposition()
+        }
         session?.setTouchCandidatePresentation(touch)
         touchKeyboardView?.visibility = if (touch) View.VISIBLE else View.GONE
         touchKeyboardView?.setCharacterAreaVisible(touch)
         updateInputViewShown()
-        if (!touch) dismissTouchRegistrationModal()
-        if (touch) {
-            physicalPopup?.dismiss()
-            if (annotationConnection != null) clearInlineAnnotation()
-        }
+        if (!touch) {
+            touchCandidateOverlay?.dismiss()
+            dismissTouchRegistrationModal()
+        } else physicalPopup?.dismiss()
+        if (annotationConnection != null && cursorMonitorTouch != touch) clearInlineAnnotation()
         inputHost?.requestLayout()
     }
 

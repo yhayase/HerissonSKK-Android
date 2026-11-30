@@ -64,7 +64,7 @@ class CandidateStatusAndroidTest {
         assertTrue(firstPage.text.length < 10_000)
         assertValidUtf16(firstPage.text)
 
-        val view = createView(candidate, annotation)
+        val view = createView(candidate, annotation, physicalPresentation = true)
         openAndLayOut(view)
         val detail = view.findViewById<TextView>(R.id.candidate_detail_text)
         val initial = detail.text.toString()
@@ -94,7 +94,7 @@ class CandidateStatusAndroidTest {
         assertTrue(firstPage.nextOffset in 1 until giant.length)
         assertValidUtf16(firstPage.text)
 
-        val view = createView(giant, giant)
+        val view = createView(giant, giant, physicalPresentation = true)
         openAndLayOut(view)
         val detail = view.findViewById<TextView>(R.id.candidate_detail_text)
         val initial = detail.text.toString()
@@ -115,9 +115,13 @@ class CandidateStatusAndroidTest {
     @Test fun `横長画面の大きい文字では件数を減らし本文を折り返す`() {
         val body = "候補".repeat(60)
         val annotation = "注釈".repeat(60)
-        val view = createView(body, annotation)
+        val view = createView(body, annotation, physicalPresentation = true)
         onMain { layout(view) }
-        assertTrue(view.pageCapacity(listOf(body, "別候補"), 0) == 1)
+        val density = view.resources.displayMetrics.density
+        assertEquals(1, view.physicalPageCapacity(
+            listOf(body to annotation, "別候補" to null), 0, 2,
+            view.measuredWidth, (640 * density).toInt(),
+        ))
         val main = descendants(view).filterIsInstance<TextView>().single { it.text.toString() == body }
         assertTrue(main.ellipsize == null && main.maxLines > 1)
         val note = descendants(view).filterIsInstance<TextView>().first {
@@ -131,7 +135,7 @@ class CandidateStatusAndroidTest {
 
     @Test fun `長押しで注釈を開き本文を省略せず全文ボタンを出さない`() {
         val body = "あ".repeat(12)
-        val view = createView(body, "注".repeat(16))
+        val view = createView(body, "注".repeat(16), physicalPresentation = true)
         onMain { layout(view) }
         assertTrue(view.findViewById<View>(R.id.candidate_full_detail).visibility == View.GONE)
         openAndLayOut(view)
@@ -152,8 +156,14 @@ class CandidateStatusAndroidTest {
         draw(view)
     }
 
-    private fun createView(candidate: String, annotation: String): CandidateStatusView = onMain {
+    private fun createView(
+        candidate: String,
+        annotation: String,
+        physicalPresentation: Boolean = false,
+    ): CandidateStatusView = onMain {
         CandidateStatusView(narrowLargeFontContext()).also { view ->
+            // 未接続のビューでは、ウィンドウトークンが不要な物理候補の詳細欄を使います。
+            view.physicalPresentation = physicalPresentation
             view.show(CandidateStatusPresentation(
                 text = "",
                 menuItems = listOf(CandidateMenuItem(' ', candidate, annotation,

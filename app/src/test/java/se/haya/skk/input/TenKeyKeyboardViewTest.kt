@@ -513,7 +513,7 @@ class TenKeyKeyboardViewTest {
         val keyboard = (view.getChildAt(2) as ViewGroup).getChildAt(0)
         assertEquals(420, keyboard.measuredWidth)
         assertEquals(180, keyboard.left)
-        assertEquals(600, view.candidateStatusView.measuredWidth)
+        assertEquals(600, view.candidateAnchor.measuredWidth)
         assertTrue(view.measuredHeight <= 400)
         val firstRow = (keyboard as ViewGroup).getChildAt(0) as ViewGroup
         assertEquals(firstRow.getChildAt(0).right, firstRow.getChildAt(1).left)

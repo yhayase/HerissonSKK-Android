@@ -215,6 +215,7 @@ internal class CandidateStatusView @JvmOverloads constructor(
     attrs: AttributeSet? = null,
 ) : ScrollView(context, attrs) {
     internal var modalPresentation = false
+    internal var annotationWindowParent: View? = null
     private var compactRegistration = false
 
     internal fun setCompactRegistration(compact: Boolean) {
@@ -223,12 +224,11 @@ internal class CandidateStatusView @JvmOverloads constructor(
         registrationEditor.setModalPresentation(compact)
     }
 
-    /** 画面キーの位置を候補の更新で変えません。 */
+    /** 画面側の子窓では候補の段数に応じた高さとページ幅を使います。 */
     var reserveTouchViewport = false
         set(value) {
             if (field == value) return
             field = value
-            if (!value) lastReportedTouchViewport = null
             updateContentPadding()
             requestLayout()
         }
@@ -312,12 +312,7 @@ internal class CandidateStatusView @JvmOverloads constructor(
     }
 
     var onContentSizeChanged: (() -> Unit)? = null
-    var onTouchViewportChanged: (() -> Unit)? = null
     private var touchViewportWidth = 0
-    private var lastReportedTouchViewport: TouchViewport? = null
-    private val reportTouchViewportChange = Runnable {
-        if (reserveTouchViewport && isAttachedToWindow) onTouchViewportChanged?.invoke()
-    }
     private val transientMode = TextView(context).apply { textSize = 18f; visibility = View.GONE }
     private val modeHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val hideTransientMode = Runnable {
@@ -425,8 +420,6 @@ internal class CandidateStatusView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         modeHandler.removeCallbacks(hideTransientMode)
-        removeCallbacks(reportTouchViewportChange)
-        lastReportedTouchViewport = null
         closeDetail()
         super.onDetachedFromWindow()
     }
@@ -459,10 +452,10 @@ internal class CandidateStatusView @JvmOverloads constructor(
     private data class TouchColumn(val width: Int, val count: Int)
     private data class TouchViewport(val availableWidth: Int, val textSize: Float, val rows: Int)
 
-    /** ページ操作欄を除いた幅と候補の文字サイズで、候補が空でも同じ段数を予約します。 */
-    private fun touchViewport(): TouchViewport {
+    /** ページ操作欄を除いた幅と候補の文字サイズで段数を決めます。 */
+    private fun touchViewport(contentWidth: Int = touchContentWidth()): TouchViewport {
         val textSize = candidatePaint().textSize
-        val available = touchContentWidth() - dp(PAGE_CONTROL_WIDTH_DP) * 2
+        val available = contentWidth - dp(PAGE_CONTROL_WIDTH_DP) * 2
         val oneRow = reserveTouchViewport && !physicalPresentation && !modalPresentation &&
             available >= SINGLE_ROW_CONTENT_WIDTH_DP * maxOf(resources.displayMetrics.density,
                 textSize / CANDIDATE_TEXT_SP)
@@ -682,7 +675,7 @@ internal class CandidateStatusView @JvmOverloads constructor(
                                             annotationPopup = null
                                             annotationDetailTarget = null
                                             annotationDetailText = null
-                                        }.also { it.show(this@CandidateStatusView) }
+                                        }.also { it.show(this@CandidateStatusView, annotationWindowParent ?: this@CandidateStatusView) }
                                     }
                                 }
                                 // 長押しは注釈がなくても消費し、その指離しで確定しません。
@@ -821,6 +814,18 @@ internal class CandidateStatusView @JvmOverloads constructor(
 
     fun availableContentWidthDp(): Float = touchContentWidth() / resources.displayMetrics.density
 
+    fun touchOverlayHeight(width: Int): Int {
+        val viewport = touchViewport((width - content.paddingLeft - content.paddingRight).coerceAtLeast(1))
+        return touchRowHeight(viewport.rows) * viewport.rows
+    }
+
+    fun setTouchViewportWidth(width: Int): Boolean {
+        if (touchViewportWidth == width) return false
+        touchViewportWidth = width
+        requestLayout()
+        return true
+    }
+
     private fun touchContentWidth(): Int {
         val width = touchViewportWidth.takeIf { it > 0 } ?: measuredWidth.takeIf { it > 0 }
             ?: dp(resources.configuration.screenWidthDp).takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
@@ -841,11 +846,6 @@ internal class CandidateStatusView @JvmOverloads constructor(
             return
         }
         if (reserveTouchViewport) {
-            if (lastReportedTouchViewport != viewport) {
-                lastReportedTouchViewport = viewport
-                removeCallbacks(reportTouchViewportChange)
-                post(reportTouchViewportChange)
-            }
             val available = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED)
                 reserved else MeasureSpec.getSize(heightMeasureSpec)
             super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(minOf(reserved, available), MeasureSpec.EXACTLY))
