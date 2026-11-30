@@ -1,6 +1,7 @@
 package se.haya.skk
 
 import android.app.Activity
+import android.content.res.Configuration
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.RectF
@@ -10,6 +11,8 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.CursorAnchorInfo
 import android.widget.EditText
+import android.widget.ScrollView
+import android.widget.TextView
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -19,6 +22,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 import se.haya.skk.input.EditorSession
 
 @RunWith(RobolectricTestRunner::class)
@@ -67,6 +71,101 @@ class TouchCandidateOverlayTest {
         }
         val previewFlags = TouchCandidateOverlay.layoutParams(area, Binder(), touchable = false).flags
         assertTrue(previewFlags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE != 0)
+    }
+
+    @Test fun `実測の一行分だけ空く場合も読みが候補行のすぐ上に収まる`() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup()
+        val field = EditText(activity.get())
+        activity.get().setContentView(field)
+        val context = activity.get().createConfigurationContext(Configuration(activity.get().resources.configuration)
+            .apply { fontScale = 2f })
+        val rows = CandidateStatusView(context).apply { reserveTouchViewport = true }
+        val overlay = TouchCandidateOverlay(context, rows)
+        val preview = ReflectionHelpers.getField<TextView>(overlay, "preview")
+        val active = CandidateStatusPresentation("", menuItems = listOf(CandidateMenuItem(' ', "候補")))
+        val top = 48
+        val width = 420
+        val previewText = "こうほ│"
+        val line = TouchCandidateOverlay.previewTextView(context).apply { text = previewText }
+        val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        line.measure(unspecified, unspecified)
+        val bottom = top + rows.touchOverlayHeight(width) + line.measuredHeight
+        try {
+            rows.show(active)
+            overlay.show(field, Rect(12, top, 12 + width, bottom), active,
+                EditorSession.TouchComposition("こうほ", 3), anchor(0f, offset = bottom - 30f))
+            val rowBox = rows.layoutParams as WindowManager.LayoutParams
+            val previewBox = preview.rootView.layoutParams as WindowManager.LayoutParams
+            assertEquals(previewText, preview.text.toString())
+            assertEquals(top, previewBox.y)
+            assertEquals(line.measuredHeight, previewBox.height)
+            assertEquals(rowBox.y, previewBox.y + previewBox.height)
+            assertEquals(bottom, rowBox.y + rowBox.height)
+        } finally {
+            overlay.dismiss()
+            activity.destroy()
+        }
+    }
+
+    @Test fun `限られた高さでも読みとスクロールできる通知を候補行の上へ表示する`() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup()
+        val field = EditText(activity.get())
+        activity.get().setContentView(field)
+        val context = activity.get().createConfigurationContext(Configuration(activity.get().resources.configuration)
+            .apply { fontScale = 2f })
+        val rows = CandidateStatusView(context).apply { reserveTouchViewport = true }
+        val overlay = TouchCandidateOverlay(context, rows)
+        val preview = ReflectionHelpers.getField<TextView>(overlay, "preview")
+        val notice = ReflectionHelpers.getField<TextView>(overlay, "status")
+        val scroll = ReflectionHelpers.getField<ScrollView>(overlay, "statusScroll")
+        val active = CandidateStatusPresentation("", menuItems = listOf(CandidateMenuItem(' ', "候補")))
+        val withNotice = active.copy(text = "削除確認\n対象の説明\ny: 削除する / n: 戻る")
+        val source = EditorSession.TouchComposition("こうほ", 3)
+        val top = 48
+        val width = 420
+        val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        val previewLine = TouchCandidateOverlay.previewTextView(context).apply {
+            text = "こうほ│"
+            measure(unspecified, unspecified)
+        }
+        val noticeLine = TouchCandidateOverlay.statusTextView(context).apply {
+            text = "削除確認"
+            measure(unspecified, unspecified)
+        }
+        val supplementaryHeight = previewLine.measuredHeight + noticeLine.measuredHeight
+        val bottom = top + rows.touchOverlayHeight(width) + supplementaryHeight
+        val area = Rect(12, top, 12 + width, bottom)
+        try {
+            rows.show(active)
+            overlay.show(field, area, active, source, null)
+            val rowBox = rows.layoutParams as WindowManager.LayoutParams
+            overlay.show(field, area, withNotice, source, null)
+            val root = preview.rootView
+            val supplementaryBox = root.layoutParams as WindowManager.LayoutParams
+            assertTrue(rows.layoutParams === rowBox)
+            assertEquals(top, supplementaryBox.y)
+            assertEquals(supplementaryHeight, supplementaryBox.height)
+            assertEquals(rowBox.y, supplementaryBox.y + supplementaryBox.height)
+            assertFalse(supplementaryBox.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE != 0)
+            root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(supplementaryHeight, View.MeasureSpec.EXACTLY))
+            root.layout(0, 0, width, supplementaryHeight)
+            assertEquals(noticeLine.measuredHeight, scroll.height)
+            assertEquals(scroll.bottom, preview.top)
+            assertEquals(previewLine.measuredHeight, preview.height)
+            assertEquals(previewLine.text, preview.text)
+            assertEquals(withNotice.text, notice.text)
+            assertTrue(scroll.canScrollVertically(1))
+            scroll.scrollTo(0, notice.height)
+            assertTrue(scroll.scrollY > 0)
+
+            overlay.show(field, area, active, source, null)
+            assertTrue(rows.layoutParams === rowBox)
+            assertEquals(previewLine.text, preview.text)
+        } finally {
+            overlay.dismiss()
+            activity.destroy()
+        }
     }
 
     @Test fun `候補に隠れる文字やカーソルと座標不明時に読みを添える`() {

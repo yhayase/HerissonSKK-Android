@@ -23,24 +23,12 @@ import se.haya.skk.input.KeyboardColors
 internal class TouchCandidateOverlay(context: Context, private val rows: CandidateStatusView) {
     private val windows = context.getSystemService(WindowManager::class.java)
     private val statusDensity = context.resources.displayMetrics.density
-    private val status = TextView(context).apply {
-        id = R.id.input_status
-        textSize = 18f
-        setPadding(dp(16), dp(4), dp(16), dp(4))
-    }
+    private val status = statusTextView(context)
     private val statusScroll = ScrollView(context).apply {
         isFocusable = false
         addView(status)
     }
-    private val preview = TextView(context).apply {
-        id = R.id.candidate_composition_preview
-        textSize = 16f
-        maxLines = 1
-        setTextIsSelectable(false)
-        isFocusable = false
-        isClickable = false
-        setPadding(dp(16), dp(4), dp(16), dp(4))
-    }
+    private val preview = previewTextView(context)
     private val supplementary = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         isFocusable = false
@@ -85,10 +73,9 @@ internal class TouchCandidateOverlay(context: Context, private val rows: Candida
         }
 
         val remaining = above - area.top
-        val previewMinimum = preview.lineHeight + preview.paddingTop + preview.paddingBottom
-        val statusMinimum = if (presentation.text.isEmpty()) 0 else status.lineHeight + status.paddingTop + status.paddingBottom
-        val previewHeight = if (preview.text.isEmpty() || previewMinimum > remaining - statusMinimum) 0
-            else measuredHeight(preview, widthSpec, remaining - statusMinimum)
+        val statusMinimum = if (presentation.text.isEmpty()) 0 else statusLineHeight(status)
+        val previewHeight = if (preview.text.isEmpty()) 0 else
+            singleLineHeight(preview).takeIf { it <= remaining - statusMinimum } ?: 0
         if (previewHeight == 0) preview.text = ""
         preview.layoutParams.height = previewHeight
         status.text = presentation.text
@@ -96,7 +83,7 @@ internal class TouchCandidateOverlay(context: Context, private val rows: Candida
             val colors = KeyboardColors.resolve(parent.context)
             status.setTextColor(colors.text)
             status.setBackgroundColor(colors.panelBackground)
-            measuredHeight(statusScroll, widthSpec, minOf(remaining - previewHeight, dp(96)))
+            measuredHeight(statusScroll, widthSpec, minOf(remaining - previewHeight, maxOf(dp(96), statusMinimum)))
         }
         statusScroll.layoutParams.height = statusHeight
         val supplementaryHeight = previewHeight + statusHeight
@@ -155,6 +142,39 @@ internal class TouchCandidateOverlay(context: Context, private val rows: Candida
         private val lineBreaks = Regex("[\\r\\n\\u0085\\u2028\\u2029]")
         private const val MAX_PREVIEW_UTF16 = 96
         private const val PREVIEW_CLUSTERS_PER_SIDE = 10
+
+        internal fun statusTextView(context: Context): TextView = overlayTextView(context, R.id.input_status, 18f)
+
+        internal fun statusLineHeight(status: TextView): Int {
+            val metrics = status.paint.fontMetricsInt
+            return maxOf(status.lineHeight, metrics.bottom - metrics.top) +
+                status.compoundPaddingTop + status.compoundPaddingBottom
+        }
+
+        internal fun previewTextView(context: Context): TextView =
+            overlayTextView(context, R.id.candidate_composition_preview, 16f).apply {
+                maxLines = 1
+                setTextIsSelectable(false)
+                isFocusable = false
+                isClickable = false
+                isSaveEnabled = false
+            }
+
+        private fun overlayTextView(context: Context, viewId: Int, sizeSp: Float): TextView =
+            TextView(context).apply {
+                id = viewId
+                textSize = sizeSp
+                val density = resources.displayMetrics.density
+                val horizontal = (16 * density).toInt()
+                val vertical = (4 * density).toInt()
+                setPadding(horizontal, vertical, horizontal, vertical)
+            }
+
+        internal fun singleLineHeight(preview: TextView): Int {
+            val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            preview.measure(unspecified, unspecified)
+            return preview.measuredHeight
+        }
 
         internal fun layoutParams(box: Rect, token: IBinder, touchable: Boolean): WindowManager.LayoutParams =
             TouchRegistrationModal.layoutParams(box, token).apply {

@@ -7,15 +7,18 @@ import android.graphics.Insets
 import android.graphics.Rect
 import android.os.SystemClock
 import android.os.Looper
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import se.haya.skk.SkkInputMethodService
+import se.haya.skk.TouchCandidateOverlay
 import se.haya.skk.core.BasicSkkAction
 import se.haya.skk.core.InputMode
 import se.haya.skk.core.editing.EditCommand
@@ -574,22 +577,63 @@ class TouchKeyboardViewTest {
         assertTrue(view.height <= 300)
     }
 
-    @Test @Config(sdk = [35], qualifiers = "w600dp-h320dp-land")
-    fun `低い画面でも候補を入れる空きが入力先に残る`() {
-        val view = view().apply {
+    @Test @Config(qualifiers = "w600dp-h400dp-land-mdpi")
+    fun `背が低い横画面でも候補と大きな文字の読みと通知でキーの位置が動かない`() {
+        val app = RuntimeEnvironment.getApplication()
+        val context = app.createConfigurationContext(Configuration(app.resources.configuration).apply { fontScale = 2f })
+        val view = TouchKeyboardView(context) {}.apply {
             configure(TouchKeyboardSettings(layout = ScreenKeyboardLayout.TEN_KEY, tenKeyHeightDp = 400))
         }
-        val metrics = view.resources.displayMetrics
-        view.measure(View.MeasureSpec.makeMeasureSpec(metrics.widthPixels, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(metrics.heightPixels, View.MeasureSpec.AT_MOST))
-        view.layout(0, 0, view.measuredWidth, view.measuredHeight)
-        val freeHeight = metrics.heightPixels - view.height
-        assertTrue(freeHeight >= view.candidateStatusView.touchOverlayHeight(view.width))
+        val metrics = context.resources.displayMetrics
+        val safe = Rect(24, 48, metrics.widthPixels - 96, metrics.heightPixels)
+        val host = object : FrameLayout(context) {
+            override fun getWindowVisibleDisplayFrame(outRect: Rect) = outRect.set(safe)
+        }.apply {
+            addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        }
+        val active = se.haya.skk.CandidateStatusPresentation("",
+            menuItems = listOf(se.haya.skk.CandidateMenuItem(' ', "候補")))
+        fun layout() {
+            host.measure(View.MeasureSpec.makeMeasureSpec(metrics.widthPixels, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(metrics.heightPixels, View.MeasureSpec.EXACTLY))
+            host.layout(0, 0, host.measuredWidth, host.measuredHeight)
+        }
+        layout()
+        fun spaceAboveKeys(): Rect = TouchCandidateOverlay.availableAboveKeys(safe,
+            view.left + view.candidateAnchor.left, view.top + view.candidateAnchor.top, view.candidateAnchor.width)
+        val before = spaceAboveKeys()
+        view.candidateStatusView.show(active)
+        view.candidateStatusView.measure(View.MeasureSpec.makeMeasureSpec(safe.width(), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(safe.height(), View.MeasureSpec.AT_MOST))
+        val preview = TouchCandidateOverlay.previewTextView(context).apply { text = "こうほ│" }
+        val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        preview.measure(unspecified, unspecified)
+        view.requestLayout()
+        layout()
+        assertEquals(safe.top, before.top)
+        assertEquals(safe.width(), before.width())
+        assertTrue(preview.measuredHeight > 32)
+        val status = TouchCandidateOverlay.statusTextView(context).apply {
+            text = "辞書を更新しています"
+            measure(unspecified, unspecified)
+        }
+        val required = view.candidateStatusView.measuredHeight + preview.measuredHeight + status.measuredHeight
+        assertTrue("安全領域 $before に候補と読みと通知の高さ ${required}px が収まります", before.height() >= required)
+        assertEquals(before, spaceAboveKeys())
+        view.candidateStatusView.show(active.copy(text = "辞書を更新しています"))
+        view.requestLayout()
+        layout()
+        assertEquals(before, spaceAboveKeys())
+        view.candidateStatusView.show(se.haya.skk.CandidateStatusPresentation(""))
+        view.requestLayout()
+        layout()
+        assertEquals(before, spaceAboveKeys())
         assertEquals(0, view.candidateAnchor.height)
         assertEquals(0, view.characterArea.top)
     }
 
-    @Test fun `候補の測定値があっても10キーの高さと上端は変わらない`() {
+    @Test @Config(qualifiers = "w600dp-h720dp-mdpi")
+    fun `候補の測定値があっても10キーの高さと上端は変わらない`() {
         val view = view().apply { configure(TouchKeyboardSettings(layout = ScreenKeyboardLayout.TEN_KEY)) }
         val width = View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY)
         val height = View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.AT_MOST)

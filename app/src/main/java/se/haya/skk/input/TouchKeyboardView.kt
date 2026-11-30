@@ -25,6 +25,8 @@ import android.widget.SeekBar
 import android.widget.TextView
 import se.haya.skk.CandidateStatusView
 import se.haya.skk.R
+import se.haya.skk.TouchCandidateOverlay
+import se.haya.skk.TouchRegistrationModal
 import se.haya.skk.core.BasicSkkAction
 import se.haya.skk.core.editing.EditCommand
 import se.haya.skk.core.InputMode
@@ -41,6 +43,10 @@ internal class TouchKeyboardView(
     private val onCommand: (TouchKeyboardCommand) -> Unit,
 ) : LinearLayout(context) {
     val candidateStatusView = CandidateStatusView(context).apply { reserveTouchViewport = true }
+    // 候補に添える読みと通知は、編集中の文字や通知の有無に依存しない高さを使います。
+    private val previewHeightProbe = TouchCandidateOverlay.previewTextView(context).apply { text = "あ│" }
+    private val statusHeightProbe = TouchCandidateOverlay.statusTextView(context)
+    private var measuredCandidateViewport = Rect()
     val candidateAnchor = View(context).apply { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
     private val controller = TouchKeyboardController()
     private var keyboardSettings = TouchKeyboardSettings()
@@ -256,12 +262,7 @@ internal class TouchKeyboardView(
             val width = if (isTenKey) availableWidth * keyboardSettings.tenKeyWidthPercent / 100 else qwertyWidth(availableWidth)
             val position = if (isTenKey) keyboardSettings.tenKeyPositionPercent else keyboardSettings.qwertyPositionPercent
             val left = (availableWidth - width) * position / 100
-            val screenHeight = resources.displayMetrics.heightPixels
-            // 背の低い画面でも、文字面を移動させずに候補を開けるよう、表示中の高さに依存しない上限を使います。
-            val previewAllowance = if (adjustmentPanel == null) dp(32) else 0
-            val overlayHeight = minOf(candidateStatusView.touchOverlayHeight(availableWidth) + previewAllowance,
-                screenHeight / 3)
-            val screenKeyboardLimit = screenHeight - overlayHeight
+            val screenKeyboardLimit = keyboardHeightLimit(availableWidth)
             val availableHeight = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED)
                 screenKeyboardLimit else minOf(screenKeyboardLimit, MeasureSpec.getSize(heightMeasureSpec))
             val preferredHeight = dp(if (isTenKey) keyboardSettings.tenKeyHeightDp else keyboardSettings.qwertyHeightDp)
@@ -299,6 +300,24 @@ internal class TouchKeyboardView(
             }
         }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
+    private fun keyboardHeightLimit(keyboardWidth: Int): Int {
+        val viewport = TouchRegistrationModal.viewport(rootView)
+        measuredCandidateViewport = viewport
+        val safeHeight = if (viewport.isEmpty) resources.displayMetrics.heightPixels else viewport.height()
+        val keyboardLeft = IntArray(2).also(::getLocationOnScreen)[0]
+        val safeWidth = TouchCandidateOverlay.availableAboveKeys(viewport, keyboardLeft, viewport.bottom, keyboardWidth)
+            .width().takeIf { it > 0 } ?: keyboardWidth
+        val supplementaryHeight = if (adjustmentPanel == null) {
+            TouchCandidateOverlay.singleLineHeight(previewHeightProbe) + TouchCandidateOverlay.statusLineHeight(statusHeightProbe)
+        } else 0
+        val desiredOverlayHeight = candidateStatusView.touchOverlayHeight(safeWidth) + supplementaryHeight
+        // 極端に低い画面では文字面にも高さを残し、候補窓は実際の空きに収めます。
+        val heightWithoutPadding = (safeHeight - paddingBottom).coerceAtLeast(0)
+        val minimumKeyHeight = minOf(dp(TouchKeyboardSettings.TEN_KEY_HEIGHT_DP.first), heightWithoutPadding / 2)
+        val overlayHeight = minOf(desiredOverlayHeight, heightWithoutPadding - minimumKeyHeight)
+        return safeHeight - overlayHeight
     }
 
     private fun setMeasuredGeometry(view: View, width: Int, height: Int, left: Int) {
@@ -401,6 +420,7 @@ internal class TouchKeyboardView(
                 insets.systemWindowInsetBottom
             }
             applyBottomInset()
+            if (measuredCandidateViewport != TouchRegistrationModal.viewport(rootView)) requestLayout()
             insets
         }
         addView(candidateAnchor, LayoutParams(LayoutParams.MATCH_PARENT, 0))

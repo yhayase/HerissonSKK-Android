@@ -62,15 +62,17 @@ class TouchInputTest {
                         val firstKey = if (tenKey) "ABC" else "q"
                         awaitKey(firstKey)
                         device.waitForIdle()
-                        val initialKey = Rect().also(awaitKey(firstKey)::getBoundsInScreen)
                         // ボタンの上余白ではなく、複数の文字キーを持つ最初の行の境界を測ります。
-                        var row: AccessibilityNodeInfo? = awaitKey(firstKey).parent
-                        val peer = if (tenKey) "か" else "w"
-                        while (row != null && accessibilityDescendants(checkNotNull(row)).none {
-                            it.text?.toString() == peer || it.contentDescription?.toString() == peer
-                        }) row = row?.parent
-                        val firstRow = checkNotNull(row) { "文字キー行を特定できません: $firstKey" }
-                        val region = Rect().also(firstRow::getBoundsInScreen)
+                        fun firstRow(): AccessibilityNodeInfo {
+                            var row: AccessibilityNodeInfo? = awaitKey(firstKey).parent
+                            val peer = if (tenKey) "か" else "w"
+                            while (row != null && accessibilityDescendants(checkNotNull(row)).none {
+                                it.text?.toString() == peer || it.contentDescription?.toString() == peer
+                            }) row = row?.parent
+                            return checkNotNull(row) { "文字キー行を特定できません: $firstKey" }
+                        }
+                        val boundaryKey = Rect().also(awaitKey(firstKey)::getBoundsInScreen)
+                        val boundaryRegion = Rect().also(firstRow()::getBoundsInScreen)
                         fun viewport(): Rect {
                             val frame = Rect()
                             scenario.onActivity { activity ->
@@ -88,7 +90,7 @@ class TouchInputTest {
                             }
                             return value
                         }
-                        val initialViewport = viewport()
+                        val boundaryViewport = viewport()
                         val hostFrame = Rect()
                         scenario.onActivity { activity ->
                             activity.window.decorView.getGlobalVisibleRect(hostFrame)
@@ -96,16 +98,16 @@ class TouchInputTest {
                                 val insets = activity.window.decorView.rootWindowInsets
                                 val imeTop = activity.windowManager.currentWindowMetrics.bounds.bottom -
                                     checkNotNull(insets).getInsets(android.view.WindowInsets.Type.ime()).bottom
-                                assertEquals("IMEのInsetsと文字キー領域の境界が一致しません", region.top, imeTop)
+                                assertEquals("IMEのInsetsと文字キー領域の境界が一致しません", boundaryRegion.top, imeTop)
                             }
                         }
-                        val initialInsets = imeInsets()
+                        val boundaryInsets = imeInsets()
                         // 空の候補用ウィンドウが透明でもタッチを奪う退行を、ホストへの配送で検出します。
-                        val x = initialKey.centerX()
-                        val y = region.top - 1
+                        val x = boundaryKey.centerX()
+                        val y = boundaryRegion.top - 1
                         diagnostics = "noAnchor=$noAnchor tenKey=$tenKey display=${device.displayWidth}x${device.displayHeight} " +
-                            "key=$initialKey row=$region rowClass=${firstRow.className} viewport=$initialViewport " +
-                            "host=$hostFrame imeInsets=$initialInsets tap=($x,$y)"
+                            "key=$boundaryKey row=$boundaryRegion viewport=$boundaryViewport " +
+                            "host=$hostFrame imeInsets=$boundaryInsets tap=($x,$y)"
                         assertTrue("境界直上の座標が入力先ウィンドウ外です: $diagnostics", hostFrame.contains(x, y))
                         var before = 0
                         scenario.onActivity { before = it.receivedTouchDowns.size }
@@ -134,10 +136,19 @@ class TouchInputTest {
                             }
                             ready
                         }
+                        // 境界タップで別の入力欄が選ばれた場合の再配置と、候補による変化を区別します。
+                        val initialKey = Rect().also(awaitKey(firstKey)::getBoundsInScreen)
+                        val region = Rect().also(firstRow()::getBoundsInScreen)
+                        val initialViewport = viewport()
+                        val initialInsets = imeInsets()
+                        diagnostics += " refocusedKey=$initialKey refocusedRegion=$region " +
+                            "refocusedViewport=$initialViewport refocusedInsets=$initialInsets"
                         fun stableGeometry() {
                             device.waitForIdle()
                             assertEquals("候補の遷移でキー座標が移動しました", initialKey,
                                 Rect().also(awaitKey(firstKey)::getBoundsInScreen))
+                            assertEquals("候補の遷移で文字キー領域が移動しました", region,
+                                Rect().also(firstRow()::getBoundsInScreen))
                             assertEquals("候補の遷移で入力先の表示領域が変わりました", initialViewport, viewport())
                             assertEquals("候補の遷移でIMEのInsetsが変わりました", initialInsets, imeInsets())
                         }
@@ -147,6 +158,7 @@ class TouchInputTest {
                             assertTrue("候補行がキーの直上にありません: $frame / $initialKey",
                                 kotlin.math.abs(frame.bottom - region.top) <= 1)
                             assertTrue("候補が画面外です", frame.top >= 0 && frame.right <= device.displayWidth)
+                            var caretOverlapsRows = false
                             if (!noAnchor) {
                                 scenario.onActivity {
                                     val location = IntArray(2).also(editor::getLocationOnScreen)
@@ -155,10 +167,12 @@ class TouchInputTest {
                                         editor.layout.getPrimaryHorizontal(editor.selectionStart).toInt() - editor.scrollX
                                     val caretY = location[1] + editor.totalPaddingTop +
                                         editor.layout.getLineBaseline(line) - editor.scrollY
-                                    assertFalse("通常の入力先のカーソルを候補が覆っています", frame.contains(caretX, caretY))
+                                    caretOverlapsRows = frame.contains(caretX, caretY)
+                                    diagnostics = diagnostics.substringBefore(" caret=") +
+                                        " caret=($caretX,$caretY) rows=$frame overlap=$caretOverlapsRows"
                                 }
                             }
-                            if (noAnchor) assertCompositionPreviewVisible(frame)
+                            if (noAnchor || caretOverlapsRows) assertCompositionPreviewVisible(frame)
                         }
                         // 入力方式と独立した同じ読みを送り、候補UIの配列差だけを比較します。
                         fun reading() {
@@ -175,8 +189,7 @@ class TouchInputTest {
                         awaitText(editor, "にほん")
                         stableGeometry()
                         candidatesAdjacent()
-                        val convert = if (tenKey || device.findObject(UiSelector().text("変換")).exists()) "変換" else "空白"
-                        tap(convert)
+                        tapConversionSpace()
                         awaitNode("次の候補ページ", exact = true)
                         stableGeometry()
                         candidatesAdjacent()
@@ -217,6 +230,27 @@ class TouchInputTest {
             device.dumpWindowHierarchy(file)
             throw AssertionError("${error.message}\n$diagnostics\n$windows", error)
         }
+    }
+
+    private fun tapConversionSpace() {
+        device.waitForIdle()
+        var control: AccessibilityNodeInfo? = null
+        awaitCondition("画面キーボードの変換キーがありません") {
+            control = automation.windows.sortedBy {
+                if (it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) 0 else 1
+            }.mapNotNull { it.root }.filter { it.packageName?.toString() == SKK_PACKAGE }
+                .flatMap { accessibilityDescendants(it).toList() }.firstOrNull { node ->
+                    node.isVisibleToUser && node.isEnabled && node.isClickable &&
+                        listOf(node.text, node.contentDescription).any {
+                            it?.toString() in listOf("変換", "空白", "␣")
+                        }
+                }
+            control != null
+        }
+        val bounds = Rect().also(checkNotNull(control)::getBoundsInScreen)
+        assertTrue("変換キーの座標が空です", !bounds.isEmpty)
+        assertTrue("変換キーへタップを配送できません", device.click(bounds.centerX(), bounds.centerY()))
+        instrumentation.waitForIdleSync()
     }
 
     private fun assertCompositionPreviewVisible(rows: Rect) {
