@@ -5,7 +5,6 @@ import android.content.res.Configuration
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.RectF
-import android.os.Binder
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -52,6 +51,7 @@ class TouchCandidateOverlayTest {
             assertTrue(params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE != 0)
             assertTrue(params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL != 0)
             assertFalse(params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE != 0)
+            assertEquals(0, params.flags and WindowManager.LayoutParams.FLAG_SECURE)
             assertTrue(field.hasFocus())
 
             assertTrue(descendants(rows).single { it.isLongClickable }.performLongClick())
@@ -69,8 +69,6 @@ class TouchCandidateOverlayTest {
             overlay.dismiss()
             activity.destroy()
         }
-        val previewFlags = TouchCandidateOverlay.layoutParams(area, Binder(), touchable = false).flags
-        assertTrue(previewFlags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE != 0)
     }
 
     @Test fun `実測の一行分だけ空く場合も読みが候補行のすぐ上に収まる`() {
@@ -97,6 +95,8 @@ class TouchCandidateOverlayTest {
             val rowBox = rows.layoutParams as WindowManager.LayoutParams
             val previewBox = preview.rootView.layoutParams as WindowManager.LayoutParams
             assertEquals(previewText, preview.text.toString())
+            assertTrue(previewBox.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+            assertTrue(previewBox.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE != 0)
             assertEquals(top, previewBox.y)
             assertEquals(line.measuredHeight, previewBox.height)
             assertEquals(rowBox.y, previewBox.y + previewBox.height)
@@ -107,7 +107,7 @@ class TouchCandidateOverlayTest {
         }
     }
 
-    @Test fun `限られた高さでも読みとスクロールできる通知を候補行の上へ表示する`() {
+    @Test fun `通知だけが読みに重なるときも読みとスクロール可能な通知を候補行の上へ表示する`() {
         val activity = Robolectric.buildActivity(Activity::class.java).setup()
         val field = EditText(activity.get())
         activity.get().setContentView(field)
@@ -118,7 +118,10 @@ class TouchCandidateOverlayTest {
         val preview = ReflectionHelpers.getField<TextView>(overlay, "preview")
         val notice = ReflectionHelpers.getField<TextView>(overlay, "status")
         val scroll = ReflectionHelpers.getField<ScrollView>(overlay, "statusScroll")
-        val active = CandidateStatusPresentation("", menuItems = listOf(CandidateMenuItem(' ', "候補")))
+        val target = CandidateTapTarget(1, 1, 0, "候補", 0)
+        var tapped: CandidateTapTarget? = null
+        rows.setOnCandidateTapListener { tapped = it }
+        val active = CandidateStatusPresentation("", menuItems = listOf(CandidateMenuItem(' ', "候補", target = target)))
         val withNotice = active.copy(text = "削除確認\n対象の説明\ny: 削除する / n: 戻る")
         val source = EditorSession.TouchComposition("こうほ", 3)
         val top = 48
@@ -139,13 +142,22 @@ class TouchCandidateOverlayTest {
             rows.show(active)
             overlay.show(field, area, active, source, null)
             val rowBox = rows.layoutParams as WindowManager.LayoutParams
-            overlay.show(field, area, withNotice, source, null)
+            val nativeTop = rowBox.y - 21f
+            val visible = anchor(nativeTop, character = RectF(20f, nativeTop, 30f, nativeTop + 20f))
+            overlay.show(field, area, active, source, visible)
+            assertEquals("", preview.text.toString())
+            overlay.show(field, area, withNotice, null, visible)
+            val noticeBox = notice.rootView.layoutParams as WindowManager.LayoutParams
+            assertTrue(noticeBox.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+            assertTrue(nativeTop >= noticeBox.y)
+            overlay.show(field, area, withNotice, source, visible)
             val root = preview.rootView
             val supplementaryBox = root.layoutParams as WindowManager.LayoutParams
             assertTrue(rows.layoutParams === rowBox)
             assertEquals(top, supplementaryBox.y)
             assertEquals(supplementaryHeight, supplementaryBox.height)
             assertEquals(rowBox.y, supplementaryBox.y + supplementaryBox.height)
+            assertTrue(supplementaryBox.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
             assertFalse(supplementaryBox.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE != 0)
             root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(supplementaryHeight, View.MeasureSpec.EXACTLY))
@@ -155,6 +167,8 @@ class TouchCandidateOverlayTest {
             assertEquals(previewLine.measuredHeight, preview.height)
             assertEquals(previewLine.text, preview.text)
             assertEquals(withNotice.text, notice.text)
+            assertTrue(descendants(rows).single { it.contentDescription == "候補" }.performClick())
+            assertEquals(target, tapped)
             assertTrue(scroll.canScrollVertically(1))
             scroll.scrollTo(0, notice.height)
             assertTrue(scroll.scrollY > 0)

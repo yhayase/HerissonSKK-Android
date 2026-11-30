@@ -52,39 +52,38 @@ internal class TouchCandidateOverlay(context: Context, private val rows: Candida
         val width = area.width()
         val widthSpec = View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY)
         var above = area.bottom
+        var rowBox: Rect? = null
         if (presentation.menuItems.isNotEmpty()) {
             rows.measure(widthSpec, View.MeasureSpec.makeMeasureSpec(area.height(), View.MeasureSpec.AT_MOST))
             val box = Rect(area.left, above - rows.measuredHeight, area.right, above)
             if (attach(rows, token, box, touchable = true)) {
                 rows.annotationWindowParent = parent
                 above = box.top
-                val colors = KeyboardColors.resolve(parent.context)
-                preview.setTextColor(colors.text)
-                preview.setBackgroundColor(colors.functionBackground)
-                preview.text = source?.takeIf { needsPreview(cursor, box) }?.let {
-                    previewText(it) { text ->
-                        preview.paint.measureText(text) <= width - preview.paddingLeft - preview.paddingRight
-                    }
-                }.orEmpty()
-            } else preview.text = ""
-        } else {
-            remove(rows)
-            preview.text = ""
-        }
+                rowBox = box
+            }
+        } else remove(rows)
 
         val remaining = above - area.top
-        val statusMinimum = if (presentation.text.isEmpty()) 0 else statusLineHeight(status)
+        status.text = presentation.text
+        val colors = KeyboardColors.resolve(parent.context)
+        status.setTextColor(colors.text)
+        status.setBackgroundColor(colors.panelBackground)
+        val statusMinimum = if (status.text.isEmpty()) 0 else statusLineHeight(status)
+        val noticeHeight = if (status.text.isEmpty()) 0 else
+            measuredHeight(statusScroll, widthSpec, minOf(remaining, maxOf(dp(96), statusMinimum)))
+        preview.setTextColor(colors.text)
+        preview.setBackgroundColor(colors.functionBackground)
+        preview.text = if (source != null && rowBox != null &&
+            needsPreview(cursor, Rect(rowBox.left, above - noticeHeight, rowBox.right, rowBox.bottom))) {
+            previewText(source) { text ->
+                preview.paint.measureText(text) <= width - preview.paddingLeft - preview.paddingRight
+            }
+        } else ""
         val previewHeight = if (preview.text.isEmpty()) 0 else
             singleLineHeight(preview).takeIf { it <= remaining - statusMinimum } ?: 0
         if (previewHeight == 0) preview.text = ""
         preview.layoutParams.height = previewHeight
-        status.text = presentation.text
-        val statusHeight = if (status.text.isEmpty()) 0 else {
-            val colors = KeyboardColors.resolve(parent.context)
-            status.setTextColor(colors.text)
-            status.setBackgroundColor(colors.panelBackground)
-            measuredHeight(statusScroll, widthSpec, minOf(remaining - previewHeight, maxOf(dp(96), statusMinimum)))
-        }
+        val statusHeight = minOf(noticeHeight, remaining - previewHeight)
         statusScroll.layoutParams.height = statusHeight
         val supplementaryHeight = previewHeight + statusHeight
         if (supplementaryHeight > 0) {
@@ -119,7 +118,7 @@ internal class TouchCandidateOverlay(context: Context, private val rows: Candida
                 Build.VERSION.SDK_INT == 26 && (previous.box.left != box.left || previous.box.top != box.top))) {
             remove(view)
         }
-        val params = layoutParams(box, token, touchable)
+        val params = layoutParams(box, token, touchable, secure = view === supplementary)
         return try {
             if (view in attachments) windows.updateViewLayout(view, params)
             else windows.addView(view, params)
@@ -176,10 +175,11 @@ internal class TouchCandidateOverlay(context: Context, private val rows: Candida
             return preview.measuredHeight
         }
 
-        internal fun layoutParams(box: Rect, token: IBinder, touchable: Boolean): WindowManager.LayoutParams =
+        private fun layoutParams(box: Rect, token: IBinder, touchable: Boolean, secure: Boolean): WindowManager.LayoutParams =
             TouchRegistrationModal.layoutParams(box, token).apply {
                 flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    (if (touchable) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+                    (if (touchable) 0 else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) or
+                    (if (secure) WindowManager.LayoutParams.FLAG_SECURE else 0)
                 title = "SKK 候補"
             }
 
@@ -189,7 +189,7 @@ internal class TouchCandidateOverlay(context: Context, private val rows: Candida
                 minOf(viewport.right, keyLeft + keyWidth), minOf(keyTop, viewport.bottom))
         }
 
-        internal fun needsPreview(info: CursorAnchorInfo?, rows: Rect): Boolean {
+        internal fun needsPreview(info: CursorAnchorInfo?, covered: Rect): Boolean {
             if (info == null || info.selectionStart != info.selectionEnd || info.selectionStart < 0) return true
             fun isVisible(flags: Int): Boolean = flags and CursorAnchorInfo.FLAG_HAS_VISIBLE_REGION != 0 &&
                 flags and CursorAnchorInfo.FLAG_HAS_INVISIBLE_REGION == 0
@@ -204,8 +204,8 @@ internal class TouchCandidateOverlay(context: Context, private val rows: Candida
                 return rect.left.isFinite() && rect.right.isFinite() && rect.top.isFinite() &&
                     rect.bottom.isFinite() && rect.bottom > rect.top
             }
-            fun overlaps(rect: RectF): Boolean = rect.right >= rows.left && rect.left < rows.right &&
-                rect.bottom > rows.top && rect.top < rows.bottom
+            fun overlaps(rect: RectF): Boolean = rect.right >= covered.left && rect.left < covered.right &&
+                rect.bottom > covered.top && rect.top < covered.bottom
             val caret = RectF(info.insertionMarkerHorizontal, info.insertionMarkerTop,
                 info.insertionMarkerHorizontal, info.insertionMarkerBottom)
             if (!isUsable(caret) || overlaps(caret)) return true

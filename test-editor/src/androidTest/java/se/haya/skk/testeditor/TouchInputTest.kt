@@ -255,47 +255,40 @@ class TouchInputTest {
 
     private fun assertCompositionPreviewVisible(rows: Rect) {
         try {
-            // Android は操作不可の窓を読み上げツリーから除くため、実ウィンドウと描画も検査します。
+            // Android は操作不可の窓を読み上げツリーから除くため、実ウィンドウの表示と保護属性を検査します。
             val preview = automation.windows.mapNotNull { it.root }.flatMap {
                 it.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/candidate_composition_preview")
             }.firstOrNull { it.isVisibleToUser }
             if (preview != null) {
                 val bounds = Rect().also(preview::getBoundsInScreen)
                 assertTrue("読みプレビューが空です", !bounds.isEmpty && !preview.text.isNullOrEmpty())
-                return
             }
             val windows = device.executeShellCommand("dumpsys window windows")
             val boxes = windows.split(Regex("(?m)^  Window #\\d+ ")).filter {
                 it.substringBefore("\n").contains("SKK 候補") && it.contains("package=$SKK_PACKAGE ") &&
-                    it.contains("NOT_TOUCHABLE") && it.contains("mHasSurface=true") &&
+                    (preview != null || it.contains("NOT_TOUCHABLE")) && it.contains("mHasSurface=true") &&
                     it.contains("isOnScreen=true") && it.contains("isVisible=true")
             }.mapNotNull { block ->
                 Regex("mFrame=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\]")
                     .find(block)?.groupValues?.drop(1)?.map(String::toInt)?.let {
-                        Rect(it[0], it[1], it[2], it[3])
+                        Rect(it[0], it[1], it[2], it[3]) to block
                     }
             }
-            val box = boxes.firstOrNull {
-                it.bottom == rows.top && it.left == rows.left && it.right == rows.right &&
-                    !it.isEmpty && it.top >= 0
+            val previewBounds = preview?.let { node -> Rect().also(node::getBoundsInScreen) }
+            val window = boxes.firstOrNull { (bounds, _) ->
+                bounds.bottom == rows.top && bounds.left == rows.left && bounds.right == rows.right &&
+                    !bounds.isEmpty && bounds.top >= 0 &&
+                    (previewBounds == null || bounds.contains(previewBounds))
             }
-            assertTrue("候補行の直上に可視の読みプレビュー窓がありません: $boxes / $rows", box != null)
-            val bounds = checkNotNull(box)
-            val bitmap = checkNotNull(automation.takeScreenshot()) { "読みプレビューを撮影できません" }
-            try {
-                val background = bitmap.getPixel(bounds.right - 2, bounds.centerY())
-                var ink = 0
-                for (y in bounds.top + 1 until bounds.bottom - 1) {
-                    for (x in bounds.left + 1 until bounds.right - 1) {
-                        val pixel = bitmap.getPixel(x, y)
-                        val difference = kotlin.math.abs(android.graphics.Color.red(pixel) - android.graphics.Color.red(background)) +
-                            kotlin.math.abs(android.graphics.Color.green(pixel) - android.graphics.Color.green(background)) +
-                            kotlin.math.abs(android.graphics.Color.blue(pixel) - android.graphics.Color.blue(background))
-                        if (difference > 120) ink++
-                    }
+            assertTrue("候補行の直上に可視の読みプレビュー窓がありません: ${boxes.map { it.first }} / $rows", window != null)
+            val (_, attributes) = checkNotNull(window)
+            // dumpsys の記号表記と旧版の16進数表記の両方で FLAG_SECURE を確認します。
+            val secure = Regex("\\bSECURE\\b").containsMatchIn(attributes) ||
+                Regex("\\b(?:fl|flags)=(?:0x)?([0-9a-fA-F]+)\\b").findAll(attributes).any {
+                    val flags = it.groupValues[1].toLongOrNull(16) ?: 0L
+                    flags and android.view.WindowManager.LayoutParams.FLAG_SECURE.toLong() != 0L
                 }
-                assertTrue("読みプレビュー窓に文字・カーソルの描画がありません: $bounds", ink > 20)
-            } finally { bitmap.recycle() }
+            assertTrue("読みプレビュー窓に FLAG_SECURE がありません: $attributes", secure)
         } catch (error: Throwable) {
             val folder = java.io.File(instrumentation.targetContext.filesDir, "candidate-transitions").apply { mkdirs() }
             automation.takeScreenshot()?.let { bitmap ->
