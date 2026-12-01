@@ -24,8 +24,8 @@ class PhysicalInputPopupTest {
     private val viewport = Rect(0, 24, 320, 616)
 
     @Test
-    @Config(sdk = [30])
-    fun `Android 11 の物理候補窓とモード窓は追加時も更新時もキャプチャから除外する`() {
+    @Config(sdk = [30, 31, 32])
+    fun `Android 11 から 12L の物理候補窓とモード窓は追加時も更新時もキャプチャから除外する`() {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()
             val parent = View(activity)
