@@ -20,6 +20,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
+import androidx.test.uiautomator.Direction
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import java.nio.charset.StandardCharsets
@@ -518,21 +519,25 @@ class SafDictionaryE2eTest {
     }
 
     private fun findExactAppTextWithScroll(text: String): AccessibilityNodeInfo? {
-        repeat(4) {
-            device.swipe(device.displayWidth / 2, device.displayHeight / 5,
-                device.displayWidth / 2, device.displayHeight * 4 / 5, 16)
-            device.waitForIdle()
-        }
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
+        var direction = Direction.UP
+        var reachedEnd = false
         while (SystemClock.uptimeMillis() < deadline) {
-            automation.windows.asSequence().mapNotNull { it.root }
-                .filter { it.packageName?.toString() == SKK_PACKAGE }
-                .flatMap { descendants(it).asSequence() }
-                .firstOrNull { it.isVisibleToUser && (it.text?.toString() == text || it.contentDescription?.toString() == text) }
-                ?.let { return it }
-            device.swipe(device.displayWidth / 2, device.displayHeight * 4 / 5,
-                device.displayWidth / 2, device.displayHeight / 5, 16)
-            device.waitForIdle()
+            val list = device.findObject(By.res(SKK_PACKAGE, "recycler_view"))
+            if (list == null) {
+                SystemClock.sleep(POLL_MS)
+                continue
+            }
+            descendants(list.accessibilityNodeInfo).firstOrNull {
+                it.isVisibleToUser && (it.text?.toString() == text || it.contentDescription?.toString() == text)
+            }?.let { return it }
+            if (reachedEnd) return null
+
+            // 一覧の表示領域を半画面ずつ進め、スクロール前後の表示を重ねて項目を探します。
+            if (!list.scroll(direction, 0.5f)) {
+                if (direction == Direction.DOWN) reachedEnd = true
+                direction = Direction.DOWN
+            }
         }
         return null
     }
