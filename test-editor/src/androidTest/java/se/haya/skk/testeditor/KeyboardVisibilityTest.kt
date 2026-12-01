@@ -105,7 +105,8 @@ class KeyboardVisibilityTest {
                 var ready = false
                 scenario.onActivity { activity ->
                     val manager = activity.input.context.getSystemService(InputMethodManager::class.java)
-                    ready = activity.inputConnectionCreated && activity.input.hasFocus() && manager.isActive(activity.input)
+                    ready = activity.inputConnectionCreated && activity.input.hasFocus() &&
+                        activity.input.hasWindowFocus() && manager.isActive(activity.input)
                 }
                 ready
             }
