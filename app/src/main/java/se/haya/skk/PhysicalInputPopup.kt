@@ -105,6 +105,8 @@ internal class PhysicalInputPopup(
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 (if (view === mode) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0),
             PixelFormat.TRANSLUCENT).apply {
+            // Android 11 は入力先の画面キャプチャ制限を IME の子窓に引き継ぎません。
+            if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R) flags = flags or WindowManager.LayoutParams.FLAG_SECURE
             this.token = token
             gravity = Gravity.TOP or Gravity.LEFT
             x = box.left
