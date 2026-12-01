@@ -28,6 +28,7 @@ import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.Closeable
 
 /** 実IMEの公開タッチUIだけで、変換・登録・保護入力・IME選択を確認します。 */
 @RunWith(AndroidJUnit4::class)
@@ -54,11 +55,7 @@ class TouchInputTest {
                     val intent = android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
                         .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
                         .putExtra(InputTestActivity.EXTRA_CONNECTION_MODE, if (noAnchor) "no_anchor" else "")
-                    ActivityScenario.launch<InputTestActivity>(intent).use { scenario ->
-                        val editor = scenario.editorStartingWith("複数行 A")
-                        requestKeyboard(editor)
-                        awaitKey("q")
-                        if (tenKey) tap("10キーへ切替")
+                    withCandidateEditor(intent, tenKey) { scenario, editor ->
                         val firstKey = if (tenKey) "ABC" else "q"
                         awaitKey(firstKey)
                         device.waitForIdle()
@@ -216,7 +213,6 @@ class TouchInputTest {
                         scenario.onActivity {
                             assertEquals("候補確定で入力先アクションが配送されました", 0, it.editorActionCount)
                         }
-                        if (tenKey) tap("QWERTYへ切替")
                     }
                 }
             }
@@ -229,6 +225,28 @@ class TouchInputTest {
             val file = java.io.File(instrumentation.targetContext.getExternalFilesDir(null), "candidate-transition-failure.xml")
             device.dumpWindowHierarchy(file)
             throw AssertionError("${error.message}\n$diagnostics\n$windows", error)
+        }
+    }
+
+    private fun withCandidateEditor(
+        intent: android.content.Intent,
+        tenKey: Boolean,
+        block: (ActivityScenario<InputTestActivity>, EditText) -> Unit,
+    ) {
+        ActivityScenario.launch<InputTestActivity>(intent).use { scenario ->
+            val editor = scenario.editorStartingWith("複数行 A")
+            requestKeyboard(editor)
+            awaitKey("q")
+            // 途中で検査に失敗しても、入力先を閉じる前に公開操作で配列を戻します。
+            Closeable {
+                if (tenKey) {
+                    tap("QWERTYへ切替")
+                    awaitKey("q")
+                }
+            }.use {
+                if (tenKey) tap("10キーへ切替")
+                block(scenario, editor)
+            }
         }
     }
 
@@ -254,41 +272,39 @@ class TouchInputTest {
     }
 
     private fun assertCompositionPreviewVisible(rows: Rect) {
+        var windows = ""
+        var frames = emptyList<Rect>()
         try {
             // Android は操作不可の窓を読み上げツリーから除くため、実ウィンドウの表示と保護属性を検査します。
-            val preview = automation.windows.mapNotNull { it.root }.flatMap {
-                it.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/candidate_composition_preview")
-            }.firstOrNull { it.isVisibleToUser }
-            if (preview != null) {
-                val bounds = Rect().also(preview::getBoundsInScreen)
-                assertTrue("読みプレビューが空です", !bounds.isEmpty && !preview.text.isNullOrEmpty())
-            }
-            val windows = device.executeShellCommand("dumpsys window windows")
-            val boxes = windows.split(Regex("(?m)^  Window #\\d+ ")).filter {
-                it.substringBefore("\n").contains("SKK 候補") && it.contains("package=$SKK_PACKAGE ") &&
-                    (preview != null || it.contains("NOT_TOUCHABLE")) && it.contains("mHasSurface=true") &&
-                    it.contains("isOnScreen=true") && it.contains("isVisible=true")
-            }.mapNotNull { block ->
-                Regex("mFrame=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\]")
-                    .find(block)?.groupValues?.drop(1)?.map(String::toInt)?.let {
-                        Rect(it[0], it[1], it[2], it[3]) to block
-                    }
-            }
-            val previewBounds = preview?.let { node -> Rect().also(node::getBoundsInScreen) }
-            val window = boxes.firstOrNull { (bounds, _) ->
-                bounds.bottom == rows.top && bounds.left == rows.left && bounds.right == rows.right &&
-                    !bounds.isEmpty && bounds.top >= 0 &&
-                    (previewBounds == null || bounds.contains(previewBounds))
-            }
-            assertTrue("候補行の直上に可視の読みプレビュー窓がありません: ${boxes.map { it.first }} / $rows", window != null)
-            val (_, attributes) = checkNotNull(window)
-            // dumpsys の記号表記と旧版の16進数表記の両方で FLAG_SECURE を確認します。
-            val secure = Regex("\\bSECURE\\b").containsMatchIn(attributes) ||
-                Regex("\\b(?:fl|flags)=(?:0x)?([0-9a-fA-F]+)\\b").findAll(attributes).any {
-                    val flags = it.groupValues[1].toLongOrNull(16) ?: 0L
-                    flags and android.view.WindowManager.LayoutParams.FLAG_SECURE.toLong() != 0L
+            awaitCondition("候補行の直上に可視で FLAG_SECURE の読みプレビュー窓がありません: $rows") {
+                val currentRows = findVisibleImeId("candidate_status_container")?.let { node ->
+                    Rect().also(node::getBoundsInScreen)
+                } ?: return@awaitCondition false
+                val preview = findVisibleImeId("candidate_composition_preview")
+                val previewBounds = preview?.let { node -> Rect().also(node::getBoundsInScreen) }
+                // 読みプレビューは別の窓で描画されるため、候補行に続いて表示されるまで待ちます。
+                windows = shell("dumpsys window windows")
+                val boxes = windows.split(Regex("(?m)^  Window #\\d+ ")).filter {
+                    it.substringBefore("\n").contains("SKK 候補") && it.contains("package=$SKK_PACKAGE ") &&
+                        (preview != null || it.contains("NOT_TOUCHABLE")) && it.contains("mHasSurface=true") &&
+                        it.contains("isOnScreen=true") && it.contains("isVisible=true")
+                }.mapNotNull { block ->
+                    Regex("mFrame=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\]")
+                        .find(block)?.groupValues?.drop(1)?.map(String::toInt)?.let {
+                            Rect(it[0], it[1], it[2], it[3]) to block
+                        }
                 }
-            assertTrue("読みプレビュー窓に FLAG_SECURE がありません: $attributes", secure)
+                frames = boxes.map { it.first }
+                if (currentRows.left != rows.left || currentRows.right != rows.right || currentRows.bottom != rows.bottom ||
+                    (previewBounds != null && (previewBounds.isEmpty || preview?.text.isNullOrEmpty()))) {
+                    return@awaitCondition false
+                }
+                boxes.any { (bounds, attributes) ->
+                    bounds.bottom == currentRows.top && bounds.left == currentRows.left &&
+                        bounds.right == currentRows.right && !bounds.isEmpty && bounds.top >= 0 &&
+                        (previewBounds == null || bounds.contains(previewBounds)) && hasSecureWindowFlag(attributes)
+                }
+            }
         } catch (error: Throwable) {
             val folder = java.io.File(instrumentation.targetContext.filesDir, "candidate-transitions").apply { mkdirs() }
             automation.takeScreenshot()?.let { bitmap ->
@@ -298,21 +314,31 @@ class TouchInputTest {
                 bitmap.recycle()
             }
             device.dumpWindowHierarchy(java.io.File(folder, "preview.xml"))
-            java.io.File(folder, "windows.txt").writeText(device.executeShellCommand("dumpsys window windows"))
-            throw error
+            java.io.File(folder, "windows.txt").writeText(windows.ifEmpty { shell("dumpsys window windows") })
+            throw AssertionError("${error.message} 検出した候補窓: $frames", error)
         }
     }
+
+    private fun hasSecureWindowFlag(attributes: String): Boolean =
+        // dumpsys の記号表記と旧版の16進数表記の両方で FLAG_SECURE を確認します。
+        Regex("\\bSECURE\\b").containsMatchIn(attributes) ||
+            Regex("\\b(?:fl|flags)=(?:0x)?([0-9a-fA-F]+)\\b").findAll(attributes).any {
+                val flags = it.groupValues[1].toLongOrNull(16) ?: 0L
+                flags and android.view.WindowManager.LayoutParams.FLAG_SECURE.toLong() != 0L
+            }
 
     private fun awaitImeId(name: String): AccessibilityNodeInfo {
         var node: AccessibilityNodeInfo? = null
         awaitCondition("IMEに表示がありません: $name") {
-            node = automation.windows.mapNotNull { it.root }.flatMap {
-                it.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/$name")
-            }.firstOrNull { it.isVisibleToUser }
+            node = findVisibleImeId(name)
             node != null
         }
         return checkNotNull(node)
     }
+
+    private fun findVisibleImeId(name: String): AccessibilityNodeInfo? = automation.windows.mapNotNull { it.root }
+        .flatMap { it.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/$name") }
+        .firstOrNull { it.isVisibleToUser }
 
     @Test fun touchOnlyConversionCandidateAndRecursiveRegistration() {
         launch().use { scenario ->
@@ -368,27 +394,25 @@ class TouchInputTest {
             awaitNoComposition(editor)
             awaitText(counter, "入力先への Enter／アクション: 0 回")
 
-            scenario.onActivity { editor.setText("") }
             awaitKey("q")
             touchRomaji("Tesuto")
             tap("␣")
-            awaitText(editor, "てすと")
+            awaitText(editor, "日本てすと")
             val shownCandidate = awaitNode("候補", exact = false).let {
                 (it.contentDescription ?: it.text).toString().substringBefore("、注釈: ")
             }
             tapTextPrefix(shownCandidate)
-            awaitText(editor, shownCandidate)
+            awaitText(editor, "日本$shownCandidate")
             awaitNoComposition(editor)
 
-            scenario.onActivity { editor.setText("") }
             awaitKey("q")
             touchRomaji("Nihon")
             tap("␣")
             tap("a")
-            awaitText(editor, "日本あ")
+            awaitText(editor, "日本${shownCandidate}日本あ")
+            awaitNoComposition(editor)
             awaitText(counter, "入力先への Enter／アクション: 0 回")
 
-            scenario.onActivity { editor.setText("") }
             awaitKey("q")
             touchRomaji("Mitorokupamyu")
             tap("␣")
@@ -480,24 +504,22 @@ class TouchInputTest {
             awaitNoComposition(editor)
             awaitText(counter, "入力先への Enter／アクション: 0 回")
 
-            scenario.onActivity { editor.setText("") }
             awaitKey("q")
             touchRomaji("Mitoro")
-            awaitText(editor, "みとろ")
+            awaitText(editor, "日本みとろ")
             awaitNode("みとろ", exact = true)
             tap("確定")
             awaitNoComposition(editor)
-            assertEquals("みとろ", text(editor))
+            assertEquals("日本みとろ", text(editor))
             awaitText(counter, "入力先への Enter／アクション: 0 回")
 
-            scenario.onActivity { editor.setText("") }
             awaitKey("q")
             touchRomaji("Ni")
-            awaitText(editor, "に")
+            awaitText(editor, "日本みとろに")
             tap("あ")
             awaitNoComposition(editor)
             tap("q")
-            awaitText(editor, "にq")
+            awaitText(editor, "日本みとろにq")
             awaitText(counter, "入力先への Enter／アクション: 0 回")
         }
     }
@@ -517,12 +539,11 @@ class TouchInputTest {
             awaitText(editor, "日本")
             awaitNoComposition(editor)
 
-            scenario.onActivity { editor.setText("") }
             // 送り入力の開始前に、辞書の「かk /書/[く/書/]/」から「書く」を予測します。
             touchRomaji("Ka")
             awaitNode("書く", exact = false)
             tapTextPrefix("書く")
-            awaitText(editor, "書く")
+            awaitText(editor, "日本書く")
             awaitNoComposition(editor)
             awaitText(counter, "入力先への Enter／アクション: 0 回")
         }
@@ -542,12 +563,12 @@ class TouchInputTest {
             awaitNoComposition(editor)
 
             tap("q")
-            scenario.onActivity { editor.setText("") }
             touchRomaji("Nihon")
+            awaitText(editor, "書クにほn")
             tap(".")
             awaitNode("▶", exact = true)
             tapTextPrefix("日本。")
-            awaitText(editor, "日本。")
+            awaitText(editor, "書ク日本。")
             awaitNoComposition(editor)
             awaitText(counter, "入力先への Enter／アクション: 0 回")
         }
@@ -889,7 +910,7 @@ class TouchInputTest {
 
     private fun shell(command: String): String = android.os.ParcelFileDescriptor.AutoCloseInputStream(
         automation.executeShellCommand(command),
-    ).bufferedReader().use { it.readText() }
+    ).bufferedReader(Charsets.UTF_8).use { it.readText() }
 
     private fun accessibilityDescendants(node: AccessibilityNodeInfo): Sequence<AccessibilityNodeInfo> = sequence {
         yield(node)
