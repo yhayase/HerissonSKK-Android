@@ -152,6 +152,7 @@ class CandidateDisplayE2eTest {
 
     @Test fun menuPageShowsFirstAndLastLabelsWithoutScrolling() {
         configurePhysicalCandidateDefaults()
+        val fixtureWords = (1..10).map { "候補$it" }.toSet()
         ActivityScenario.launch<InputTestActivity>(
             android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
                 .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true),
@@ -162,86 +163,39 @@ class CandidateDisplayE2eTest {
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             type("Tesuto ")
             awaitCondition("最初のインライン候補が入力先へ表示されません") {
-                editorText(editor).matches(Regex("候補[0-9]+"))
+                editorText(editor) in fixtureWords
             }
             val firstInline = editorText(editor)
             assertFalse("インライン候補を物理候補一覧へ表示しました",
                 hasViewId("candidate_status_container"))
             key(KeyEvent.KEYCODE_SPACE)
             awaitCondition("次のインライン候補へ進みません") {
-                editorText(editor).matches(Regex("候補[0-9]+")) && editorText(editor) != firstInline
+                val displayed = editorText(editor)
+                displayed in fixtureWords && displayed != firstInline
             }
             val secondInline = editorText(editor)
             assertFalse("2番目のインライン候補を物理候補一覧へ表示しました",
                 hasViewId("candidate_status_container"))
             key(KeyEvent.KEYCODE_SPACE)
-            fun pageHead(): String = Regex("a: (候補[0-9]+)")
-                .find(awaitCandidate("a: 候補").contentDescription.toString())!!.groupValues[1]
-            val initialHead = pageHead()
-            // ノード生成直後は IME の高さが更新前の場合があるため、全行の配置完了を待ちます。
-            awaitCondition("候補一覧の全行がスクロールなしで可視になりません") {
-                val node = awaitViewId("candidate_status_container")
-                val frame = Rect().also(node::getBoundsInScreen)
-                val currentRows = descendants(node).filter {
-                    it.contentDescription?.toString()?.matches(Regex("[asdfjkl]: 候補[0-9]+.*")) == true
-                }
-                currentRows.isNotEmpty() && currentRows.all {
-                    val bounds = Rect().also(it::getBoundsInScreen)
-                    val fullBounds = Rect().also(it::getBoundsInParent)
-                    it.isVisibleToUser && !bounds.isEmpty && frame.contains(bounds) &&
-                        bounds.height() == fullBounds.height()
-                }
-            }
-            val containerNode = awaitViewId("candidate_status_container")
-            val rows = descendants(containerNode).filter {
-                it.contentDescription?.toString()?.matches(Regex("[asdfjkl]: 候補[0-9]+.*")) == true
-            }
-            assertTrue("候補ページが空です", rows.isNotEmpty())
-            val pageSize = rows.size
-            assertTrue("候補ラベルの上限を超えています", pageSize <= 7)
-            if (rows.size >= 2) {
-                val first = Rect().also(rows[0]::getBoundsInScreen)
-                val second = Rect().also(rows[1]::getBoundsInScreen)
-                assertTrue("物理候補が縦に並んでいません", second.top >= first.bottom)
-            }
-            assertEquals("候補ラベルがページ内の順序と一致しません", "asdfjkl".take(pageSize),
-                rows.joinToString("") { it.contentDescription.toString().take(1) })
-            val container = Rect().also(containerNode::getBoundsInScreen)
-            rows.forEach { row ->
-                val bounds = Rect().also(row::getBoundsInScreen)
-                assertTrue("候補行が可視ではありません: ${row.text}", row.isVisibleToUser && !bounds.isEmpty)
-                assertTrue("スクロールなしで候補行全体を表示できません: $bounds / $container", container.contains(bounds))
-                val fullBounds = Rect().also(row::getBoundsInParent)
-                assertEquals("候補行が親の表示領域で縦に切れています: ${row.text}",
-                    fullBounds.height(), bounds.height())
-            }
-            rows.forEach { tile ->
-                assertTrue("候補タイルの読み上げに注釈がありません", tile.contentDescription.toString().contains("注釈:"))
-            }
-            assertCandidateBounds()
+            val firstPage = awaitMenuPage("候補一覧の全行がスクロールなしで可視になりません")
+            val initialHead = firstPage.rows.first().word
+            assertCandidateBounds(firstPage.bounds)
             assertFalse("一覧に単独候補の表示が重複しています",
                 hasViewId("inline_candidate_annotation"))
             assertEquals(initialHead, editorText(editor))
-            val firstPageWords = rows.map {
-                Regex("候補[0-9]+").find(it.contentDescription.toString())!!.value
-            }
+            val firstPageWords = firstPage.rows.map { it.word }
             assertTrue("インライン候補が候補メニューへ再表示されました",
                 firstPageWords.none { it == firstInline || it == secondInline })
             key(KeyEvent.KEYCODE_SPACE)
-            awaitCondition("次ページへ進みません") { pageHead() != initialHead }
-            val nextPageWords = descendants(awaitViewId("candidate_status_container")).mapNotNull {
-                Regex("^[asdfjkl]: (候補[0-9]+)").find(it.contentDescription?.toString().orEmpty())
-                    ?.groupValues?.get(1)
-            }
+            val nextPage = awaitMenuPage("次ページへ進みません") { it.rows.first().word != initialHead }
             assertTrue("隣接する候補ページが重複しています",
-                firstPageWords.toSet().intersect(nextPageWords.toSet()).isEmpty())
+                firstPageWords.toSet().intersect(nextPage.rows.map { it.word }.toSet()).isEmpty())
             type("x")
-            awaitCondition("前ページで元の候補ページへ戻りません") { pageHead() == initialHead }
-            val restoredPageWords = descendants(awaitViewId("candidate_status_container")).mapNotNull {
-                Regex("^[asdfjkl]: (候補[0-9]+)").find(it.contentDescription?.toString().orEmpty())
-                    ?.groupValues?.get(1)
+            val restoredPage = awaitMenuPage("前ページで元の候補ページへ戻りません") {
+                it.rows.first().word == initialHead
             }
-            assertEquals("前ページで同じ候補境界を復元しません", firstPageWords, restoredPageWords)
+            assertEquals("前ページで同じ候補境界を復元しません", firstPageWords,
+                restoredPage.rows.map { it.word })
             // アクセシビリティ通知の後に描画が反映されるため、撮影前にフレームを待ちます。
             instrumentation.waitForIdleSync()
             SystemClock.sleep(600)
@@ -251,37 +205,94 @@ class CandidateDisplayE2eTest {
                 screenshot.recycle()
             }
             val seen = mutableSetOf<String>()
+            var page = restoredPage
             var lastHead = initialHead
             var registered = false
-            for (page in 0 until 10) {
-                val currentRows = descendants(awaitViewId("candidate_status_container")).filter {
-                    it.contentDescription?.toString()?.matches(Regex("[asdfjkl]: 候補[0-9]+.*")) == true
+            for (attempt in 0 until 10) {
+                val rows = page.rows
+                assertTrue("候補ラベルの上限を超えています", rows.size <= 7)
+                assertEquals("候補ラベルがページ内の順序と一致しません", "asdfjkl".take(rows.size),
+                    rows.joinToString("") { it.label })
+                assertTrue("物理候補が縦に並んでいません",
+                    rows.zipWithNext().all { (first, second) -> second.screenBounds.top >= first.screenBounds.bottom })
+                rows.forEach {
+                    assertTrue("候補タイルの読み上げに注釈がありません", it.description.contains("注釈:"))
+                    assertTrue("ページ送りで同じ候補を再表示しました: ${it.word}", seen.add(it.word))
                 }
-                currentRows.forEach { row ->
-                    val word = Regex("候補[0-9]+").find(row.contentDescription.toString())!!.value
-                    assertTrue("ページ送りで同じ候補を再表示しました: $word", seen.add(word))
-                }
-                lastHead = pageHead()
+                lastHead = rows.first().word
                 key(KeyEvent.KEYCODE_SPACE)
-                awaitCondition("次ページまたは登録へ進みません") {
+                var observedPage: MenuPage? = null
+                awaitCondition({ "次ページまたは登録へ進みません（候補一覧 $observedPage）" }) {
                     val roots = automation.windows.mapNotNull { it.root }
-                    registered = roots.any { root -> root.findAccessibilityNodeInfosByText("単語登録").isNotEmpty() }
-                    registered || roots.flatMap { descendants(it) }.any {
-                        it.contentDescription?.toString()?.startsWith("a: 候補") == true &&
-                            !it.contentDescription.toString().startsWith("a: $lastHead、")
+                    registered = roots.any { it.findAccessibilityNodeInfosByText("単語登録").isNotEmpty() }
+                    if (registered) return@awaitCondition true
+                    val current = readMenuPage(roots)
+                    observedPage = current
+                    if (current == null || !current.hasFullyVisibleRows() || current.rows.first().word == lastHead) {
+                        return@awaitCondition false
                     }
+                    page = current
+                    true
                 }
                 if (registered) break
             }
             assertTrue("末尾ページの次が登録になりません", registered)
-            assertEquals("10候補中、インライン2候補以外を一覧で表示します", 8, seen.size)
+            assertEquals("インラインで表示した2候補を除く8候補が一覧にそろいません",
+                fixtureWords - setOf(firstInline, secondInline), seen)
             key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON)
-            assertEquals(lastHead, pageHead())
+            awaitMenuPage("登録を中止しても元の候補ページへ戻りません") { it.rows.first().word == lastHead }
             type("a")
             awaitCondition("ラベルでページ先頭候補を確定できません") {
-                editorText(editor) == lastHead && !hasViewId("candidate_status_container")
+                var committed = false
+                instrumentation.runOnMainSync {
+                    committed = editor.text.toString() == lastHead &&
+                        BaseInputConnection.getComposingSpanStart(editor.text) < 0 &&
+                        BaseInputConnection.getComposingSpanEnd(editor.text) < 0
+                }
+                committed && !hasViewId("candidate_status_container")
             }
         }
+    }
+
+    private data class MenuRow(
+        val label: String,
+        val word: String,
+        val description: String,
+        val visible: Boolean,
+        val screenBounds: Rect,
+        val parentBounds: Rect,
+    )
+
+    private data class MenuPage(val bounds: Rect, val rows: List<MenuRow>) {
+        fun hasFullyVisibleRows(): Boolean = rows.isNotEmpty() && rows.all {
+            it.visible && !it.screenBounds.isEmpty && bounds.contains(it.screenBounds) &&
+                it.screenBounds.height() == it.parentBounds.height()
+        }
+    }
+
+    private fun readMenuPage(roots: List<AccessibilityNodeInfo>): MenuPage? {
+        val container = roots.asSequence().filter { it.packageName?.toString() == SKK_PACKAGE }
+            .flatMap { it.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/candidate_status_container").asSequence() }
+            .firstOrNull() ?: return null
+        // ページ更新で行が入れ替わるため、現在の一覧を読み上げ用ラベルで問い合わせます。
+        // 可視性で絞り込まず、表示領域に収まらない行も検証します。
+        val rows = container.findAccessibilityNodeInfosByText("候補").mapNotNull { node ->
+            val description = node.contentDescription?.toString() ?: return@mapNotNull null
+            val match = CANDIDATE_MENU_LABEL.matchEntire(description) ?: return@mapNotNull null
+            MenuRow(match.groupValues[1], match.groupValues[2], description, node.isVisibleToUser,
+                Rect().also(node::getBoundsInScreen), Rect().also(node::getBoundsInParent))
+        }
+        return MenuPage(Rect().also(container::getBoundsInScreen), rows)
+    }
+
+    private fun awaitMenuPage(message: String, matches: (MenuPage) -> Boolean = { true }): MenuPage {
+        var observedPage: MenuPage? = null
+        awaitCondition({ "$message（候補一覧 $observedPage）" }) {
+            val current = readMenuPage(automation.windows.mapNotNull { it.root })
+            observedPage = current
+            current != null && current.hasFullyVisibleRows() && matches(current)
+        }
+        return checkNotNull(observedPage)
     }
 
     @Test fun keyboardOnlyCustomizationNavigationSaveDiscardAndReset() {
@@ -512,9 +523,9 @@ class CandidateDisplayE2eTest {
     private fun hasViewId(name: String): Boolean = automation.windows.asSequence().mapNotNull { it.root }
         .any { it.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/$name").isNotEmpty() }
 
-    private fun assertCandidateBounds() {
-        val container = awaitViewId("candidate_status_container")
-        val bounds = Rect().also(container::getBoundsInScreen)
+    private fun assertCandidateBounds(
+        bounds: Rect = Rect().also(awaitViewId("candidate_status_container")::getBoundsInScreen),
+    ) {
         val display = UiDevice.getInstance(instrumentation)
         assertTrue("候補領域が画面幅を超えています: $bounds", bounds.width() <= display.displayWidth)
         assertTrue("候補領域が画面高の40%を超えています: $bounds / ${display.displayHeight}",
@@ -533,13 +544,16 @@ class CandidateDisplayE2eTest {
         return result
     }
 
-    private fun awaitCondition(message: String, condition: () -> Boolean) {
+    private fun awaitCondition(message: String, condition: () -> Boolean) =
+        awaitCondition({ message }, condition)
+
+    private fun awaitCondition(message: () -> String, condition: () -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline) {
             if (condition()) return
             SystemClock.sleep(25)
         }
-        throw AssertionError(message)
+        throw AssertionError(message())
     }
 
     private fun awaitNode(message: String, find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?): AccessibilityNodeInfo {
@@ -578,6 +592,7 @@ class CandidateDisplayE2eTest {
 
     private companion object {
         const val SKK_PACKAGE = "se.haya.skk"
+        val CANDIDATE_MENU_LABEL = Regex("(.): (候補[0-9]+).*")
         const val UI_TIMEOUT_MS = 10_000L
     }
 }
