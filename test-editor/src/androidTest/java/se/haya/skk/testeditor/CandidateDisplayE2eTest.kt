@@ -144,8 +144,10 @@ class CandidateDisplayE2eTest {
     }
 
     private fun awaitCandidate(prefix: String): AccessibilityNodeInfo = awaitNode("候補がありません: $prefix") { root ->
-        descendants(root).firstOrNull { it.isVisibleToUser &&
-            it.contentDescription?.toString()?.startsWith(prefix) == true }
+        // ページ更新で候補行が入れ替わるため、現在のラベルと可視性をウィンドウに直接問い合わせます。
+        root.findAccessibilityNodeInfosByText(prefix).firstOrNull {
+            it.isVisibleToUser && it.contentDescription?.toString()?.startsWith(prefix) == true
+        }
     }
 
     @Test fun menuPageShowsFirstAndLastLabelsWithoutScrolling() {
