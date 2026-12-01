@@ -11,6 +11,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import androidx.test.core.app.ActivityScenario
@@ -21,6 +22,7 @@ import androidx.test.uiautomator.UiDevice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
@@ -37,6 +39,10 @@ class RegistrationModalTest {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         }
+    }
+
+    @Before fun showTouchKeysWithHardwareKeyboard() {
+        enableTouchKeysThroughSettings(instrumentation)
     }
 
     @Test fun modalKeepsGeometryAndRoutesKeyboardTouchesUntilCancel() {
@@ -66,9 +72,10 @@ class RegistrationModalTest {
             instrumentation.sendStringSync("sousakugo")
             await { registrationText().isNotEmpty() }
             val body = registrationText()
+            val keyTop = keyboardTop()
             val key = nodes().firstOrNull {
                 it.isClickable && (it.text?.toString() in CHARACTER_KEYS ||
-                    it.contentDescription?.toString() in CHARACTER_KEYS) && rect(it).top >= keyboardTop()
+                    it.contentDescription?.toString() in CHARACTER_KEYS) && rect(it).top >= keyTop
             }
             assertTrue("タッチ可能な文字キーが見つかりません", key != null)
             tap(requireNotNull(key))
@@ -185,7 +192,8 @@ class RegistrationModalTest {
                 throw error
             } finally {
                 try {
-                    deleteCreatedChild(fields.first, childRomaji, childReading, childBody)
+                    deleteCreatedChild(fields.first, childRomaji, childReading, childBody,
+                        requireSavedCandidate = failure == null)
                     assertTrue("試験用の回復記録を削除できません", recovery.delete())
                 } catch (cleanupError: Throwable) {
                     captureFailure()
@@ -210,7 +218,7 @@ class RegistrationModalTest {
                 }
                 val fields = prepare(scenario)
                 val before = stableGeometry(fields.first)
-                openRegistration(fields.first)
+                val reading = openRegistration(fields.first)
                 // 単語は保存せず、本文をスクロールが必要な長さまで伸ばします。
                 instrumentation.sendStringSync("sousakugo".repeat(28))
                 await { registrationText().length >= 100 }
@@ -218,20 +226,43 @@ class RegistrationModalTest {
                 assertFooterAboveKeyboard()
                 assertRegistrationEditorHasVisibleLine()
                 captureVerifiedLandscape()
-                val textBeforeCancel = text(fields.first)
+                assertEquals("長い登録本文がアプリへ漏れました", reading, text(fields.first))
                 tap(requiredId("registration_cancel"))
                 await { modal() == null }
-                assertEquals("長い登録本文がアプリへ漏れました", textBeforeCancel, text(fields.first))
+                assertEquals("取消後に外側の読みへ戻りません", reading, text(fields.first))
                 assertGeometry(before, fields.first)
                 instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_SPACE)
                 await { modal() != null }
+                instrumentation.sendStringSync("tamesigaki")
+                await { registrationText() == "ためしがき" }
+                assertEquals("回転前に登録本文がアプリへ漏れました", reading, text(fields.first))
+                assertNoAppAction(scenario)
                 scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
+                // 回転で作り直された入力欄に接続し、古い登録画面と本文が引き継がれないことを確認します。
+                var recreatedEditor: EditText? = null
                 await {
-                    var portrait = false
-                    scenario.onActivity { portrait = it.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT }
-                    portrait && modal() == null
+                    if (scenario.state == Lifecycle.State.RESUMED) scenario.onActivity { activity ->
+                        val editor = editors(activity.window.decorView).first()
+                        if (activity.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT &&
+                            editor !== fields.first && editor.hasWindowFocus()) recreatedEditor = editor
+                    }
+                    recreatedEditor != null
                 }
-                assertTrue("回転後に登録面が残っています", modal() == null)
+                val portraitEditor = requireNotNull(recreatedEditor)
+                scenario.onActivity { showKeyboard(portraitEditor) }
+                await {
+                    var connected = false
+                    scenario.onActivity {
+                        connected = portraitEditor.hasFocus() &&
+                            portraitEditor.context.getSystemService(InputMethodManager::class.java).isActive(portraitEditor)
+                    }
+                    connected && backspace() != null
+                }
+                assertTrue("新しい入力欄に以前の登録画面が残っています", modal() == null)
+                assertEquals("新しい入力欄に以前の登録本文が入りました", "", text(portraitEditor))
+                instrumentation.sendStringSync("a")
+                await { text(portraitEditor) == "あ" }
+                assertTrue("新しい入力欄への入力で以前の登録画面が開きました", modal() == null)
                 assertNoAppAction(scenario)
             } catch (error: Throwable) {
                 captureFailure()
@@ -293,10 +324,14 @@ class RegistrationModalTest {
         return reading
     }
 
-    private data class Geometry(val backspace: Rect, val editor: Rect, val candidateStrip: Rect)
+    private data class Geometry(val keyboard: Rect, val backspace: Rect, val editor: Rect, val viewport: Rect)
 
-    private fun geometry(editor: EditText): Geometry? = backspace()?.let {
-        Geometry(rect(it), bounds(editor), candidateStripBounds())
+    private fun geometry(editor: EditText): Geometry? {
+        val keyboard = keyboardBounds() ?: return null
+        val backspace = backspace() ?: return null
+        val viewport = Rect()
+        instrumentation.runOnMainSync { editor.getWindowVisibleDisplayFrame(viewport) }
+        return Geometry(keyboard, rect(backspace), bounds(editor), viewport)
     }
 
     private fun stableGeometry(editor: EditText): Geometry {
@@ -329,13 +364,14 @@ class RegistrationModalTest {
         }
     }
 
-    // モーダル側にも同じ ID があるため、画面下側の通常候補欄を選びます。
-    // 通常候補欄の下端が文字キー領域の上端です。候補欄自体の座標も別途固定を確認します。
-    private fun candidateStripBounds(): Rect = nodes()
-        .filter { it.viewIdResourceName == "$IME:id/candidate_status_container" }
-        .map(::rect).maxByOrNull { it.top } ?: error("通常候補欄が見つかりません")
+    // 通常の候補窓は候補がある間だけ開くため、文字キーを表示する窓を測ります。
+    private fun keyboardBounds(): Rect? = automation.windows
+        .filter { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        .mapNotNull { it.root }
+        .firstOrNull { it.isVisibleToUser && it.packageName?.toString() == IME }
+        ?.let(::rect)?.takeUnless { it.isEmpty }
 
-    private fun keyboardTop(): Int = candidateStripBounds().bottom
+    private fun keyboardTop(): Int = checkNotNull(keyboardBounds()) { "文字キーの表示領域が見つかりません" }.top
 
     private fun uniqueChildRomaji(): String {
         val syllables = listOf("a", "i", "u", "e", "o", "ka", "ki", "ku", "ke", "ko", "sa", "si", "su", "se", "so", "ta")
@@ -345,7 +381,13 @@ class RegistrationModalTest {
     }
 
     /** 生成した読みと候補の一致を確認した一件だけを、通常の削除確認から除去します。 */
-    private fun deleteCreatedChild(editor: EditText, romaji: String, reading: String, candidate: String) {
+    private fun deleteCreatedChild(
+        editor: EditText,
+        romaji: String,
+        reading: String,
+        candidate: String,
+        requireSavedCandidate: Boolean,
+    ) {
         repeat(4) { key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON) }
         await { modal() == null && text(editor).isEmpty() }
         instrumentation.sendStringSync(romaji)
@@ -355,6 +397,7 @@ class RegistrationModalTest {
         await { modal() != null || soleTouchCandidate() == candidate }
         if (modal() != null) {
             assertEquals("別の読みの登録面が開きました", "単語登録：$reading", requiredId("registration_title").text.toString())
+            assertFalse("子の候補が辞書に保存されていません", requireSavedCandidate)
             tap(requiredId("registration_cancel"))
             return
         }
@@ -526,6 +569,7 @@ class RegistrationModalTest {
     private companion object {
         const val IME = "se.haya.skk"
         const val MODAL = "単語登録モーダル"
-        val CHARACTER_KEYS = setOf("あ", "か", "a", "q")
+        // モード切替にも使う q や「あ」は避け、本文を変えるキーを選びます。
+        val CHARACTER_KEYS = setOf("a", "か", "カ")
     }
 }
