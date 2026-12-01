@@ -106,6 +106,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private var changingPhysicalHost = false
     private var legacyPhysicalShowPending = false
     private var legacyPhysicalHidePending = false
+    private var legacyPhysicalHideWhileUnshown = false
     private data class DeferredTouchShow(val connection: InputConnection, val editor: EditorInfo, val flags: Int)
     private var deferredTouchShow: DeferredTouchShow? = null
     private val legacyPhysicalVisibilityHandler = Handler(Looper.getMainLooper())
@@ -408,6 +409,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     override fun onShowInputRequested(flags: Int, configChange: Boolean): Boolean {
         val touch = shouldShowTouchCharacters()
         if (legacyPhysicalShowPending && !configChange) {
+            if (touch && physicalHostRequested && !inputWindowVisible) setPhysicalHostShown(false)
             legacyPhysicalShowPending = false
             return physicalHostRequested && !touch
         }
@@ -429,6 +431,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     override fun onWindowHidden() {
         val isPhysicalHostHide = legacyPhysicalHidePending
         legacyPhysicalShowPending = false
+        legacyPhysicalHideWhileUnshown = false
         touchCandidateOverlay?.dismiss()
         if (!changingConfiguration && !isPhysicalHostHide) session?.clearTouchComposition()
         dismissTouchRegistrationModal()
@@ -450,16 +453,24 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             val decor = window?.window?.decorView
             if (decor?.isAttachedToWindow == true && decor.visibility == View.VISIBLE) {
                 // 入力先から完了通知が来ないときも、次の候補を表示できるよう待機に上限を設けます。
-                legacyPhysicalVisibilityHandler.postDelayed(completeLegacyPhysicalHide, 1000)
+                legacyPhysicalVisibilityHandler.postDelayed(completeLegacyPhysicalHide, LEGACY_PHYSICAL_HIDE_TIMEOUT_MS)
             } else completeLegacyPhysicalHide.run()
         }
+    }
+
+    override fun hideWindow() {
+        super.hideWindow()
+        // Android 11〜12L は未表示の窓でもここを呼びますが、onWindowHidden は呼びません。
+        if (legacyPhysicalHideWhileUnshown && !changingConfiguration) finishLegacyPhysicalHide()
     }
 
     override fun requestHideSelf(flags: Int) {
         if (physicalHostNeedsVisibilityRequest() && flags == 0 && legacyPhysicalHidePending && !physicalHostRequested) {
             // Android 11〜12L は入力先で非表示が完了すると、このメソッドをもう一度呼びます。
             // 発行済みの非表示要求と重ねず、完了後の候補だけを再表示します。
-            if (!inputWindowVisible) legacyPhysicalVisibilityHandler.post(completeLegacyPhysicalHide)
+            if (!inputWindowVisible && !legacyPhysicalHideWhileUnshown) {
+                legacyPhysicalVisibilityHandler.post(completeLegacyPhysicalHide)
+            }
             return
         }
         super.requestHideSelf(flags)
@@ -470,6 +481,10 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         legacyPhysicalVisibilityHandler.removeCallbacks(completeLegacyPhysicalHide)
         if (!legacyPhysicalHidePending) return
         legacyPhysicalHidePending = false
+        if (legacyPhysicalHideWhileUnshown) {
+            legacyPhysicalHideWhileUnshown = false
+            legacyPhysicalShowPending = false
+        }
         val deferred = deferredTouchShow
         deferredTouchShow = null
         if (deferred != null && currentInputStarted && deferred.connection === currentInputConnection &&
@@ -1015,6 +1030,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         physicalHostAllowed = false
         physicalHostRequested = false
         legacyPhysicalHidePending = false
+        legacyPhysicalHideWhileUnshown = false
         legacyPhysicalVisibilityHandler.removeCallbacks(completeLegacyPhysicalHide)
         physicalPopup?.dismiss()
         physicalPopup = null
@@ -1103,8 +1119,13 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 requestShowSelf(InputMethodManager.SHOW_IMPLICIT)
             } else {
                 // 返答が来るまで次の表示を保留し、親窓を閉じるだけなら前回のモードを覚えておきます。
-                legacyPhysicalHidePending = inputWindowVisible
+                legacyPhysicalHideWhileUnshown = !inputWindowVisible && legacyPhysicalShowPending && shouldShowTouchCharacters()
+                legacyPhysicalHidePending = inputWindowVisible || legacyPhysicalHideWhileUnshown
                 physicalPopup?.dismiss(resetMode = !physicalHostAllowed || shouldShowTouchCharacters())
+                if (legacyPhysicalHideWhileUnshown) {
+                    // OS が非表示の通知を省略したときも、次の表示要求を受け入れられるようにします。
+                    legacyPhysicalVisibilityHandler.postDelayed(completeLegacyPhysicalHide, LEGACY_PHYSICAL_HIDE_TIMEOUT_MS)
+                }
                 super.requestHideSelf(0)
             }
             return
@@ -1522,6 +1543,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private fun detailsLength(lines: List<String>): Int = lines.sumOf { it.length + 1 }
 
     companion object {
+        private const val LEGACY_PHYSICAL_HIDE_TIMEOUT_MS = 1_000L
+
         internal fun isPassword(type: Int): Boolean {
             val variation = type and InputType.TYPE_MASK_VARIATION
             return when (type and InputType.TYPE_MASK_CLASS) {

@@ -2,7 +2,9 @@ package se.haya.skk
 
 import android.text.InputType
 import android.os.Binder
+import android.os.IBinder
 import android.os.Looper
+import android.os.ResultReceiver
 import android.view.View
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -26,6 +28,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.shadows.ShadowInputDevice
 import org.robolectric.util.ReflectionHelpers
 import java.lang.reflect.Proxy
+import java.time.Duration
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26, 35])
@@ -315,6 +318,80 @@ class KeyboardVisibilityServiceTest {
         }
     }
 
+    @Test @Config(sdk = [30], shadows = [ConnectedPhysicalKeyboard::class])
+    fun `非表示通知の前に届く遅い暗黙表示要求を再送する`() {
+        withPendingApi30PhysicalShow { service, requests ->
+            assertFalse(service.onShowInputRequested(0, false))
+            service.onInputDeviceRemoved(1)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("hideMySoftInput", requests.single().first)
+
+            // IMMS が非表示要求より先に受理した表示を、遅れてメインルーパーへ配送します。
+            assertFalse(service.onShowInputRequested(0, false))
+            service.requestHideSelf(0)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("hideMySoftInput", requests.single().first)
+
+            dispatchApi30Hide(service)
+            assertEquals(listOf("hideMySoftInput" to 0, "showMySoftInput" to InputMethodManager.SHOW_IMPLICIT), requests)
+            assertTrue(service.onShowInputRequested(0, false))
+        }
+    }
+
+    @Test @Config(sdk = [30], shadows = [ConnectedPhysicalKeyboard::class])
+    fun `表示前の物理候補の要求と重なった文字キーの要求を再送する`() {
+        // 先に明示要求がある場合は、続く物理候補のコールバックにも同じフラグが付きます。
+        val explicit = InputMethod.SHOW_EXPLICIT
+        val forced = InputMethod.SHOW_EXPLICIT or InputMethod.SHOW_FORCED
+        for ((firstFlags, secondFlags, replayFlags) in listOf(
+            Triple(explicit, explicit, 0), Triple(0, explicit, 0),
+            Triple(forced, forced, InputMethodManager.SHOW_FORCED),
+        )) {
+            for (removalAfter in listOf(2, 1, 0)) withPendingApi30PhysicalShow { service, requests ->
+                if (removalAfter == 0) service.onInputDeviceRemoved(1)
+                assertFalse(service.onShowInputRequested(firstFlags, false))
+                if (removalAfter == 1) service.onInputDeviceRemoved(1)
+                assertFalse(service.onShowInputRequested(secondFlags, false))
+                if (removalAfter == 2) service.onInputDeviceRemoved(1)
+                assertEquals(listOf("hideMySoftInput" to 0), requests)
+                dispatchApi30Hide(service)
+                assertEquals(listOf("hideMySoftInput" to 0, "showMySoftInput" to replayFlags), requests)
+                assertTrue(service.onShowInputRequested(secondFlags, false))
+                assertTrue(service.onEvaluateInputViewShown())
+            }
+        }
+    }
+
+    @Test @Config(sdk = [30], shadows = [ConnectedPhysicalKeyboard::class])
+    fun `表示前に物理キーボードを外すだけでは文字キーを表示しない`() {
+        for (flags in listOf(0, InputMethod.SHOW_EXPLICIT)) withPendingApi30PhysicalShow { service, requests ->
+            assertFalse(service.onShowInputRequested(flags, false))
+            service.onInputDeviceRemoved(1)
+            dispatchApi30Hide(service)
+            assertEquals(listOf("hideMySoftInput" to 0), requests)
+            assertFalse(service.isInputViewShown)
+            assertTrue(service.onShowInputRequested(InputMethod.SHOW_EXPLICIT, false))
+        }
+    }
+
+    @Test @Config(sdk = [30], shadows = [ConnectedPhysicalKeyboard::class])
+    fun `未表示の物理候補に応答がなくても次の文字キーの表示を妨げない`() {
+        for (deferShow in listOf(false, true)) withPendingApi30PhysicalShow { service, requests ->
+            service.onInputDeviceRemoved(1)
+            if (deferShow) {
+                assertFalse(service.onShowInputRequested(0, false))
+                assertFalse(service.onShowInputRequested(0, false))
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+            val expected = if (deferShow) {
+                listOf("hideMySoftInput" to 0, "showMySoftInput" to InputMethodManager.SHOW_IMPLICIT)
+            } else listOf("hideMySoftInput" to 0)
+            assertEquals(expected, requests)
+            assertFalse(service.isInputViewShown)
+            assertTrue(service.onShowInputRequested(InputMethod.SHOW_EXPLICIT, false))
+        }
+    }
+
     @Test fun `閉じた物理ホストは受動更新では許可されず実入力だけが再開できる`() {
         val controller = Robolectric.buildService(SkkInputMethodService::class.java).create()
         val service = controller.get()
@@ -365,6 +442,27 @@ class KeyboardVisibilityServiceTest {
 
     private fun editor(type: Int) = EditorInfo().apply { inputType = type }
 
+    private fun withPendingApi30PhysicalShow(block: (SkkInputMethodService, MutableList<Pair<String, Int>>) -> Unit) {
+        val controller = Robolectric.buildService(SkkInputMethodService::class.java).create()
+        val service = controller.get()
+        val requests = mutableListOf<Pair<String, Int>>()
+        try {
+            observeApi30VisibilityRequests(service) { method, flags -> requests += method to flags }
+            ReflectionHelpers.setField(service, "mInputStarted", true)
+            ReflectionHelpers.setField(service, "mStartedInputConnection", Connection())
+            ReflectionHelpers.setField(service, "mInputEditorInfo", editor(InputType.TYPE_CLASS_TEXT))
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "setPhysicalHostShown",
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, true))
+            assertEquals(listOf("showMySoftInput" to InputMethodManager.SHOW_IMPLICIT), requests)
+            requests.clear()
+            ConnectedPhysicalKeyboard.connected = false
+            block(service, requests)
+        } finally {
+            ConnectedPhysicalKeyboard.connected = true
+            controller.destroy()
+        }
+    }
+
     private fun observeApi30VisibilityRequests(service: SkkInputMethodService, record: (String, Int) -> Unit) {
         // API 30 のフレームワークからシステムへ出る表示・非表示要求を記録します。
         val ops = ReflectionHelpers.getField<Any>(service, "mPrivOps")
@@ -376,6 +474,15 @@ class KeyboardVisibilityServiceTest {
             null
         }
         ops.javaClass.getMethod("set", api).invoke(ops, recorder)
+    }
+
+    private fun dispatchApi30Hide(service: SkkInputMethodService) {
+        // トークン付きのフレームワーク経路では、decor 未表示でも hideWindow に到達します。
+        assertFalse(ReflectionHelpers.getField<Boolean>(service, "mDecorViewVisible"))
+        ReflectionHelpers.callInstanceMethod<Unit>(service.onCreateInputMethodInterface(), "hideSoftInputWithToken",
+            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+            ReflectionHelpers.ClassParameter.from(ResultReceiver::class.java, null),
+            ReflectionHelpers.ClassParameter.from(IBinder::class.java, Binder()))
     }
 
     private class Connection : BaseInputConnection(
