@@ -2,6 +2,7 @@ package se.haya.skk.testeditor
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.UiAutomation
+import android.graphics.Rect
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -478,68 +479,79 @@ class SafDictionaryE2eTest {
     private fun removeSystemIfPresent(sourceName: String): Boolean {
         val action = findExactAppTextWithScroll("${sourceName}を削除")
             // 追加途中の失敗では辞書自体が存在しない場合があります。個人辞書の復元を妨げません。
-            ?: return findExactAppTextWithScroll(sourceName) == null
+            ?: return findSystemSource(sourceName) == null
         assertTrue("対象の追加辞書を選べません", clickNodeOrParent(action))
         awaitTextVisible("追加辞書の削除")
         awaitTextVisible("「$sourceName」を削除します。個人辞書の登録・学習内容は削除されません。")
         clickAppDialogPositive("削除")
-        awaitExactAppTextAbsent(sourceName, "追加辞書を削除できません: $sourceName")
+        assertTrue("追加辞書を削除できません: $sourceName", findSystemSource(sourceName) == null)
         return true
     }
 
     private fun findPreferenceWithScroll(
         title: String,
         summary: String,
-    ): AccessibilityNodeInfo? {
-        // 前の操作が抑止一覧までスクロールしていても、毎回先頭から一方向に探索します。
-        repeat(4) {
-            device.swipe(device.displayWidth / 2, device.displayHeight / 5,
-                device.displayWidth / 2, device.displayHeight * 4 / 5, 16)
-            device.waitForIdle()
-        }
-        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-        while (SystemClock.uptimeMillis() < deadline) {
-            automation.windows.asSequence().mapNotNull { it.root }
-                .filter { it.packageName?.toString() == SKK_PACKAGE }
-                .forEach { root ->
-                    val anchor = descendants(root).firstOrNull { it.text?.toString() == title }
-                    var row = anchor
-                    while (row != null) {
-                        val rowNodes = descendants(row)
-                        if (rowNodes.any { it.text?.toString() == title } &&
-                            rowNodes.any { it.text?.toString() == summary }) return row
-                        row = row.parent
-                    }
-                }
-            device.swipe(device.displayWidth / 2, device.displayHeight * 4 / 5,
-                device.displayWidth / 2, device.displayHeight / 5, 16)
-            device.waitForIdle()
-        }
-        return null
+    ): AccessibilityNodeInfo? = findSettingsPreference(title) { list, visible ->
+        visible.asSequence().filter { it.text?.toString() == title }.mapNotNull { anchor ->
+            generateSequence(anchor.parent) { it.parent }.takeWhile { it != list }
+                .firstOrNull { row -> descendants(row).any { it.text?.toString() == summary } }
+        }.firstOrNull()
     }
 
-    private fun findExactAppTextWithScroll(text: String): AccessibilityNodeInfo? {
+    private fun findExactAppTextWithScroll(text: String): AccessibilityNodeInfo? =
+        findSettingsPreference(text) { _, visible ->
+            visible.firstOrNull { it.text?.toString() == text || it.contentDescription?.toString() == text }
+        }
+
+    private fun findSystemSource(sourceName: String): AccessibilityNodeInfo? =
+        findSettingsPreference(sourceName) { _, visible ->
+            visible.firstOrNull { isSourceLabel(it, sourceName) }
+        }
+
+    private fun findSettingsPreference(
+        label: String,
+        find: (AccessibilityNodeInfo, List<AccessibilityNodeInfo>) -> AccessibilityNodeInfo?,
+    ): AccessibilityNodeInfo? {
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
         var direction = Direction.UP
-        var reachedEnd = false
+        var beforeScroll: List<Pair<String, Rect>>? = null
         while (SystemClock.uptimeMillis() < deadline) {
             val list = device.findObject(By.res(SKK_PACKAGE, "recycler_view"))
-            if (list == null) {
+            val viewport = list?.accessibilityNodeInfo
+            // RecyclerView がレイアウト更新中は、スクロール方向や行数の情報が得られません。
+            if (viewport == null || viewport.collectionInfo == null) {
                 SystemClock.sleep(POLL_MS)
                 continue
             }
-            descendants(list.accessibilityNodeInfo).firstOrNull {
-                it.isVisibleToUser && (it.text?.toString() == text || it.contentDescription?.toString() == text)
-            }?.let { return it }
-            if (reachedEnd) return null
-
-            // 一覧の表示領域を半画面ずつ進め、スクロール前後の表示を重ねて項目を探します。
-            if (!list.scroll(direction, 0.5f)) {
-                if (direction == Direction.DOWN) reachedEnd = true
-                direction = Direction.DOWN
+            val visible = descendants(viewport).filter { it.isVisibleToUser }
+            find(viewport, visible)?.let { return it }
+            if (visible.any { it.text?.toString() == "候補の状態を確認しています。" }) {
+                SystemClock.sleep(POLL_MS)
+                continue
             }
+
+            val action = if (direction == Direction.UP) AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            if (viewport.actionList.none { it.id == action }) {
+                if (direction == Direction.DOWN) return null
+                direction = Direction.DOWN
+                beforeScroll = null
+                continue
+            }
+
+            val position = visible.mapNotNull { node ->
+                val text = node.text?.toString() ?: node.contentDescription?.toString() ?: return@mapNotNull null
+                text to Rect().also(node::getBoundsInScreen)
+            }
+            if (position == beforeScroll) {
+                SystemClock.sleep(POLL_MS)
+                continue
+            }
+            beforeScroll = position
+            // 一覧内で表示を重ねながら移動し、次の操作前に行の位置の変化を確かめます。
+            list.scroll(direction, 0.5f)
         }
-        return null
+        throw AssertionError("設定一覧の探索を完了できません: $label")
     }
 
     private fun isSourceLabel(node: AccessibilityNodeInfo, sourceName: String): Boolean {
@@ -558,19 +570,6 @@ class SafDictionaryE2eTest {
         }
         assertTrue("確認ダイアログを操作できません: $label",
             button.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-    }
-
-    private fun awaitExactAppTextAbsent(text: String, message: String) {
-        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-        while (SystemClock.uptimeMillis() < deadline) {
-            val exists = automation.windows.asSequence().mapNotNull { it.root }
-                .filter { it.packageName?.toString() == SKK_PACKAGE }
-                .flatMap { descendants(it).asSequence() }
-                .any { isSourceLabel(it, text) }
-            if (!exists) return
-            SystemClock.sleep(POLL_MS)
-        }
-        throw AssertionError(message)
     }
 
     private fun awaitEditableFileName(fileName: String) {
