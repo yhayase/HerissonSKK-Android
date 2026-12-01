@@ -42,33 +42,43 @@ def command_path(arguments):
 
 
 class CustomizationRunnerTest(unittest.TestCase):
-    def test_registration_modal_target_is_passed_and_timeout_restores_state(self):
+    def test_instrumentation_target_timeout_and_state_restoration(self):
         fallback = "com.example/.FallbackIme"
-        test_class = "se.haya.skk.testeditor.RegistrationModalTest"
         backup = {"paths": {}}
-        arguments = [str(SCRIPT), "--serial", "emulator-5558", "--test-class", test_class]
-        with tempfile.TemporaryDirectory() as directory, \
-                mock.patch.object(sys, "argv", arguments), \
-                mock.patch.object(RUNNER, "__file__", str(Path(directory) / "scripts" / SCRIPT.name)), \
-                mock.patch.object(RUNNER, "load_completion_parser"), \
-                mock.patch.object(RUNNER.subprocess, "run", return_value=completed(stdout=fallback + "\n")), \
-                mock.patch.object(RUNNER, "quiesce_ime"), \
-                mock.patch.object(RUNNER, "capture_state", return_value=backup), \
-                mock.patch.object(RUNNER, "reset_dictionary"), \
-                mock.patch.object(RUNNER, "run_instrumentation", side_effect=SystemExit(124)) as instrument, \
-                mock.patch.object(RUNNER, "restore_state") as restore, \
-                mock.patch.object(RUNNER, "restore_ime_state") as restore_ime, \
-                mock.patch("builtins.print"):
-            with self.assertRaises(SystemExit) as error:
-                RUNNER.main()
-            self.assertEqual(124, error.exception.code)
-            instrument.assert_called_once_with(
-                "emulator-5558", test_class,
-                "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
-                timeout=300,
-            )
-            restore.assert_called_once_with(mock.ANY, mock.ANY, backup)
-            restore_ime.assert_called_once_with(mock.ANY, fallback, False)
+        cases = (
+            ("RegistrationModalTest", None, 300),
+            ("TenKeyInputTest", None, 480),
+            ("TenKeyInputTest", "tapRoundTripAndCancellationDoNotDuplicateCharacters", 300),
+        )
+        for test_class, method, timeout in cases:
+            qualified_class = f"se.haya.skk.testeditor.{test_class}"
+            arguments = [str(SCRIPT), "--serial", "emulator-5558", "--test-class", qualified_class]
+            target = qualified_class
+            if method:
+                arguments += ["--test-method", method]
+                target += f"#{method}"
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(sys, "argv", arguments), \
+                    mock.patch.object(RUNNER, "__file__", str(Path(directory) / "scripts" / SCRIPT.name)), \
+                    mock.patch.object(RUNNER, "load_completion_parser"), \
+                    mock.patch.object(RUNNER.subprocess, "run", return_value=completed(stdout=fallback + "\n")), \
+                    mock.patch.object(RUNNER, "quiesce_ime"), \
+                    mock.patch.object(RUNNER, "capture_state", return_value=backup), \
+                    mock.patch.object(RUNNER, "reset_dictionary"), \
+                    mock.patch.object(RUNNER, "run_instrumentation", side_effect=SystemExit(124)) as instrument, \
+                    mock.patch.object(RUNNER, "restore_state") as restore, \
+                    mock.patch.object(RUNNER, "restore_ime_state") as restore_ime, \
+                    mock.patch("builtins.print"):
+                with self.assertRaises(SystemExit) as error:
+                    RUNNER.main()
+                self.assertEqual(124, error.exception.code)
+                instrument.assert_called_once_with(
+                    "emulator-5558", target,
+                    "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
+                    timeout=timeout,
+                )
+                restore.assert_called_once_with(mock.ANY, mock.ANY, backup)
+                restore_ime.assert_called_once_with(mock.ANY, fallback, False)
 
     def test_method_filter_rejects_multiple_targets_before_adb(self):
         with mock.patch.object(sys, "argv", [str(SCRIPT), "--serial", "emulator-5558",

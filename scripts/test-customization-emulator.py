@@ -123,10 +123,12 @@ def main():
 
         print(adb("shell", "ime", "enable", IME), end="")
         print(adb("shell", "ime", "set", IME), end="")
+        # 10キーの全30件は API 30 の実測で25件までに約294秒かかりました。
+        timeout = 480 if test_target == "se.haya.skk.testeditor.TenKeyInputTest" else 300
         result = run_instrumentation(
             args.serial, test_target,
             "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
-            timeout=300,
+            timeout=timeout,
         )
         report_root.mkdir(parents=True, exist_ok=True)
         (report_root / "latest.txt").write_text(result)

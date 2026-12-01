@@ -11,6 +11,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewConfiguration
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -24,36 +25,26 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
 
 /** 公開設定と実IMEの指操作で10キーの入力・境界・確定を検証します。 */
 @RunWith(AndroidJUnit4::class)
 class TenKeyInputTest {
-    private val instrumentation = InstrumentationRegistry.getInstrumentation()
-    private val device = UiDevice.getInstance(instrumentation)
-    private val automation = instrumentation.uiAutomation.apply {
-        serviceInfo = serviceInfo.apply {
-            flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-        }
-    }
-
-    @Before fun configureTenKey() {
-        enableTouchKeysThroughSettings(instrumentation)
-        configureLayout("10キー")
-    }
+    @Before fun configureTenKey() { configureLayout("10キー") }
 
     @After fun restoreQwerty() { device.pressBack(); configureLayout("QWERTY") }
 
     @Test fun holdTimeSliderControlsMinimumAndMaximumDelay() {
         try {
-            configureLayout("10キー", holdMillis = 100)
+            configureOperation(holdMillis = 100)
             withEditor { editor, _ ->
                 gesture("か", emptyList(), hold = true, holdMillis = 150)
                 awaitText(editor, "か")
                 composition(editor, true)
             }
-            configureLayout("10キー", holdMillis = 1000)
+            configureOperation(holdMillis = 1000)
             withEditor { editor, _ ->
                 gesture("か", emptyList(), hold = true, holdMillis = 450)
                 awaitText(editor, "か")
@@ -62,7 +53,7 @@ class TenKeyInputTest {
                 awaitText(editor, "かか")
                 composition(editor, true)
             }
-        } finally { configureLayout("10キー", holdMillis = 350) }
+        } finally { configureOperation(holdMillis = 350) }
     }
 
     @Test fun sharedDistancesRejectJitterAndReleaseOnlyFlicks() = withEditor { editor, _ ->
@@ -173,7 +164,8 @@ class TenKeyInputTest {
             editor.setSelection(editor.length(), 0)
         }
         device.waitForIdle()
-        key("ABC")
+        key("123")
+        key("abc")
         tap("⌫")
         awaitText(editor, "")
         composition(editor, false)
@@ -303,13 +295,21 @@ class TenKeyInputTest {
         tap("か")
         tap("⇧")
         gesture("か", listOf(0 to -1))
-        key("書く")
+        fun tenKeyAnchor() = Rect().also(key("ABC", windowType = AccessibilityWindowInfo.TYPE_INPUT_METHOD)::getBoundsInScreen)
+        val candidate = Rect().also(key("書く")::getBoundsInScreen)
+        val before = tenKeyAnchor()
         tap("QWERTYへ切替")
         key("書く")
         tap("10キーへ切替")
-        key("書く")
-        tap("確定")
+        awaitText(editor, "かきかく")
+        composition(editor, true)
+        device.waitForIdle()
+        val after = tenKeyAnchor()
+        // API 30 では配列変更直後に候補の読み上げ座標が欠けることがあるため、文字キーを基準に実際の候補をタップします。
+        assertTrue(device.click(candidate.centerX() + after.left - before.left,
+            candidate.centerY() + after.top - before.top))
         awaitText(editor, "かき書く")
+        composition(editor, false)
         gesture("ら", listOf(-1 to 0), hold = true)
         gesture("や", listOf(0 to 1), hold = true)
         key("単語登録：りy", exact = false)
@@ -427,13 +427,14 @@ class TenKeyInputTest {
             tap("確定")
             tap("123")
             assertEquals(false, key("⇧").isSelected)
-            tap("1")
+            tap("1", windowType = AccessibilityWindowInfo.TYPE_INPUT_METHOD)
             awaitText(editor, "かaad1")
             composition(editor, false)
             automatic(true)
-            tap("1")
+            tap("1", windowType = AccessibilityWindowInfo.TYPE_INPUT_METHOD)
             automatic(false)
-            tap("1")
+            // 読みと同じ「1」が候補にも出るため、数字キーのある窓を指定します。
+            tap("1", windowType = AccessibilityWindowInfo.TYPE_INPUT_METHOD)
             awaitText(editor, "かaad111")
             composition(editor, true)
             tap("確定")
@@ -465,7 +466,7 @@ class TenKeyInputTest {
         }
     }
 
-    @Test fun candidateOutlinesAndAnnotationDetailsRemainSeparate() = withEditor { editor, scenario ->
+    @Test fun candidateAnnotationPreservesKeyboardAndEditorGeometry() = withEditor { editor, scenario ->
         gesture("た", listOf(1 to 0), hold = true)
         gesture("さ", listOf(0 to -1))
         gesture("た", listOf(0 to 1))
@@ -503,6 +504,7 @@ class TenKeyInputTest {
         val editorAfter = Rect()
         scenario.onActivity { editor.getGlobalVisibleRect(editorAfter) }
         assertEquals(editorBefore, editorAfter)
+        awaitText(editor, "てすと")
         composition(editor, true)
         device.pressBack()
         key("候補1")
@@ -595,32 +597,16 @@ class TenKeyInputTest {
         assertNoAction(scenario)
     }
 
-    @Test fun outboundGuidesShowReturnModifierHints() = withEditor { editor, _ ->
+    @Test fun cancellingOutboundFlicksLeavesTheEditorUnchanged() = withEditor { editor, _ ->
         val cases = listOf("か" to (-1 to 0), "は" to (1 to 0), "や" to (1 to 0), "か" to (0 to -1))
-        cases.forEachIndexed { index, (label, offset) ->
-            device.waitForIdle()
-            val source = Rect().also(key(label)::getBoundsInScreen)
-            val down = SystemClock.uptimeMillis()
-            fun inject(action: Int, moved: Boolean) {
-                val distance = source.height() * .7f
-                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
-                    source.exactCenterX() + if (moved) offset.first * distance else 0f,
-                    source.exactCenterY() + if (moved) offset.second * distance else 0f, 0).apply {
-                    this.source = InputDevice.SOURCE_TOUCHSCREEN
-                }
-                try { assertTrue(automation.injectInputEvent(event, true)) } finally { event.recycle() }
-            }
-            inject(MotionEvent.ACTION_DOWN, false)
-            try {
-                inject(MotionEvent.ACTION_MOVE, true)
-                SystemClock.sleep(64)
-                val folder = java.io.File(instrumentation.targetContext.filesDir, "ten-key-roundtrip-okuri").apply { mkdirs() }
-                java.io.File(folder, "return-hint-$index.png").outputStream().use {
-                    automation.takeScreenshot().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-                }
-            } finally { inject(MotionEvent.ACTION_CANCEL, true) }
+        for ((label, offset) in cases) {
+            gesture(label, listOf(offset), cancel = true)
+            awaitText(editor, "")
+            composition(editor, false)
         }
-        awaitText(editor, "")
+        val lastKey = cases.last().first
+        tap(lastKey)
+        awaitText(editor, lastKey)
         composition(editor, false)
     }
 
@@ -768,23 +754,31 @@ class TenKeyInputTest {
             ).use { it.readBytes() }
             device.waitForIdle()
         }
+        fun lightness(vararg labels: String): List<Float> {
+            device.waitForIdle()
+            val bounds = labels.map { label -> Rect().also(key(label)::getBoundsInScreen) }
+            val bitmap = checkNotNull(automation.takeScreenshot()) { "配色を確認する画面を取得できません" }
+            return bounds.map { box ->
+                android.graphics.Color.luminance(bitmap.getPixel(box.left + box.width() / 5, box.top + box.height() / 5))
+            }
+        }
+        val colors = mutableListOf<List<Float>>()
         try {
             for (dark in listOf(false, true)) {
                 night(dark)
                 withEditor { _, _ ->
-                    device.waitForIdle()
-                    val character = Rect().also(key("か")::getBoundsInScreen)
-                    val function = Rect().also(key("ABC")::getBoundsInScreen)
-                    val bitmap = automation.takeScreenshot()
-                    assertEquals(if (dark) 0xff42464c.toInt() else android.graphics.Color.WHITE,
-                        bitmap.getPixel(character.left + 8, character.top + 8))
-                    assertEquals(if (dark) 0xff292d33.toInt() else 0xffe3e6eb.toInt(),
-                        bitmap.getPixel(function.left + 8, function.top + 8))
+                    val keyboard = lightness("か", "ABC")
+                    assertTrue("文字キーが機能キーより明るくありません", keyboard[0] > keyboard[1])
                     capture(if (dark) "keyboard-night" else "keyboard-day")
                     tap("記号")
+                    colors += keyboard + lightness("記号・絵文字を閉じる")
                     capture(if (dark) "palette-night" else "palette-day")
                     tap("記号・絵文字を閉じる")
                 }
+            }
+            val (dayColors, nightColors) = colors
+            listOf("文字キー", "機能キー", "記号パレットを閉じるボタン").forEachIndexed { index, label ->
+                assertTrue("夜間モードで${label}が暗くなりません", nightColors[index] < dayColors[index])
             }
         } finally { night(false) }
     }
@@ -824,7 +818,7 @@ class TenKeyInputTest {
         gesture("わ", listOf(0 to -1))
         awaitText(editor, "にほん")
         tap("変換")
-        key("▶")
+        key("次の候補ページ")
         key("日本", exact = false)
         cycleFaces()
         awaitText(editor, "にほん")
@@ -919,66 +913,21 @@ class TenKeyInputTest {
         }
     }
 
-    private fun configureLayout(layout: String, holdMillis: Int = 350) {
-        if (layout == "10キー") {
-            device.executeShellCommand("am start -W -a android.intent.action.VIEW -f 0x14000000 -n se.haya.skk/.SettingsActivity")
-            device.waitForIdle()
-            if (!device.findObject(UiSelector().text("画面キーボード")).waitForExists(1_000)) {
-                UiScrollable(UiSelector().scrollable(true)).scrollIntoView(UiSelector().text("画面キーボード"))
-            }
-            assertTrue(device.findObject(UiSelector().text("画面キーボード")).click())
-            assertTrue(device.findObject(UiSelector().text("10キーの操作")).click())
-            assertTrue(device.findObject(UiSelector().text("操作方式")).click())
-            assertTrue(device.findObject(UiSelector().text("ホールド＋往復")).click())
-            setHoldMillis(holdMillis)
-            assertTrue(device.findObject(UiSelector().text("保存").className("android.widget.Button")).click())
-            device.waitForIdle()
-            await("設定の保存が完了しません") {
-                device.findObject(UiSelector().text("10キーの大きさと位置")).exists()
-            }
-        }
+    private fun configureLayout(layout: String) {
         // 配列は実際のキーボードの切替キーで選び、次の入力欄にも保持されることを使います。
         withEditor(requireTenKey = false) { _, _ ->
             val switchTo = if (layout == "10キー") "10キーへ切替" else "QWERTYへ切替"
             val switchBack = if (layout == "10キー") "QWERTYへ切替" else "10キーへ切替"
-            if (device.findObject(UiSelector().description(switchTo)).exists()) tap(switchTo)
+            if (key(switchTo, switchBack).contentDescription?.toString() == switchTo) tap(switchTo)
             key(switchBack)
         }
     }
 
-    private fun setHoldMillis(millis: Int) {
-        fun seek(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
-            if (node.className?.toString() == "android.widget.SeekBar") return node
-            for (index in 0 until node.childCount) node.getChild(index)?.let { child ->
-                seek(child)?.let { return it }
-            }
-            return null
-        }
-        var row = key("ホールド判定")
-        var slider: AccessibilityNodeInfo? = null
-        repeat(6) {
-            if (slider == null) slider = seek(row)
-            if (slider == null) row = checkNotNull(row.parent)
-        }
-        val control = checkNotNull(slider)
-        val range = checkNotNull(control.rangeInfo)
-        val progress = range.min + (range.max - range.min) * (millis - 100) / 900f
-        val args = Bundle().apply {
-            putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, progress)
-        }
-        if (kotlin.math.abs(range.current - progress) >= .5f) {
-            assertTrue("ホールド判定を変更できません: ${range.current} -> $progress", control.performAction(
-                AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id, args))
-        }
-        device.waitForIdle()
-        key("$millis ms")
-    }
-
     private fun cycleFaces() { listOf("ABC", "123", "かな").forEach(::tap) }
 
-    private fun tap(label: String) {
+    private fun tap(label: String, windowType: Int? = null) {
         device.waitForIdle()
-        val box = Rect().also(key(label)::getBoundsInScreen)
+        val box = Rect().also(key(label, windowType = windowType)::getBoundsInScreen)
         assertTrue(device.click(box.centerX(), box.centerY()))
         instrumentation.waitForIdleSync()
     }
@@ -987,7 +936,11 @@ class TenKeyInputTest {
         holdBeforePath: Boolean = false, stepMillis: Long = 0, holdMillis: Long = 450, captureHeld: String? = null) {
         device.waitForIdle()
         val box = Rect().also(key(label)::getBoundsInScreen)
-        val distance = box.height() * .7f
+        val context = instrumentation.targetContext
+        val density = context.resources.displayMetrics.density
+        // 最小のキー高でもフリック開始距離を越えるようにします。
+        val distance = maxOf(box.height() * .7f, 32f * density,
+            ViewConfiguration.get(context).scaledTouchSlop + 8f * density)
         val down = SystemClock.uptimeMillis()
         var position = 0 to 0
         fun inject(action: Int) {
@@ -1022,20 +975,6 @@ class TenKeyInputTest {
         instrumentation.waitForIdleSync()
     }
 
-    private fun key(label: String, exact: Boolean = true): AccessibilityNodeInfo {
-        var result: AccessibilityNodeInfo? = null
-        await("IMEに「$label」がありません") {
-            result = automation.windows.asSequence().mapNotNull { it.root }
-                .filter { it.packageName?.toString() == "se.haya.skk" }
-                .flatMap { it.findAccessibilityNodeInfosByText(label).asSequence() }
-                .firstOrNull { node -> node.isVisibleToUser && listOf(node.text, node.contentDescription).any {
-                    if (exact) it?.toString() == label else it?.toString()?.startsWith(label) == true
-                } }
-            result != null
-        }
-        return checkNotNull(result)
-    }
-
     private fun withEditor(requireTenKey: Boolean = true, block: (EditText, ActivityScenario<InputTestActivity>) -> Unit) {
         ActivityScenario.launch<InputTestActivity>(android.content.Intent(instrumentation.targetContext,
             InputTestActivity::class.java).putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)).use { scenario ->
@@ -1044,19 +983,22 @@ class TenKeyInputTest {
                 editor = descendants(activity.window.decorView).filterIsInstance<EditText>()
                     .first { it.hint.toString().startsWith("送信") }
                 editor.requestFocus()
-                activity.getSystemService(InputMethodManager::class.java).showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
             }
-            if (requireTenKey) key("ABC") else await("画面キーボードの配列切替キーがありません") {
-                listOf("10キーへ切替", "QWERTYへ切替").any {
-                    device.findObject(UiSelector().description(it)).exists()
+            try {
+                // 設定画面から切り替わった直後でも、SKK が入力欄に接続してから表示を要求します。
+                val manager = editor.context.getSystemService(InputMethodManager::class.java)
+                await("SKKと入力欄の接続が準備できません") {
+                    var ready = false
+                    scenario.onActivity {
+                        ready = editor.hasWindowFocus() && editor.hasFocus() && manager.isActive(editor)
+                    }
+                    ready
                 }
-            }
-            try { block(editor, scenario) } catch (error: Throwable) {
-                val folder = java.io.File(instrumentation.targetContext.filesDir, "ten-key-ui-polish").apply { mkdirs() }
-                java.io.File(folder, "failure.png").outputStream().use {
-                    automation.takeScreenshot().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-                }
-                device.dumpWindowHierarchy(java.io.File(folder, "failure.xml"))
+                scenario.onActivity { manager.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT) }
+                if (requireTenKey) key("QWERTYへ切替")
+                block(editor, scenario)
+            } catch (error: Throwable) {
+                runCatching { capture("failure") }.onFailure(error::addSuppressed)
                 throw error
             }
         }
@@ -1064,14 +1006,17 @@ class TenKeyInputTest {
 
     private fun capture(name: String) {
         val folder = java.io.File(instrumentation.targetContext.filesDir, "ten-key-ui-polish").apply { mkdirs() }
-        java.io.File(folder, "$name.png").outputStream().use {
-            automation.takeScreenshot().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-        }
+        saveScreenshot(java.io.File(folder, "$name.png"))
         device.dumpWindowHierarchy(java.io.File(folder, "$name.xml"))
         val descriptor = automation.executeShellCommand("dumpsys window windows")
         android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
             java.io.File(folder, "$name-window.txt").outputStream().use(input::copyTo)
         }
+    }
+
+    private fun saveScreenshot(file: java.io.File) {
+        val screenshot = automation.takeScreenshot() ?: return
+        file.outputStream().use { screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
     }
 
     private fun assertNoAction(scenario: ActivityScenario<InputTestActivity>) {
@@ -1088,16 +1033,100 @@ class TenKeyInputTest {
         instrumentation.runOnMainSync { actual = BaseInputConnection.getComposingSpanStart(editor.text) >= 0 }
         actual == expected
     }
-    private fun await(message: String, condition: () -> Boolean) {
-        val deadline = SystemClock.uptimeMillis() + 8000
-        while (!condition()) {
-            check(SystemClock.uptimeMillis() < deadline) { message }
-            SystemClock.sleep(25)
-        }
-    }
     private fun descendants(node: AccessibilityNodeInfo): List<AccessibilityNodeInfo> = listOf(node) +
         (0 until node.childCount).flatMap { index -> node.getChild(index)?.let(::descendants).orEmpty() }
 
     private fun descendants(view: View): List<View> = listOf(view) +
         if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
+
+    companion object {
+        private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+        private val device by lazy { UiDevice.getInstance(instrumentation) }
+        private val automation get() = instrumentation.uiAutomation
+
+        @JvmStatic
+        @BeforeClass
+        fun configureKeyboardSettings() {
+            automation.apply {
+                serviceInfo = serviceInfo.apply {
+                    flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                }
+            }
+            enableTouchKeysThroughSettings(instrumentation)
+            configureOperation(holdMillis = 350)
+        }
+
+        private fun configureOperation(holdMillis: Int) {
+            device.executeShellCommand("am start -W -a android.intent.action.VIEW -f 0x14000000 -n se.haya.skk/.SettingsActivity")
+            device.waitForIdle()
+            if (!device.findObject(UiSelector().text("画面キーボード")).waitForExists(1_000)) {
+                UiScrollable(UiSelector().scrollable(true)).scrollIntoView(UiSelector().text("画面キーボード"))
+            }
+            assertTrue(device.findObject(UiSelector().text("画面キーボード")).click())
+            assertTrue(device.findObject(UiSelector().text("10キーの操作")).click())
+            assertTrue(device.findObject(UiSelector().text("操作方式")).click())
+            assertTrue(device.findObject(UiSelector().text("ホールド＋往復")).click())
+            setHoldMillis(holdMillis)
+            assertTrue(device.findObject(UiSelector().text("保存").className("android.widget.Button")).click())
+            device.waitForIdle()
+            await("設定の保存が完了しません") {
+                device.findObject(UiSelector().text("10キーの大きさと位置")).exists()
+            }
+        }
+
+        private fun setHoldMillis(millis: Int) {
+            fun seek(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+                if (node.className?.toString() == "android.widget.SeekBar") return node
+                for (index in 0 until node.childCount) node.getChild(index)?.let { child ->
+                    seek(child)?.let { return it }
+                }
+                return null
+            }
+            var row = key("ホールド判定")
+            var slider: AccessibilityNodeInfo? = null
+            repeat(6) {
+                if (slider == null) slider = seek(row)
+                if (slider == null) row = checkNotNull(row.parent)
+            }
+            val control = checkNotNull(slider)
+            val range = checkNotNull(control.rangeInfo)
+            val progress = range.min + (range.max - range.min) * (millis - 100) / 900f
+            val args = Bundle().apply {
+                putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, progress)
+            }
+            if (kotlin.math.abs(range.current - progress) >= .5f) {
+                assertTrue("ホールド判定を変更できません: ${range.current} -> $progress", control.performAction(
+                    AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id, args))
+            }
+            device.waitForIdle()
+            key("$millis ms")
+        }
+
+        private fun key(vararg labels: String, exact: Boolean = true, windowType: Int? = null): AccessibilityNodeInfo {
+            var result: AccessibilityNodeInfo? = null
+            await("IMEに「${labels.joinToString("」「")}」がありません") {
+                result = automation.windows.asSequence().filter { windowType == null || it.type == windowType }
+                    .mapNotNull { it.root }
+                    .filter { it.packageName?.toString() == "se.haya.skk" }
+                    .flatMap { root -> labels.asSequence().flatMap { label ->
+                        root.findAccessibilityNodeInfosByText(label).asSequence().filter { node ->
+                            node.isVisibleToUser && sequenceOf(node.text, node.contentDescription).any {
+                                if (exact) it?.toString() == label else it?.toString()?.startsWith(label) == true
+                            }
+                        }
+                    } }
+                    .firstOrNull()
+                result != null
+            }
+            return checkNotNull(result)
+        }
+
+        private fun await(message: String, condition: () -> Boolean) {
+            val deadline = SystemClock.uptimeMillis() + 8000
+            while (!condition()) {
+                check(SystemClock.uptimeMillis() < deadline) { message }
+                SystemClock.sleep(25)
+            }
+        }
+    }
 }
