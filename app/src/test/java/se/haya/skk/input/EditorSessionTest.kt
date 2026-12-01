@@ -936,6 +936,47 @@ class EditorSessionTest {
         assertEquals("日本", session.displayedComposition)
     }
 
+    @Test fun delayedFinishCompositionNotificationAfterStartingAnotherSyllable() {
+        val connection = HandoffConnection()
+        val current = EditorSession(1, connection, false, true, 0, 0)
+        current.type("Ka")
+        current.onSelection(1, 1, 0, 1)
+
+        // 無効な C-b を入力先に渡すとき、読みを残して composing span を終了します。
+        current.preserveText()
+        assertEquals("か", connection.editable.toString())
+        assertEquals(-1, BaseInputConnection.getComposingSpanStart(connection.editable!!))
+
+        current.type("t")
+        assertEquals("かt", connection.editable.toString())
+        assertEquals(1, BaseInputConnection.getComposingSpanStart(connection.editable!!))
+        val moved = current.onSelection(1, 1, -1, -1)
+        current.type("a")
+        assertTrue(current.handle(BasicSkkAction.Kana))
+
+        assertEquals("かた", connection.editable.toString())
+        assertFalse(moved)
+    }
+
+    @Test fun `外部での選択移動とspan消失は直前の終了通知を待っていても反映する`() {
+        for ((position, expected) in listOf(1 to "かあt", 2 to "かtあ")) {
+            val connection = HandoffConnection()
+            val current = EditorSession(1, connection, false, true, 0, 0)
+            current.type("Ka")
+            current.onSelection(1, 1, 0, 1)
+            current.preserveText()
+            current.type("t")
+
+            BaseInputConnection.removeComposingSpans(connection.editable!!)
+            Selection.setSelection(connection.editable, position)
+            assertTrue(current.onSelection(position, position, -1, -1))
+            assertFalse(current.hasComposition)
+            current.type("a")
+
+            assertEquals(expected, connection.editable.toString())
+        }
+    }
+
     @Test fun delayedOlderSelectionNotificationDoesNotRewindOptimisticCompositionPosition() {
         val connection = Connection()
         val session = session(connection)
