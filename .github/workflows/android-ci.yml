@@ -29,7 +29,8 @@ jobs:
       - name: Android SDK を準備
         timeout-minutes: 15
         run: |
-          sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'emulator' 'platform-tools' 'system-images;android-30;google_apis;x86_64'
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;35.0.0' 'emulator' 'platform-tools' 'system-images;android-30;google_apis;x86_64'
       - name: ビルド・単体試験・Lint を実行
         timeout-minutes: 65
         run: python3 scripts/verify-local.py
@@ -37,7 +38,7 @@ jobs:
         timeout-minutes: 8
         run: |
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-          avdmanager create avd --force --name pr-ci --package 'system-images;android-30;google_apis;x86_64' --device pixel_2
+          "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name pr-ci --package 'system-images;android-30;google_apis;x86_64' --device pixel_2
           sed -i '/^hw\.keyboard[[:space:]]*=/d' "$HOME/.android/avd/pr-ci.avd/config.ini"
           echo 'hw.keyboard=yes' >> "$HOME/.android/avd/pr-ci.avd/config.ini"
           "$ANDROID_HOME/emulator/emulator" -avd pr-ci -port 5554 -accel on -no-window -noaudio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -wipe-data >build/reports/android-ci/emulator.log 2>&1 &
