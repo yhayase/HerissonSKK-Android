@@ -7,6 +7,7 @@ import android.graphics.drawable.StateListDrawable
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.GridView
@@ -87,6 +88,8 @@ internal class CharacterPalette(private val context: Context, private val onSele
         }
         select(0)
         val window = PopupWindow(panel, width, height, false).apply {
+            // 選択後に候補窓が開いても、記号・絵文字の連続選択を妨げないよう手前に表示します。
+            windowLayoutType = WindowManager.LayoutParams.TYPE_APPLICATION_SUB_PANEL
             setBackgroundDrawable(background(colors, colors.panelBackground))
             isOutsideTouchable = true
             inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
