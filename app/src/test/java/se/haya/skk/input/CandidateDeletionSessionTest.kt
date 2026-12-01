@@ -232,7 +232,7 @@ class CandidateDeletionSessionTest {
     @Test fun `登録内の確認取消と待機取消と失敗は親本文と入力先を保つ`() {
         val current = dictionary("にほん /日本/二本/")
         val connection = Connection()
-        val completions = mutableListOf<(CandidateDeletionOutcome) -> Unit>()
+        val completions = ArrayDeque<(CandidateDeletionOutcome) -> Unit>()
         val session = EditorSession(31, connection, false, true, 0, 0, current,
             registrationSaver = { _, _ -> fail("未保存です") },
             candidateDeleter = { _, callback -> completions += callback })
