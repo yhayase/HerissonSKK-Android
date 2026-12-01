@@ -580,6 +580,7 @@ class TouchInputTest {
             tap("あ")
             device.waitForIdle()
             val box = Rect().also(awaitKey("q")::getBoundsInScreen)
+            val idlePixels = checkNotNull(flickGuidePixels(box))
             val down = SystemClock.uptimeMillis()
             fun inject(action: Int, dy: Float = 0f) {
                 val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
@@ -590,20 +591,25 @@ class TouchInputTest {
             }
             inject(MotionEvent.ACTION_DOWN)
             var fingerDown = true
+            val colors: FlickGuideColors
             try {
-                awaitFlickGuide(box, selectedRow = 1)
+                colors = awaitFlickGuide(box, selectedRow = 1, idlePixels = idlePixels)
+                assertEditorFocus(editor)
                 saveScreenshot("flick-guide-center.png")
                 inject(MotionEvent.ACTION_MOVE, -box.height().toFloat())
-                awaitFlickGuide(box, selectedRow = 0)
+                awaitFlickGuide(box, selectedRow = 0, colors = colors)
+                assertEditorFocus(editor)
                 saveScreenshot("flick-guide-up.png")
                 inject(MotionEvent.ACTION_MOVE, box.height().toFloat())
-                awaitFlickGuide(box, selectedRow = 2)
+                awaitFlickGuide(box, selectedRow = 2, colors = colors)
+                assertEditorFocus(editor)
                 saveScreenshot("flick-guide-down.png")
                 assertEquals("指離し前に入力されました", "", text(editor))
                 inject(MotionEvent.ACTION_UP, box.height().toFloat())
                 fingerDown = false
                 awaitText(editor, "1")
                 awaitNoComposition(editor)
+                assertEditorFocus(editor)
             } finally {
                 if (fingerDown) runCatching { inject(MotionEvent.ACTION_CANCEL) }
             }
@@ -619,7 +625,8 @@ class TouchInputTest {
                 }
                 edgeEvent(MotionEvent.ACTION_DOWN)
                 try {
-                    awaitFlickGuide(edge, selectedRow = 1)
+                    awaitFlickGuide(edge, selectedRow = 1, colors = colors)
+                    assertEditorFocus(editor)
                     saveScreenshot("flick-guide-edge-$label.png")
                 } finally {
                     edgeEvent(MotionEvent.ACTION_CANCEL)
@@ -634,9 +641,13 @@ class TouchInputTest {
         launch().use { scenario ->
             val editor = scenario.editorStartingWith("送信")
             requestKeyboard(editor)
-            awaitKey("IME切替")
-
-            tap("IME切替")
+            device.waitForIdle()
+            val layoutSwitch = Rect().also(awaitKey("10キーへ切替")::getBoundsInScreen)
+            val distance = minOf(layoutSwitch.width(), layoutSwitch.height())
+            assertTrue("配列切替キーから地球儀へフリックできません", device.swipe(
+                layoutSwitch.centerX(), layoutSwitch.centerY(),
+                layoutSwitch.centerX() + distance, layoutSwitch.centerY(), 10,
+            ))
             // OS の ListView／RecyclerView や選択マークの実装には依存しません。
             fun selectedImeRow(): AccessibilityNodeInfo? = automation.windows.firstNotNullOfOrNull { window ->
                 val root = window.root ?: return@firstNotNullOfOrNull null
@@ -657,6 +668,7 @@ class TouchInputTest {
             val selected = Rect().also(requireNotNull(selectedImeRow())::getBoundsInScreen)
             assertTrue(device.click(selected.centerX(), selected.centerY()))
             awaitCondition("選択後に入力方法選択画面が閉じません") { selectedImeRow() == null }
+            awaitKey("10キーへ切替")
             assertEquals("同じIMEの再選択で既定IMEが変わりました", selectedBefore,
                 shell("settings get secure default_input_method").trim())
         }
@@ -691,28 +703,53 @@ class TouchInputTest {
         }
     }
 
-    private fun awaitFlickGuide(anchor: Rect, selectedRow: Int) {
+    private data class FlickGuideColors(val selected: Int, val inactive: Int)
+
+    private fun awaitFlickGuide(
+        anchor: Rect,
+        selectedRow: Int,
+        colors: FlickGuideColors? = null,
+        idlePixels: List<Pair<Int, Int>>? = null,
+    ): FlickGuideColors {
+        var observed: FlickGuideColors? = null
+        awaitCondition("フリックガイドの位置または強調行が一致しません: $selectedRow, $anchor") {
+            val pixels = flickGuidePixels(anchor) ?: return@awaitCondition false
+            if (pixels == idlePixels) return@awaitCondition false
+            val palette = colors ?: FlickGuideColors(pixels[selectedRow].first, pixels[(selectedRow + 1) % 3].first)
+            if (palette.selected == palette.inactive) return@awaitCondition false
+            val matches = pixels.withIndex().all { (row, pair) ->
+                val expected = if (row == selectedRow) palette.selected else palette.inactive
+                pair.first == expected && pair.second == expected
+            }
+            if (matches) observed = palette
+            matches
+        }
+        return checkNotNull(observed)
+    }
+
+    private fun flickGuidePixels(anchor: Rect): List<Pair<Int, Int>>? {
         // 操作を受け付けない窓はアクセシビリティ一覧に含まれないため、実際の描画を検査します。
         val density = instrumentation.targetContext.resources.displayMetrics.density
         fun dp(value: Int) = (value * density).toInt()
         val width = dp(104)
         val height = dp(132)
         val top = anchor.top - height - dp(4)
-        val selected = android.graphics.Color.rgb(0x35, 0x5f, 0x91)
-        val inactive = android.graphics.Color.rgb(0xf5, 0xf6, 0xf7)
-        awaitCondition("フリックガイドの位置または強調行が一致しません: $selectedRow") {
-            val bitmap = automation.takeScreenshot() ?: return@awaitCondition false
-            try {
-                val left = (anchor.centerX() - width / 2).coerceIn(0, bitmap.width - width)
-                val sampleX = left + dp(10)
-                top >= 0 && top + height <= bitmap.height && (0..2).all { row ->
-                    val sampleY = top + dp(4) + ((height - dp(8)) * (row + .5f) / 3).toInt()
-                    bitmap.getPixel(sampleX, sampleY) == if (row == selectedRow) selected else inactive
-                }
-            } finally {
-                bitmap.recycle()
+        val bitmap = automation.takeScreenshot() ?: return null
+        try {
+            if (top < 0 || top + height > bitmap.height || width > bitmap.width) return null
+            val left = (anchor.centerX() - width / 2).coerceIn(0, bitmap.width - width)
+            // 各行の描画位置を両端で確かめ、その場で得た色で強調が移動したかを比べます。
+            return (0..2).map { row ->
+                val sampleY = top + dp(4) + ((height - dp(8)) * (row + .5f) / 3).toInt()
+                bitmap.getPixel(left + dp(10), sampleY) to bitmap.getPixel(left + width - dp(10), sampleY)
             }
+        } finally {
+            bitmap.recycle()
         }
+    }
+
+    private fun assertEditorFocus(editor: EditText) = instrumentation.runOnMainSync {
+        assertTrue("フリックガイドが入力欄からフォーカスを奪いました", editor.hasFocus() && editor.hasWindowFocus())
     }
 
     private fun heldShiftLetter(letter: String) {
