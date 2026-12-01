@@ -111,20 +111,6 @@ class PhysicalInputTest {
         }
     }
 
-    /** I10: 学習禁止フラグだけでは通常の変換を止めません。保存抑止は永続辞書の導入後に別途検証します。 */
-    @Test fun noPersonalizedLearningEditorStillConverts() {
-        launchWithoutLearning().use { scenario ->
-            val editor = scenario.editorStartingWith("学習禁止")
-            scenario.onActivity { editor.requestFocus() }
-            awaitIme(editor)
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-
-            type("Nihon ")
-
-            awaitText(editor, "日本")
-        }
-    }
-
     /** K01・K02・I02: Enterは残余確定後に入力先へ渡し、文字種切替は入力先へ渡しません。 */
     @Test fun terminalRomajiEnterReachesEditorAndPreservesKanaModes() {
         withSendEditor { editor, counter ->

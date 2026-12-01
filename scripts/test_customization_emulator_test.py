@@ -52,7 +52,7 @@ class CustomizationRunnerTest(unittest.TestCase):
             ("true", "TenKeyInputTest", None, 960),
             ("false", "TouchInputTest", None, 300),
             ("true", "TouchInputTest", None, 420),
-            ("true", "TenKeyInputTest", "tapRoundTripAndCancellationDoNotDuplicateCharacters", 300),
+            ("true", "TenKeyInputTest", "cancellingHeldOutboundFlickLeavesTheEditorReadyForTheNextTap", 300),
         )
         for actions, test_class, method, timeout in cases:
             qualified_class = f"se.haya.skk.testeditor.{test_class}"

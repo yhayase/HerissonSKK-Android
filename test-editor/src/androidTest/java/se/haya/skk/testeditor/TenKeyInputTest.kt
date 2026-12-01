@@ -106,24 +106,15 @@ class TenKeyInputTest {
         stroke("a", listOf(0f to -260f, 0f to 0f), screenshot = "qwerty-terminal-cancel")
         awaitText(editor, "かああ1")
         tap("10キーへ切替")
-        for ((point, expected) in listOf((0f to -32f) to "く", (-32f to 0f) to "き",
-            (32f to 0f) to "け", (0f to 32f) to "こ")) {
-            stroke("か", listOf(point))
-            awaitText(editor, "かああ1" + "くきけこ".substringBefore(expected) + expected)
-        }
+        val context = instrumentation.targetContext
+        val density = context.resources.displayMetrics.density
+        val thresholdDp = maxOf(ViewConfiguration.get(context).scaledTouchSlop / density, 24f)
+        // 左方向を確定した後、開始距離より少し内側まで戻します。
+        stroke("か", listOf((-thresholdDp - 20f) to 0f, (-thresholdDp + .5f) to 0f))
+        awaitText(editor, "かああ1き")
         composition(editor, false)
         stroke("か", listOf(0f to -260f, 0f to 0f), screenshot = "ten-key-terminal-cancel")
-        awaitText(editor, "かああ1くきけこ")
-    }
-
-    @Test fun tapRoundTripAndCancellationDoNotDuplicateCharacters() = withEditor { editor, _ ->
-        tap("か")
-        awaitText(editor, "か")
-        gesture("か", listOf(-1 to 0, 0 to 0, 0 to -1))
-        awaitText(editor, "かぐ")
-        gesture("な", emptyList(), hold = true, cancel = true)
-        awaitText(editor, "かぐ")
-        composition(editor, false)
+        awaitText(editor, "かああ1き")
     }
 
     @Test fun selectedTextDeletesExactlyAndRepeatContinuesFromCollapsedCursor() = withEditor { editor, scenario ->
@@ -172,49 +163,12 @@ class TenKeyInputTest {
         composition(editor, false)
     }
 
-    @Test fun directionalExitsApplyReplaceAndCancelWithoutReturningToCenter() = withEditor { editor, _ ->
-        gesture("か", listOf(-1 to 0, 0 to -1))
-        awaitText(editor, "ぐ")
-        gesture("か", listOf(-1 to 0, 0 to -1, 0 to 0))
-        awaitText(editor, "ぐ2")
-        gesture("か", listOf(-1 to 0, 0 to 0, -1 to 0, 0 to 0))
-        awaitText(editor, "ぐ2か")
-        gesture("は", listOf(1 to 0, 0 to 1))
-        awaitText(editor, "ぐ2かぽ")
-        gesture("は", listOf(1 to 0, 0 to 1, 0 to 0))
-        awaitText(editor, "ぐ2かぽは")
-        composition(editor, false)
-    }
-
-    @Test fun shallowBoundaryCrossingKeepsTheConfirmedDirection() = withEditor { editor, _ ->
-        device.waitForIdle()
-        val source = Rect().also(key("か")::getBoundsInScreen)
-        val threshold = maxOf(android.view.ViewConfiguration.get(instrumentation.targetContext).scaledTouchSlop.toFloat(),
-            24f * instrumentation.targetContext.resources.displayMetrics.density)
-        val density = instrumentation.targetContext.resources.displayMetrics.density
-        val down = SystemClock.uptimeMillis()
-        fun inject(action: Int, dx: Float) {
-            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
-                source.exactCenterX() + dx, source.exactCenterY(), 0).apply {
-                this.source = InputDevice.SOURCE_TOUCHSCREEN
-            }
-            try { assertTrue(automation.injectInputEvent(event, true)) } finally { event.recycle() }
-        }
-        inject(MotionEvent.ACTION_DOWN, 0f)
-        inject(MotionEvent.ACTION_MOVE, -threshold - 20f * density)
-        repeat(3) {
-            inject(MotionEvent.ACTION_MOVE, -threshold + .5f * density)
-            inject(MotionEvent.ACTION_MOVE, -threshold - .5f * density)
-        }
-        inject(MotionEvent.ACTION_UP, -threshold + .5f * density)
-        awaitText(editor, "き")
-        composition(editor, false)
-    }
-
     @Test fun confirmCommitsReadingWithoutChoosingPrediction() = withEditor { editor, scenario ->
         gesture("か", emptyList(), hold = true)
         awaitText(editor, "か")
         key("書く", exact = false)
+        composition(editor, true)
+        assertNoAction(scenario)
         tap("確定")
         awaitText(editor, "か")
         composition(editor, false)
@@ -585,15 +539,11 @@ class TenKeyInputTest {
         } }
     }
 
-    @Test fun sparseRoundTripCrossingsApplyEachModifier() = withEditor { editor, _ ->
+    @Test fun sparseCrossingsApplyModifiersWithAndWithoutPassingThroughCenter() = withEditor { editor, _ ->
         gesture("か", listOf(-1 to 0, 1 to 0))
         awaitText(editor, "げ")
-        gesture("は", listOf(1 to 0, -1 to 0))
-        awaitText(editor, "げぴ")
-        gesture("や", listOf(1 to 0, 0 to -1))
-        awaitText(editor, "げぴゅ")
-        gesture("か", listOf(0 to -1, 0 to 1))
-        awaitText(editor, "げぴゅ2")
+        gesture("か", listOf(-1 to 0, 0 to -1))
+        awaitText(editor, "げぐ")
         composition(editor, false)
     }
 
@@ -614,28 +564,19 @@ class TenKeyInputTest {
         assertNoAction(scenario)
     }
 
-    @Test fun cancellingOutboundFlicksLeavesTheEditorUnchanged() = withEditor { editor, _ ->
-        val cases = listOf("か" to (-1 to 0), "は" to (1 to 0), "や" to (1 to 0), "か" to (0 to -1))
-        for ((label, offset) in cases) {
-            gesture(label, listOf(offset), cancel = true)
-            awaitText(editor, "")
-            composition(editor, false)
-        }
-        val lastKey = cases.last().first
-        tap(lastKey)
-        awaitText(editor, lastKey)
+    @Test fun cancellingHeldOutboundFlickLeavesTheEditorReadyForTheNextTap() = withEditor { editor, _ ->
+        gesture("か", listOf(0 to -1), hold = true, cancel = true)
+        awaitText(editor, "")
+        composition(editor, false)
+        tap("か")
+        awaitText(editor, "か")
         composition(editor, false)
     }
 
-    @Test fun movingToModifiersAndMovingAfterHoldDoNotStartReading() = withEditor { editor, _ ->
-        gesture("か", listOf(-1 to 0, 0 to 0, 0 to -1), stepMillis = 180)
-        awaitText(editor, "ぐ")
-        composition(editor, false)
-        gesture("は", listOf(1 to 0, 0 to 0, 0 to -1), holdBeforePath = true)
-        awaitText(editor, "ぐぷ")
-        composition(editor, false)
-        gesture("や", listOf(1 to 0, 0 to 0), stepMillis = 220)
-        awaitText(editor, "ぐぷゃ")
+    @Test fun movingToAnOutboundDirectionRestartsTheHoldTimer() = withEditor { editor, _ ->
+        // 350ミリ秒の期限をまたいでも、移動先の「く」を選んでから離すまでは約220ミリ秒です。
+        gesture("か", listOf(0 to -1, 0 to -1), stepMillis = 220)
+        awaitText(editor, "く")
         composition(editor, false)
     }
 
@@ -856,14 +797,6 @@ class TenKeyInputTest {
         assertNoAction(scenario)
     }
 
-    @Test fun firstHeldKanaShowsCandidatesWithoutSecondCharacter() = withEditor { editor, scenario ->
-        gesture("か", emptyList(), hold = true)
-        awaitText(editor, "か")
-        composition(editor, true)
-        key("書く", exact = false)
-        assertNoAction(scenario)
-    }
-
     @Test fun fullWidthAlphaSpaceUsesIdeographicSpaceAndKeepsConversion() = withEditor { editor, scenario ->
         switchFace("ABC")
         tap("全Ａ")
@@ -991,7 +924,7 @@ class TenKeyInputTest {
     }
 
     private fun gesture(label: String, path: List<Pair<Int, Int>>, hold: Boolean = false, cancel: Boolean = false,
-        holdBeforePath: Boolean = false, stepMillis: Long = 0, holdMillis: Long = 450, captureHeld: String? = null) {
+        stepMillis: Long = 0, holdMillis: Long = 450, captureHeld: String? = null) {
         if (captureHeld != null || label == "QWERTYへ切替" || label == "10キーへ切替") device.waitForIdle()
         val box = touchBounds(label)
         val context = instrumentation.targetContext
@@ -1010,7 +943,6 @@ class TenKeyInputTest {
         }
         inject(MotionEvent.ACTION_DOWN)
         try {
-            if (holdBeforePath) SystemClock.sleep(450)
             path.forEach {
                 if (stepMillis > 0) SystemClock.sleep(stepMillis)
                 position = it

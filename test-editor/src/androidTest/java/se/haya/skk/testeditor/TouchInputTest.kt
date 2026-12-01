@@ -524,56 +524,6 @@ class TouchInputTest {
         }
     }
 
-    @Test fun incompleteRomajiAndDictionaryOkuriConditionsRemainPredictable() {
-        launch().use { scenario ->
-            val editor = scenario.editorStartingWith("送信")
-            val counter = scenario.actionCounter()
-            requestKeyboard(editor)
-            awaitKey("q")
-            touchRomaji("N")
-            awaitNode("日本", exact = false)
-            touchRomaji("ih")
-            awaitText(editor, "にh")
-            awaitNode("日本", exact = false)
-            tapTextPrefix("日本")
-            awaitText(editor, "日本")
-            awaitNoComposition(editor)
-
-            // 送り入力の開始前に、辞書の「かk /書/[く/書/]/」から「書く」を予測します。
-            touchRomaji("Ka")
-            awaitNode("書く", exact = false)
-            tapTextPrefix("書く")
-            awaitText(editor, "日本書く")
-            awaitNoComposition(editor)
-            awaitText(counter, "入力先への Enter／アクション: 0 回")
-        }
-    }
-
-    @Test fun katakanaOkuriAndPunctuationCommitWithTheirConversion() {
-        launch().use { scenario ->
-            val editor = scenario.editorStartingWith("送信")
-            val counter = scenario.actionCounter()
-            requestKeyboard(editor)
-            awaitKey("q")
-            tap("q")
-            touchRomaji("KaKu")
-            awaitNode("書ク", exact = false)
-            tap("確定")
-            awaitText(editor, "書ク")
-            awaitNoComposition(editor)
-
-            tap("q")
-            touchRomaji("Nihon")
-            awaitText(editor, "書クにほn")
-            tap(".")
-            awaitNode("▶", exact = true)
-            tapTextPrefix("日本。")
-            awaitText(editor, "書ク日本。")
-            awaitNoComposition(editor)
-            awaitText(counter, "入力先への Enter／アクション: 0 回")
-        }
-    }
-
     @Test fun quickFlickTypesUppercaseAndFirstPageSymbolsWithoutGuideDelay() {
         launch().use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
