@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import subprocess
 
+from emulator_instrumentation import run_instrumentation
+
 
 def load_completion_parser(root):
     path = root / "scripts/test-emulator.py"
@@ -39,12 +41,13 @@ def main():
     for apk in apks:
         print(adb("install", "-r", str(root / apk)), end="")
 
-    result = adb(
-        "shell", "am", "instrument", "-w", "-r", "-e", "class",
+    result = run_instrumentation(
+        args.serial,
         "se.haya.skk.dictionary.SQLiteDictionaryAndroidTest,"
         "se.haya.skk.dictionary.DictionaryCrashRecoveryTest,"
         "se.haya.skk.dictionary.CompleteDictionaryBackupAndroidTest",
         "se.haya.skk.test/androidx.test.runner.AndroidJUnitRunner",
+        timeout=300,
     )
     report_root = root / "app/build/reports/dictionary-instrumentation"
     report_root.mkdir(parents=True, exist_ok=True)

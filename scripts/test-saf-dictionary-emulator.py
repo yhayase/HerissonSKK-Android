@@ -13,6 +13,8 @@ import sys
 
 sys.dont_write_bytecode = True
 
+from emulator_instrumentation import run_instrumentation
+
 
 def load_completion_parser(root):
     path = root / "scripts/test-emulator.py"
@@ -49,10 +51,11 @@ def main():
     try:
         print(adb("shell", "ime", "enable", ime), end="")
         print(adb("shell", "ime", "set", ime), end="")
-        result = adb(
-            "shell", "am", "instrument", "-w", "-r", "-e", "class",
+        result = run_instrumentation(
+            args.serial,
             "se.haya.skk.testeditor.SafDictionaryE2eTest",
             "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
+            timeout=300,
         )
         report_root = root / "test-editor/build/reports/saf-dictionary-e2e"
         report_root.mkdir(parents=True, exist_ok=True)

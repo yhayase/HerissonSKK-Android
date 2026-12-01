@@ -15,6 +15,8 @@ import time
 
 sys.dont_write_bytecode = True
 
+from emulator_instrumentation import run_instrumentation
+
 PACKAGE = "se.haya.skk"
 IME = f"{PACKAGE}/.SkkInputMethodService"
 # 辞書本体と SQLite の補助ファイルを一組で退避します。
@@ -55,7 +57,8 @@ def main():
                                  "se.haya.skk.testeditor.TenKeyInputTest",
                                  "se.haya.skk.testeditor.PhysicalPopupLifecycleTest",
                                  "se.haya.skk.testeditor.SettingsLayoutTest",
-                                 "se.haya.skk.testeditor.KeyboardVisibilityTest"))
+                                 "se.haya.skk.testeditor.KeyboardVisibilityTest",
+                                 "se.haya.skk.testeditor.RegistrationModalTest"))
     parser.add_argument("--test-method", help="指定したクラス内で実行する試験メソッド")
     args = parser.parse_args()
     if args.test_method and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.test_method):
@@ -66,9 +69,9 @@ def main():
     root = Path(__file__).resolve().parents[1]
     succeeded = load_completion_parser(root)
 
-    def adb(*arguments, timeout=300):
+    def adb(*arguments):
         return subprocess.run(["adb", "-s", args.serial, *arguments], check=True, text=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout).stdout
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300).stdout
 
     def adb_bytes(*arguments, input_bytes=None, check=True):
         result = subprocess.run(["adb", "-s", args.serial, *arguments], input=input_bytes,
@@ -120,10 +123,10 @@ def main():
 
         print(adb("shell", "ime", "enable", IME), end="")
         print(adb("shell", "ime", "set", IME), end="")
-        result = adb(
-            "shell", "am", "instrument", "-w", "-r", "-e", "class",
-            test_target,
+        result = run_instrumentation(
+            args.serial, test_target,
             "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
+            timeout=300,
         )
         report_root.mkdir(parents=True, exist_ok=True)
         (report_root / "latest.txt").write_text(result)
@@ -262,9 +265,8 @@ def validate_backup(backup_dir, manifest):
 
 
 def format_result(result):
-    stdout = result.stdout.decode(errors="replace")
-    stderr = result.stderr.decode(errors="replace")
-    return f"exit={result.returncode}, stdout={stdout!r}, stderr={stderr!r}"
+    return (f"exit={result.returncode}, stdout={len(result.stdout)} バイト, "
+            f"stderr={len(result.stderr)} バイト")
 
 
 def quiesce_ime(adb, fallback):

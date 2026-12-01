@@ -9,6 +9,8 @@ import re
 import subprocess
 import time
 
+from emulator_instrumentation import run_instrumentation
+
 
 def instrumentation_succeeded(result):
     """スキップや途中終了を成功件数へ含めません。"""
@@ -60,9 +62,12 @@ def main():
             time.sleep(0.2)
         print(adb("shell", "ime", "enable", ime), end="")
         print(adb("shell", "ime", "set", ime), end="")
-        result = adb("shell", "am", "instrument", "-w", "-r", "-e", "class",
-                     "se.haya.skk.testeditor.PhysicalInputTest,se.haya.skk.testeditor.CoreUnicodeTest",
-                     "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner")
+        result = run_instrumentation(
+            args.serial,
+            "se.haya.skk.testeditor.PhysicalInputTest,se.haya.skk.testeditor.CoreUnicodeTest",
+            "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
+            timeout=180,
+        )
         report = root / "test-editor/build/reports/emulator-instrumentation.txt"
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(result)
