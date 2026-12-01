@@ -18,6 +18,7 @@ import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.CursorAnchorInfo
+import android.view.inputmethod.InputMethod
 import android.view.inputmethod.InputMethodManager
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
@@ -103,6 +104,12 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private var physicalHostAllowed = false
     private var physicalHostRequested = false
     private var changingPhysicalHost = false
+    private var legacyPhysicalShowPending = false
+    private var legacyPhysicalHidePending = false
+    private data class DeferredTouchShow(val connection: InputConnection, val editor: EditorInfo, val flags: Int)
+    private var deferredTouchShow: DeferredTouchShow? = null
+    private val legacyPhysicalVisibilityHandler = Handler(Looper.getMainLooper())
+    private val completeLegacyPhysicalHide = Runnable(::finishLegacyPhysicalHide)
     private var inputHost: FrameLayout? = null
     private var touchCandidateOverlay: TouchCandidateOverlay? = null
     private var touchRegistrationModal: TouchRegistrationModal? = null
@@ -176,6 +183,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        deferredTouchShow = null
         touchCandidateOverlay?.dismiss()
         session?.clearTouchComposition()
         keyboardTouchWindowCallback?.reset()
@@ -198,6 +206,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         val allowPhysicalHostForSession = physicalHostAllowedForStartedInput(restarting, physicalHostAllowed)
         physicalHostAllowed = false
         setPhysicalHostShown(false)
+        if (physicalHostNeedsVisibilityRequest()) physicalPopup?.dismiss()
         clearInlineAnnotation()
         session?.close()
         session = null
@@ -362,6 +371,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onFinishInput() {
+        deferredTouchShow = null
         keyboardTouchWindowCallback?.reset()
         touchKeyboardView?.cancelInteractions()
         configurationRestart = null
@@ -375,6 +385,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onUnbindInput() {
+        deferredTouchShow = null
         keyboardTouchWindowCallback?.reset()
         touchKeyboardView?.cancelInteractions()
         configurationRestart = null
@@ -389,31 +400,88 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
 
     override fun onEvaluateInputViewShown(): Boolean {
         super.onEvaluateInputViewShown()
-        return shouldShowTouchCharacters()
+        return shouldShowTouchCharacters() && !(physicalHostNeedsVisibilityRequest() &&
+            (physicalHostRequested || legacyPhysicalShowPending || legacyPhysicalHidePending))
     }
     override fun onEvaluateFullscreenMode() = false
 
-    override fun onShowInputRequested(flags: Int, configChange: Boolean): Boolean =
-        shouldShowTouchCharacters()
+    override fun onShowInputRequested(flags: Int, configChange: Boolean): Boolean {
+        val touch = shouldShowTouchCharacters()
+        if (legacyPhysicalShowPending && !configChange) {
+            legacyPhysicalShowPending = false
+            return physicalHostRequested && !touch
+        }
+        if (!physicalHostNeedsVisibilityRequest()) return touch
+        if (!touch) return physicalHostRequested
+        val physicalHostShown = physicalHostRequested && inputWindowVisible
+        if ((legacyPhysicalHidePending || physicalHostShown) && !configChange && currentInputStarted) {
+            // 物理候補の窓を閉じてから、同じ入力欄で受けた文字キーの表示要求を再送します。
+            val connection = currentInputConnection
+            val editor = currentInputEditorInfo
+            if (connection != null && editor != null) {
+                deferredTouchShow = DeferredTouchShow(connection, editor, flags)
+                if (physicalHostShown) setPhysicalHostShown(false)
+            }
+        }
+        return !legacyPhysicalHidePending && !physicalHostRequested
+    }
 
     override fun onWindowHidden() {
+        val isPhysicalHostHide = legacyPhysicalHidePending
+        legacyPhysicalShowPending = false
         touchCandidateOverlay?.dismiss()
-        if (!changingConfiguration) session?.clearTouchComposition()
+        if (!changingConfiguration && !isPhysicalHostHide) session?.clearTouchComposition()
         dismissTouchRegistrationModal()
         inputWindowVisible = false
         keyboardTouchWindowCallback?.reset()
         touchKeyboardView?.cancelInteractions()
         candidateStatusView?.closeDetail()
-        if (!changingConfiguration) configurationRestart = null
-        if (!changingConfiguration && !changingPhysicalHost) {
+        if (!changingConfiguration && !isPhysicalHostHide) configurationRestart = null
+        if (!changingConfiguration && !changingPhysicalHost && !isPhysicalHostHide) {
             physicalHostAllowed = false
             physicalHostRequested = false
         }
-        physicalPopup?.dismiss()
+        if (!isPhysicalHostHide) physicalPopup?.dismiss()
         unregisterPhysicalBackCallback()
         physicalPopupHost?.dismiss()
         clearInlineAnnotation()
         super.onWindowHidden()
+        if (isPhysicalHostHide) {
+            val decor = window?.window?.decorView
+            if (decor?.isAttachedToWindow == true && decor.visibility == View.VISIBLE) {
+                // 入力先から完了通知が来ないときも、次の候補を表示できるよう待機に上限を設けます。
+                legacyPhysicalVisibilityHandler.postDelayed(completeLegacyPhysicalHide, 1000)
+            } else completeLegacyPhysicalHide.run()
+        }
+    }
+
+    override fun requestHideSelf(flags: Int) {
+        if (physicalHostNeedsVisibilityRequest() && flags == 0 && legacyPhysicalHidePending && !physicalHostRequested) {
+            // Android 11〜12L は入力先で非表示が完了すると、このメソッドをもう一度呼びます。
+            // 発行済みの非表示要求と重ねず、完了後の候補だけを再表示します。
+            if (!inputWindowVisible) legacyPhysicalVisibilityHandler.post(completeLegacyPhysicalHide)
+            return
+        }
+        super.requestHideSelf(flags)
+    }
+
+    private fun finishLegacyPhysicalHide() {
+        if (Build.VERSION.SDK_INT < 30 || Build.VERSION.SDK_INT > 32) return
+        legacyPhysicalVisibilityHandler.removeCallbacks(completeLegacyPhysicalHide)
+        if (!legacyPhysicalHidePending) return
+        legacyPhysicalHidePending = false
+        val deferred = deferredTouchShow
+        deferredTouchShow = null
+        if (deferred != null && currentInputStarted && deferred.connection === currentInputConnection &&
+            deferred.editor === currentInputEditorInfo && shouldShowTouchCharacters()) {
+            // コールバックのフラグは InputMethod の定義なので、要求側の定義へ戻します。
+            val flags = when {
+                deferred.flags and InputMethod.SHOW_FORCED != 0 -> InputMethodManager.SHOW_FORCED
+                deferred.flags and InputMethod.SHOW_EXPLICIT != 0 -> 0
+                else -> InputMethodManager.SHOW_IMPLICIT
+            }
+            requestShowSelf(flags)
+        } else if (!changingConfiguration) updatePhysicalHostVisibility()
     }
 
     override fun onWindowShown() {
@@ -428,6 +496,10 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         }
         updateInlineAnnotation()
         renderPhysicalPopup()
+        if (physicalHostNeedsVisibilityRequest() && physicalHostRequested) {
+            // onWindowShown は Android 11 では親窓の show より前に呼ばれます。
+            window?.window?.decorView?.post(::renderPhysicalPopup)
+        }
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
@@ -450,7 +522,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         touchKeyboardView?.cancelInteractions()
         candidateStatusView?.closeDetail()
         clearInlineAnnotation()
-        super.onFinishInputView(finishingInput)
+        // 物理候補の親窓を閉じるだけなら、同じ入力欄で続く読みや候補を確定しません。
+        if (!legacyPhysicalHidePending || finishingInput) super.onFinishInputView(finishingInput)
     }
 
     override fun onUpdateCursorAnchorInfo(cursorAnchorInfo: CursorAnchorInfo?) {
@@ -608,23 +681,26 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private fun renderPhysicalPopup() {
         if (!physicalHostRequested || shouldShowTouchCharacters() || session?.active != true ||
             session?.protectedInput == true) {
-            physicalPopup?.dismiss()
+            if (physicalHostRequested || !physicalHostNeedsVisibilityRequest()) physicalPopup?.dismiss()
             return
         }
         val parent = if (Build.VERSION.SDK_INT >= 33) physicalPopupHost?.view
             else window?.window?.decorView
         if (parent == null) return
         if (!parent.isShown || parent.windowToken == null) return
-        val popup = physicalPopup ?: PhysicalInputPopup(this, ::onCandidateTapped).also { physicalPopup = it }
+        val popup = physicalPopup ?: PhysicalInputPopup(this, onModeHidden = {
+            if (physicalHostNeedsVisibilityRequest()) updatePhysicalHostVisibility()
+        }, onCandidate = ::onCandidateTapped).also { physicalPopup = it }
         bindRegistrationCallbacks(popup.content, renderedRegistration)
         val current = session ?: return
         val validAnchor = cursorAnchor.takeIf {
             CursorAnchorAcceptance.matches(it, current.expectedCursorSelection, current.expectedCursorComposition)
         }
-        popup.show(parent, renderedPresentation, renderedMode, validAnchor,
-            renderedPresentation.menuItems.isNotEmpty() || renderedPresentation.expandedStatus ||
-                renderedPresentation.text.isNotEmpty())
+        popup.show(parent, renderedPresentation, renderedMode, validAnchor, hasPhysicalPopupContent())
     }
+
+    private fun hasPhysicalPopupContent(): Boolean = renderedPresentation.menuItems.isNotEmpty() ||
+        renderedPresentation.expandedStatus || renderedPresentation.text.isNotEmpty()
 
     private fun renderTouchRegistrationModal() {
         val current = session
@@ -930,6 +1006,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onDestroy() {
+        deferredTouchShow = null
         touchCandidateOverlay?.dismiss()
         dismissTouchRegistrationModal()
         keyboardTouchWindowCallback?.dispose()
@@ -937,6 +1014,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         candidatePresentationBoundary = null
         physicalHostAllowed = false
         physicalHostRequested = false
+        legacyPhysicalHidePending = false
+        legacyPhysicalVisibilityHandler.removeCallbacks(completeLegacyPhysicalHide)
         physicalPopup?.dismiss()
         physicalPopup = null
         unregisterPhysicalBackCallback()
@@ -978,7 +1057,9 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     private fun updatePhysicalHostVisibility() {
-        setPhysicalHostShown(physicalHostVisibility())
+        val hasNotice = renderedMode.isNotEmpty() && physicalPopup?.hasOrNeedsMode(renderedMode) != false
+        setPhysicalHostShown(physicalHostVisibility() &&
+            (!physicalHostNeedsVisibilityRequest() || hasPhysicalPopupContent() || hasNotice))
     }
 
     private var physicalHostVisibility: () -> Boolean = {
@@ -990,6 +1071,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     private fun setPhysicalHostShown(shown: Boolean) {
+        if (shown && legacyPhysicalHidePending) return
         if (physicalHostRequested == shown) {
             if (shown) schedulePhysicalBackCallback()
             else unregisterPhysicalBackCallback()
@@ -1012,6 +1094,21 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             return
         }
         physicalHostRequested = shown
+        if (physicalHostNeedsVisibilityRequest()) {
+            if (shown) {
+                // Android 11〜12L の候補専用モードでは、OS の Insets 制御で親窓が隠れます。
+                // 親窓の表示を要求し、文字キーは onEvaluateInputViewShown で非表示にします。
+                ensureCandidatePresenter()
+                legacyPhysicalShowPending = true
+                requestShowSelf(InputMethodManager.SHOW_IMPLICIT)
+            } else {
+                // 返答が来るまで次の表示を保留し、親窓を閉じるだけなら前回のモードを覚えておきます。
+                legacyPhysicalHidePending = inputWindowVisible
+                physicalPopup?.dismiss(resetMode = !physicalHostAllowed || shouldShowTouchCharacters())
+                super.requestHideSelf(0)
+            }
+            return
+        }
         changingPhysicalHost = true
         try {
             setCandidatesViewShown(shown)
@@ -1020,6 +1117,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         }
         if (!shown) physicalPopup?.dismiss()
     }
+
+    private fun physicalHostNeedsVisibilityRequest(): Boolean = Build.VERSION.SDK_INT in 30..32
 
     @android.annotation.TargetApi(33)
     private fun schedulePhysicalBackCallback() {
@@ -1382,6 +1481,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private fun updateTouchKeyboardVisibility() = applyPresentationMode(shouldShowTouchCharacters())
 
     private fun applyPresentationMode(touch: Boolean) {
+        if (touch && physicalHostNeedsVisibilityRequest() && physicalHostRequested) setPhysicalHostShown(false)
         val keyboard = touchKeyboardView
         if (keyboard != null && (keyboard.visibility == View.VISIBLE) != touch) {
             session?.clearTouchComposition()

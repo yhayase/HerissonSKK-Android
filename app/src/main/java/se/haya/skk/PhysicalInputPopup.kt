@@ -14,7 +14,11 @@ import android.view.inputmethod.CursorAnchorInfo
 import android.widget.TextView
 
 /** IME の予約領域と独立した子窓です。入力先のフォーカスと窓外のタッチを奪いません。 */
-internal class PhysicalInputPopup(context: Context, onCandidate: (CandidateTapTarget) -> Unit) {
+internal class PhysicalInputPopup(
+    context: Context,
+    onModeHidden: () -> Unit = {},
+    onCandidate: (CandidateTapTarget) -> Unit,
+) {
     private val windows = context.getSystemService(WindowManager::class.java)
     val content = CandidateStatusView(context).apply {
         physicalPresentation = true
@@ -28,7 +32,10 @@ internal class PhysicalInputPopup(context: Context, onCandidate: (CandidateTapTa
     }
     private val handler = Handler(Looper.getMainLooper())
     private val attached = mutableMapOf<View, Rect>()
-    private val hideMode = Runnable { remove(mode) }
+    private val hideMode = Runnable {
+        remove(mode)
+        onModeHidden()
+    }
     private var lastMode: String? = null
     private var currentParent: View? = null
     private var currentAnchor: CursorAnchorInfo? = null
@@ -36,10 +43,12 @@ internal class PhysicalInputPopup(context: Context, onCandidate: (CandidateTapTa
         content.onContentSizeChanged = { currentParent?.let { layoutContent(it, currentAnchor) } }
     }
 
-    fun dismiss() {
+    fun hasOrNeedsMode(modeText: String): Boolean = mode in attached || lastMode != modeText
+
+    fun dismiss(resetMode: Boolean = true) {
         handler.removeCallbacks(hideMode)
         attached.keys.toList().forEach(::remove)
-        lastMode = null
+        if (resetMode) lastMode = null
         currentParent = null
         currentAnchor = null
     }

@@ -191,6 +191,7 @@ class PhysicalInputTest {
     @Test fun cancelEmptyLookupRegistrationRestoresEditableReading() {
         withSendEditor { editor, counter ->
             type("Mitorokupamyu ")
+            awaitRegistration("みとろくぱみゅ")
             key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON)
             awaitText(editor, "みとろくぱみゅ")
             instrumentation.runOnMainSync {
@@ -206,6 +207,7 @@ class PhysicalInputTest {
     @Test fun cancelRegistrationRestoresLastSingleCandidate() {
         withSendEditor { editor, counter ->
             type("Nihon   ")
+            awaitRegistration("にほん")
             key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON)
             awaitText(editor, "二本")
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
@@ -464,6 +466,20 @@ class PhysicalInputTest {
             }.joinToString("\n")
         }
         fail("SKK と入力欄の接続が準備できません。\n$diagnostic")
+    }
+
+    private fun awaitRegistration(reading: String) {
+        val automation = configuredAutomation()
+        val title = "単語登録：$reading"
+        val deadline = SystemClock.uptimeMillis() + 5000
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (automation.windows.mapNotNull { it.root }.any { root ->
+                    root.packageName?.toString() == SKK_PACKAGE &&
+                        root.findAccessibilityNodeInfosByText(title).any { it.isVisibleToUser && it.text?.toString() == title }
+                }) return
+            SystemClock.sleep(20)
+        }
+        fail("辞書検索が完了しても「$title」が表示されません")
     }
 
     private fun configuredAutomation() = instrumentation.uiAutomation.apply {
