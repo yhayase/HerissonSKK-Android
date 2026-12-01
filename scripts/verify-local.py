@@ -27,12 +27,15 @@ def main():
             "not_executed": ["端末 instrumentation", "実機・物理キーボード", "本番署名と公開"]}
 
     def run(command, name):
-        result = subprocess.run(command, cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        (report / f"{name}.txt").write_text(result.stdout)
+        log = report / f"{name}.txt"
+        print(f"検証開始: {name}", flush=True)
+        with log.open("wb") as stream:
+            result = subprocess.run(command, cwd=root, stdout=stream, stderr=subprocess.STDOUT)
+        output = log.read_text()
         data["steps"].append({"name": name, "command": command, "exit_code": result.returncode})
-        print(result.stdout, end="", flush=True)
+        print(output, end="", flush=True)
         result.check_returncode()
-        return result.stdout
+        return output
 
     try:
         bundled_mit = root / "core/src/main/resources/META-INF/HerissonSKK-MIT.txt"
