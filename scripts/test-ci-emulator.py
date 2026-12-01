@@ -72,8 +72,9 @@ def main():
     if api != "30":
         parser.error(f"試験には API 30 が必要です（実測 {api}）")
     for name, script, arguments in suites():
+        timeout = 1020 if name == "TenKeyInputTest" and os.environ.get("GITHUB_ACTIONS") == "true" else 720
         code = run_suite(REPORT, name, [sys.executable, str(ROOT / "scripts" / script),
-                                        "--serial", args.serial, *arguments], timeout=720)
+                                        "--serial", args.serial, *arguments], timeout=timeout)
         if code:
             return code
     return 0

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """入力設定 E2E ランナーの復元境界を端末なしで検証します。"""
 import importlib.util
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -46,18 +47,22 @@ class CustomizationRunnerTest(unittest.TestCase):
         fallback = "com.example/.FallbackIme"
         backup = {"paths": {}}
         cases = (
-            ("RegistrationModalTest", None, 300),
-            ("TenKeyInputTest", None, 480),
-            ("TenKeyInputTest", "tapRoundTripAndCancellationDoNotDuplicateCharacters", 300),
+            ("true", "RegistrationModalTest", None, 300),
+            ("false", "TenKeyInputTest", None, 480),
+            ("true", "TenKeyInputTest", None, 960),
+            ("false", "TouchInputTest", None, 300),
+            ("true", "TouchInputTest", None, 420),
+            ("true", "TenKeyInputTest", "tapRoundTripAndCancellationDoNotDuplicateCharacters", 300),
         )
-        for test_class, method, timeout in cases:
+        for actions, test_class, method, timeout in cases:
             qualified_class = f"se.haya.skk.testeditor.{test_class}"
             arguments = [str(SCRIPT), "--serial", "emulator-5558", "--test-class", qualified_class]
             target = qualified_class
             if method:
                 arguments += ["--test-method", method]
                 target += f"#{method}"
-            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory, \
+            with self.subTest(target=target, actions=actions), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.dict(os.environ, {"GITHUB_ACTIONS": actions}), \
                     mock.patch.object(sys, "argv", arguments), \
                     mock.patch.object(RUNNER, "__file__", str(Path(directory) / "scripts" / SCRIPT.name)), \
                     mock.patch.object(RUNNER, "load_completion_parser"), \

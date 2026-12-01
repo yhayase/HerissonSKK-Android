@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -123,8 +124,13 @@ def main():
 
         print(adb("shell", "ime", "enable", IME), end="")
         print(adb("shell", "ime", "set", IME), end="")
-        # 10キーの全30件は API 30 の実測で25件までに約294秒かかりました。
-        timeout = 480 if test_target == "se.haya.skk.testeditor.TenKeyInputTest" else 300
+        # 同じ API 30 の物理入力 E2E が GitHub Actions でローカルの約 2.4 倍かかったため、長時間のクラス全体試験には余裕を持たせます。
+        hosted = os.environ.get("GITHUB_ACTIONS") == "true"
+        timeout = 300
+        if test_target == "se.haya.skk.testeditor.TenKeyInputTest":
+            timeout = 960 if hosted else 480
+        elif hosted and test_target == "se.haya.skk.testeditor.TouchInputTest":
+            timeout = 420
         result = run_instrumentation(
             args.serial, test_target,
             "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
