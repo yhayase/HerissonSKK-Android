@@ -820,21 +820,17 @@ class TenKeyInputTest {
                 source = InputDevice.SOURCE_TOUCHSCREEN
             }.also { try { assertTrue(automation.injectInputEvent(it, true)) } finally { it.recycle() } }
         }
-        var repeatedText = ""
         inject(MotionEvent.ACTION_DOWN)
         try {
             awaitText(editor, "かかかかか")
             SystemClock.sleep(160)
             assertEquals("待ち時間より前に繰返し削除しました", "かかかかか", text(editor))
-            // 繰返し削除が入力欄に届いた時点で指を離し、直前の本文を比較に使います。
-            await("長押しで繰返し削除しません", timeoutMillis = 440) {
-                repeatedText = text(editor)
-                repeatedText.length < 5
-            }
+            await("長押しで繰返し削除しません", timeoutMillis = 440) { text(editor).length < 5 }
         } finally { inject(MotionEvent.ACTION_UP) }
-        assertTrue("指を離す前に本文が空になりました", repeatedText.isNotEmpty())
+        val released = text(editor)
+        assertTrue("指を離した時点の本文は1〜4文字のはずです（実際: ${released.length}文字）", released.length in 1..4)
         SystemClock.sleep(200)
-        assertEquals("指を離しても削除が続きました", repeatedText, text(editor))
+        assertEquals("指を離しても削除が続きました", released, text(editor))
     }
 
     @Test fun heldReadingSurvivesFaceChangesAndConvertsWithoutSubmitting() = withEditor { editor, scenario ->
