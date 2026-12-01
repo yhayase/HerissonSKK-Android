@@ -27,9 +27,9 @@ python3 scripts/test-emulator.py --serial emulator-5554
 
 ## Pull Request の CI
 
-`main` 宛ての PR では `Android CI` がマージ予定のコミットを検証します。`verify-local.py` のビルド・単体試験・Lint が成功すると、そのビルドの APK を使い捨ての API 30 エミュレーターへ導入します。物理キー経由の入力・Unicode、入力設定・候補・タッチ・テンキー・登録画面、240 dp 幅・文字倍率 1.3 の表示、辞書と SAF、完全バックアップの復元とプロバイダー障害を検証します。エミュレーターではホスト側の仮想キーボードデバイスを使います。
+`main` 宛ての PR では、マージ予定の同じコミットで `verify-local.py` によるホスト検証とエミュレーターでの端末試験を並行実行します。両方が成功すると必須チェックの `Android CI` が成功します。端末試験では専用ジョブで作成した 4 つの APK を使い捨ての API 30 エミュレーターへ導入します。物理キー経由の入力・Unicode、入力設定・候補・タッチ・テンキー・登録画面、240 dp 幅・文字倍率 1.3 の表示、辞書と SAF、完全バックアップの復元とプロバイダー障害を検証します。エミュレーターではホスト側の仮想キーボードデバイスを使います。
 
-失敗時は Actions の `android-ci-…` 成果物を開き、`build/reports/android-ci/` の PR 先端 SHA、検証対象 SHA、端末の API、試験ごとの JSON・ログを確認します。`running` のままの JSON は、その試験の途中で実行が中断したことを示します。端末試験中の instrumentation 出力と logcat、各モジュールの詳細レポートも収録します。ログの保持期間は 7 日です。手元で同じ端末試験を実行する場合は、上記の `verify-local.py` を実行してから、使い捨て API 30 端末を指定して `python3 scripts/test-ci-emulator.py --serial emulator-5554` を実行します。
+Actions の `android-host-verification-…` 成果物にはホスト検証の結果と各モジュールのレポートが含まれます。`android-ci-…` 成果物には端末試験用 APK のビルドログ、端末の API、試験ごとの JSON・ログ、instrumentation 出力、logcat、各モジュールの端末試験レポートが含まれます。`running` のままの JSON は、その試験の途中で実行が中断したことを示します。両方の成果物に PR 先端 SHA と検証対象 SHA を収録し、7 日間保持します。手元で同じ端末試験を実行する場合は、上記の `verify-local.py` を実行してから、使い捨て API 30 端末を指定して `python3 scripts/test-ci-emulator.py --serial emulator-5554` を実行します。
 
 ## 変更と検証
 

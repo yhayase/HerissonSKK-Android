@@ -10,6 +10,44 @@ permissions:
 
 jobs:
   verify:
+    name: ビルド・単体試験・Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: 実行対象と JDK を記録
+        run: |
+          mkdir -p build/reports/android-ci
+          git rev-parse HEAD | tee build/reports/android-ci/tested-sha.txt
+          echo "$PR_HEAD_SHA" > build/reports/android-ci/pr-head-sha.txt
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+      - name: Android SDK を準備
+        timeout-minutes: 15
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;35.0.0'
+      - name: ビルド・単体試験・Lint を実行
+        timeout-minutes: 65
+        run: python3 scripts/verify-local.py
+      - name: 検証記録を保存
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-host-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            build/reports/
+            app/build/reports/
+            core/build/reports/
+            test-editor/build/reports/
+            !**/pre-mutation-state/**
+  emulator:
+    name: エミュレーター端末試験
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
@@ -31,9 +69,11 @@ jobs:
         run: |
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;35.0.0' 'emulator' 'platform-tools' 'system-images;android-30;google_apis;x86_64'
-      - name: ビルド・単体試験・Lint を実行
+      - name: 端末試験用の APK をビルド
         timeout-minutes: 65
-        run: python3 scripts/verify-local.py
+        shell: bash
+        run: |
+          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest :test-editor:assembleDebug :test-editor:assembleDebugAndroidTest 2>&1 | tee build/reports/android-ci/apk-build.log
       - name: 専用エミュレーターを起動
         timeout-minutes: 8
         run: |
@@ -80,7 +120,7 @@ jobs:
             !**/pre-mutation-state/**
   required:
     name: Android CI
-    needs: verify
+    needs: [verify, emulator]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -88,4 +128,5 @@ jobs:
       - name: 必須検証の完了を確認
         env:
           VERIFY_RESULT: ${{ needs.verify.result }}
-        run: test "$VERIFY_RESULT" = success
+          EMULATOR_RESULT: ${{ needs.emulator.result }}
+        run: test "$VERIFY_RESULT" = success && test "$EMULATOR_RESULT" = success
