@@ -14,7 +14,11 @@ import android.view.inputmethod.CursorAnchorInfo
 import android.widget.TextView
 
 /** IME の予約領域と独立した子窓です。入力先のフォーカスと窓外のタッチを奪いません。 */
-internal class PhysicalInputPopup(context: Context, onCandidate: (CandidateTapTarget) -> Unit) {
+internal class PhysicalInputPopup(
+    context: Context,
+    onModeHidden: () -> Unit = {},
+    onCandidate: (CandidateTapTarget) -> Unit,
+) {
     private val windows = context.getSystemService(WindowManager::class.java)
     val content = CandidateStatusView(context).apply {
         physicalPresentation = true
@@ -28,7 +32,10 @@ internal class PhysicalInputPopup(context: Context, onCandidate: (CandidateTapTa
     }
     private val handler = Handler(Looper.getMainLooper())
     private val attached = mutableMapOf<View, Rect>()
-    private val hideMode = Runnable { remove(mode) }
+    private val hideMode = Runnable {
+        remove(mode)
+        onModeHidden()
+    }
     private var lastMode: String? = null
     private var currentParent: View? = null
     private var currentAnchor: CursorAnchorInfo? = null
@@ -36,10 +43,12 @@ internal class PhysicalInputPopup(context: Context, onCandidate: (CandidateTapTa
         content.onContentSizeChanged = { currentParent?.let { layoutContent(it, currentAnchor) } }
     }
 
-    fun dismiss() {
+    fun hasOrNeedsMode(modeText: String): Boolean = mode in attached || lastMode != modeText
+
+    fun dismiss(resetMode: Boolean = true) {
         handler.removeCallbacks(hideMode)
         attached.keys.toList().forEach(::remove)
-        lastMode = null
+        if (resetMode) lastMode = null
         currentParent = null
         currentAnchor = null
     }
@@ -96,6 +105,10 @@ internal class PhysicalInputPopup(context: Context, onCandidate: (CandidateTapTa
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 (if (view === mode) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0),
             PixelFormat.TRANSLUCENT).apply {
+            // Android 11〜12L では、入力先のキャプチャ制限が変わっても子窓を常に保護します。
+            if (Build.VERSION.SDK_INT in Build.VERSION_CODES.R..Build.VERSION_CODES.S_V2) {
+                flags = flags or WindowManager.LayoutParams.FLAG_SECURE
+            }
             this.token = token
             gravity = Gravity.TOP or Gravity.LEFT
             x = box.left

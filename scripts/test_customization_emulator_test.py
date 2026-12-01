@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """入力設定 E2E ランナーの復元境界を端末なしで検証します。"""
 import importlib.util
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -42,6 +43,48 @@ def command_path(arguments):
 
 
 class CustomizationRunnerTest(unittest.TestCase):
+    def test_instrumentation_target_timeout_and_state_restoration(self):
+        fallback = "com.example/.FallbackIme"
+        backup = {"paths": {}}
+        cases = (
+            ("true", "RegistrationModalTest", None, 300),
+            ("false", "TenKeyInputTest", None, 480),
+            ("true", "TenKeyInputTest", None, 960),
+            ("false", "TouchInputTest", None, 300),
+            ("true", "TouchInputTest", None, 420),
+            ("true", "TenKeyInputTest", "tapRoundTripAndCancellationDoNotDuplicateCharacters", 300),
+        )
+        for actions, test_class, method, timeout in cases:
+            qualified_class = f"se.haya.skk.testeditor.{test_class}"
+            arguments = [str(SCRIPT), "--serial", "emulator-5558", "--test-class", qualified_class]
+            target = qualified_class
+            if method:
+                arguments += ["--test-method", method]
+                target += f"#{method}"
+            with self.subTest(target=target, actions=actions), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.dict(os.environ, {"GITHUB_ACTIONS": actions}), \
+                    mock.patch.object(sys, "argv", arguments), \
+                    mock.patch.object(RUNNER, "__file__", str(Path(directory) / "scripts" / SCRIPT.name)), \
+                    mock.patch.object(RUNNER, "load_completion_parser"), \
+                    mock.patch.object(RUNNER.subprocess, "run", return_value=completed(stdout=fallback + "\n")), \
+                    mock.patch.object(RUNNER, "quiesce_ime"), \
+                    mock.patch.object(RUNNER, "capture_state", return_value=backup), \
+                    mock.patch.object(RUNNER, "reset_dictionary"), \
+                    mock.patch.object(RUNNER, "run_instrumentation", side_effect=SystemExit(124)) as instrument, \
+                    mock.patch.object(RUNNER, "restore_state") as restore, \
+                    mock.patch.object(RUNNER, "restore_ime_state") as restore_ime, \
+                    mock.patch("builtins.print"):
+                with self.assertRaises(SystemExit) as error:
+                    RUNNER.main()
+                self.assertEqual(124, error.exception.code)
+                instrument.assert_called_once_with(
+                    "emulator-5558", target,
+                    "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
+                    timeout=timeout,
+                )
+                restore.assert_called_once_with(mock.ANY, mock.ANY, backup)
+                restore_ime.assert_called_once_with(mock.ANY, fallback, False)
+
     def test_method_filter_rejects_multiple_targets_before_adb(self):
         with mock.patch.object(sys, "argv", [str(SCRIPT), "--serial", "emulator-5558",
                 "--test-class", "se.haya.skk.testeditor.TouchInputTest",
@@ -111,11 +154,12 @@ class CustomizationRunnerTest(unittest.TestCase):
             command = arguments[-1]
             if RUNNER.PATH_PROBE in command:
                 return completed()
-            return completed(1, stderr=b"cat: Permission denied\n")
+            return completed(1, stdout=b"private backup payload", stderr=b"cat: Permission denied\n")
 
         with tempfile.TemporaryDirectory() as directory:
-            with self.assertRaisesRegex(RuntimeError, "バックアップを読めません"):
+            with self.assertRaisesRegex(RuntimeError, "バックアップを読めません") as error:
                 RUNNER.capture_state(adb, Path(directory))
+            self.assertNotIn("private backup payload", str(error.exception))
 
     def test_capture_rejects_old_transport_false_success_with_merged_diagnostic(self):
         def adb(*_arguments, **_):
@@ -180,8 +224,9 @@ class CustomizationRunnerTest(unittest.TestCase):
             backup = Path(directory)
             (backup / "00.bin").write_bytes(payload)
             manifest = manifest_for({"00.bin": payload}, {RUNNER.STATE_PATHS[0]})
-            with self.assertRaisesRegex(RuntimeError, "照合できません"):
+            with self.assertRaisesRegex(RuntimeError, "照合できません") as error:
                 RUNNER.restore_state(adb, backup, manifest)
+            self.assertNotIn("changed", str(error.exception))
 
     def test_restore_rejects_backup_hash_mismatch_before_device_mutation(self):
         calls = []

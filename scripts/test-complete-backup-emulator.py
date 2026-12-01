@@ -13,6 +13,8 @@ import sys
 
 sys.dont_write_bytecode = True
 
+from emulator_instrumentation import run_instrumentation
+
 
 def load_completion_parser(root):
     path = root / "scripts/test-emulator.py"
@@ -53,10 +55,10 @@ def main():
     for apk in apks:
         print(adb("install", "-r", str(root / apk)), end="")
 
-    result = adb(
-        "shell", "am", "instrument", "-w", "-r", "-e", "class",
-        test_class,
+    result = run_instrumentation(
+        args.serial, test_class,
         "se.haya.skk.test/androidx.test.runner.AndroidJUnitRunner",
+        timeout=600,
     )
     report_root = root / "app/build/reports" / ("complete-backup-provider-failure" if args.provider_failure else "complete-backup-saf-e2e")
     report_root.mkdir(parents=True, exist_ok=True)

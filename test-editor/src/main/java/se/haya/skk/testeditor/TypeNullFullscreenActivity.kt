@@ -44,6 +44,11 @@ class TypeNullFullscreenActivity : Activity() {
             }
         }
         setContentView(input)
-        input.requestFocus()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // 横向きのウィンドウにフォーカスが移った時点で、入力接続の対象を選びます。
+        if (hasFocus) input.requestFocus()
     }
 }

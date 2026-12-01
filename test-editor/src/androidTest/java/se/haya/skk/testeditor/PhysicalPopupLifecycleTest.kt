@@ -3,10 +3,12 @@ package se.haya.skk.testeditor
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.os.Build
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.WindowInsets
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import androidx.test.core.app.ActivityScenario
@@ -40,6 +42,18 @@ class PhysicalPopupLifecycleTest {
             awaitPhysicalPopupHidden()
             type("Mitorokupamyu ")
             waitUntil { imeContains("単語登録") }
+            if (Build.VERSION.SDK_INT in 30..32) {
+                var connectionStarts = 0
+                scenario.onActivity {
+                    connectionStarts = it.inputConnectionStarts
+                    checkNotNull(editor.windowInsetsController).hide(WindowInsets.Type.ime())
+                }
+                awaitPhysicalPopupHidden()
+                scenario.onActivity { assertTrue("入力先から窓を閉じるとフォーカスを失いました", editor.hasWindowFocus()) }
+                type("Goropazu ")
+                waitUntil { imeContains("単語登録：ごろぱず") }
+                scenario.onActivity { assertEquals("物理入力の再開で入力接続が作り直されました", connectionStarts, it.inputConnectionStarts) }
+            }
             device.pressBack()
             awaitPhysicalPopupHidden()
             device.pressBack()

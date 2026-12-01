@@ -237,6 +237,7 @@ class EditorSession(
         val composingEnd: Int,
         val blocksExternalEditing: Boolean = true,
         val confirmation: ConfirmedEditorSnapshot? = null,
+        val finishesComposition: Boolean = false,
     ) {
         fun samePosition(other: Selection): Boolean = start == other.start && end == other.end &&
             composingStart == other.composingStart && composingEnd == other.composingEnd
@@ -1045,7 +1046,7 @@ class EditorSession(
         if (!active || failed) return false
         val observed = Selection(start, end, candidatesStart, candidatesEnd)
         val confirmedIndex = expectedSelections.indexOfFirst {
-            !it.blocksExternalEditing && it.samePosition(observed)
+            it.confirmation != null && it.samePosition(observed)
         }
         if (confirmedIndex >= 0 && !hasComposition && candidatesStart == -1 && candidatesEnd == -1) {
             val confirmation = expectedSelections.elementAt(confirmedIndex).confirmation
@@ -1116,7 +1117,7 @@ class EditorSession(
                 it.startOffset + it.selectionStart == start && it.startOffset + it.selectionEnd == end
             } == true
         val index = if (markerFinishedExternally) -1 else expectedSelections.indexOfFirst {
-            it.samePosition(observed)
+            it.samePosition(observed) && (!it.finishesComposition || matchesCompositionFinish(observed))
         }
         if (index >= 0) {
             val hasNewerExpectedSelection = index < expectedSelections.lastIndex
@@ -1142,6 +1143,16 @@ class EditorSession(
         return true
     }
 
+    private fun matchesCompositionFinish(observed: Selection): Boolean {
+        if (observed.start == selectionStart && observed.end == selectionEnd) {
+            return !hasEditorComposition && composingStart < 0
+        }
+        // 終了の通知と実際の外部移動は同じ座標になり得るため、現在の選択が後続入力と一致する場合だけ遅延通知として扱います。
+        val current = readEditorSnapshot() ?: return false
+        return current.startOffset + current.selectionStart == selectionStart &&
+            current.startOffset + current.selectionEnd == selectionEnd
+    }
+
     fun breakKillChain() = editPort.breakKillChain()
 
     fun preserveText() = preserveTextInternal(invalidateQueuedInput = true)
@@ -1162,7 +1173,13 @@ class EditorSession(
         hasEditorComposition = false
         lastEditorText = ""
         lastEditorMarkerLength = 0
-        if (finish) connection.finishComposingText()
+        if (finish) {
+            val expected = if (!failed && selectionStart >= 0 && selectionEnd >= 0) {
+                Selection(selectionStart, selectionEnd, -1, -1, blocksExternalEditing = false,
+                    finishesComposition = true).also(expectedSelections::addLast)
+            } else null
+            if (!connection.finishComposingText() && expected != null) expectedSelections.remove(expected)
+        }
         publishEditState()
     }
 

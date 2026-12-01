@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 
+from emulator_instrumentation import TIMEOUT_EXIT_CODE
+
 
 def parse_size(value):
     physical = re.search(r"^Physical size: ([0-9]+)x([0-9]+)$", value, re.M)
@@ -120,6 +122,8 @@ def main():
                                    stderr=subprocess.STDOUT, env=os.environ.copy())
         (report / "instrumentation-runner.txt").write_text(completed.stdout)
         print(completed.stdout)
+        if completed.returncode == TIMEOUT_EXIT_CODE:
+            raise SystemExit(TIMEOUT_EXIT_CODE)
         if completed.returncode:
             raise RuntimeError("狭幅・大文字の表示試験が失敗しました")
     except BaseException as error:

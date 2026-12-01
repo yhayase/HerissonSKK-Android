@@ -25,6 +25,12 @@ python3 scripts/test-emulator.py --serial emulator-5554
 
 上の単体試験とビルドは Android の実入力配送を検証しません。専用エミュレーターでの入力、辞書、表示、更新試験は[検証手順](validation-plan.md)と各ランナーの `--help` を参照します。指定する端末のシリアルを確認し、試験前後の IME・辞書・設定の復元結果を確認します。実機の性能は[起動・打鍵測定](performance.md)、辞書は[辞書性能測定](dictionary-performance.md)、同一 package・署名の APK 更新は[更新検証](upgrade-validation.md)に従います。実機、エミュレーター、Robolectric の結果は区別します。
 
+## Pull Request の CI
+
+`main` 宛ての PR では `Android CI` がマージ予定のコミットを検証します。`verify-local.py` のビルド・単体試験・Lint が成功すると、そのビルドの APK を使い捨ての API 30 エミュレーターへ導入します。物理キー経由の入力・Unicode、入力設定・候補・タッチ・テンキー・登録画面、240 dp 幅・文字倍率 1.3 の表示、辞書と SAF、完全バックアップの復元とプロバイダー障害を検証します。エミュレーターではホスト側の仮想キーボードデバイスを使います。
+
+失敗時は Actions の `android-ci-…` 成果物を開き、`build/reports/android-ci/` の PR 先端 SHA、検証対象 SHA、端末の API、試験ごとの JSON・ログを確認します。`running` のままの JSON は、その試験の途中で実行が中断したことを示します。端末試験中の instrumentation 出力と logcat、各モジュールの詳細レポートも収録します。ログの保持期間は 7 日です。手元で同じ端末試験を実行する場合は、上記の `verify-local.py` を実行してから、使い捨て API 30 端末を指定して `python3 scripts/test-ci-emulator.py --serial emulator-5554` を実行します。
+
 ## 変更と検証
 
 変更する振る舞いの期待結果は[要件](requirements.md)、[互換性仕様](compatibility.md)、担当する[設計](README.md)から決めます。参照実装の出力や変更中のコードを、そのまま期待値にしません。正常系に加え、取消、入力先の変更、遅い応答、保存失敗など変更範囲に関係する境界を検証します。既存データを扱う試験は独立した fixture を使い、失敗時の復旧も成功条件に含めます。

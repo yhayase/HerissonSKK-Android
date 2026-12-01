@@ -1,8 +1,5 @@
 package se.haya.skk.dictionary
 
-import se.haya.skk.core.dictionary.BackupRecord
-import se.haya.skk.core.dictionary.CompleteDictionaryBackupCodec
-
 import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
@@ -21,6 +18,9 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import se.haya.skk.core.DictionaryQuery
+import se.haya.skk.core.dictionary.BackupRecord
+import se.haya.skk.core.dictionary.COMPLETE_DICTIONARY_BACKUP_VERSION
+import se.haya.skk.core.dictionary.CompleteDictionaryBackupCodec
 import se.haya.skk.core.dictionary.SkkDictionaryCodec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -171,12 +171,14 @@ class DictionaryCrashRecoveryTest {
             CompleteDictionaryBackupCodec().validate(export(repository).inputStream(), records::add)
             val expected = mutableListOf<BackupRecord>()
             CompleteDictionaryBackupCodec().validate(CompleteBackupCrashFixture.bytes().inputStream(), expected::add)
+            val legacyVersion = (expected.first() as BackupRecord.Header).version
+            assertEquals(1, legacyVersion)
             val normalized = records.mapNotNull { record ->
                 when (record) {
                     is BackupRecord.Header -> {
                         // 旧版の復元入力は維持し、再出力が現行版であることを別に検証します。
-                        assertEquals(3, record.version)
-                        record.copy(version = 1)
+                        assertEquals(COMPLETE_DICTIONARY_BACKUP_VERSION, record.version)
+                        record.copy(version = legacyVersion)
                     }
                     is BackupRecord.Source -> record.copy(generation = record.generation - 1)
                     is BackupRecord.SourceVersion -> when(record.sourceId) {

@@ -115,22 +115,7 @@ class SQLiteDictionaryAndroidTest {
     @Test fun versionOneMigrationPreservesCandidatesOrderAndGenerations() {
         val name = fixtureName()
         context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { database ->
-            // 従来の v1 と同じ列・制約を直接作り、最新版の作成処理を流用しません。
-            database.execSQL("""
-                CREATE TABLE dictionary_sources (
-                    source_id TEXT PRIMARY KEY NOT NULL, source_name TEXT NOT NULL, source_kind INTEGER NOT NULL,
-                    generation INTEGER NOT NULL, enabled INTEGER NOT NULL, source_order INTEGER NOT NULL
-                )
-            """.trimIndent())
-            database.execSQL("""
-                CREATE TABLE dictionary_candidates (
-                    source_id TEXT NOT NULL, entry_key TEXT NOT NULL, ordinal INTEGER NOT NULL,
-                    candidate_text TEXT NOT NULL, annotation TEXT, okuri_condition TEXT,
-                    PRIMARY KEY(source_id, entry_key, ordinal),
-                    FOREIGN KEY(source_id) REFERENCES dictionary_sources(source_id) ON DELETE CASCADE
-                )
-            """.trimIndent())
-            database.execSQL("CREATE INDEX candidates_key_lookup ON dictionary_candidates(entry_key, source_id, ordinal)")
+            createLegacyDictionaryTables(database)
             database.execSQL("INSERT INTO dictionary_sources VALUES ('personal', '個人辞書', 0, 7, 1, 0)")
             database.execSQL("INSERT INTO dictionary_sources VALUES ('legacy', '既存辞書', 1, 11, 1, 3)")
             database.execSQL("INSERT INTO dictionary_sources VALUES ('disabled', '無効辞書', 1, 2, 0, 9)")
@@ -151,9 +136,9 @@ class SQLiteDictionaryAndroidTest {
             assertEquals("く", system.okuriCondition)
             assertEquals("数量", system.annotation)
         }
-        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { database ->
-            assertEquals(5, database.version)
-        }
+        val freshName = fixtureName()
+        SQLiteDictionaryRepository(context, freshName).use { it.listSources() }
+        assertEquals(databaseVersion(freshName), databaseVersion(name))
     }
 
     @Test fun realSQLiteFullRollsBackAndReopenKeepsPublishedGeneration() {
@@ -274,6 +259,10 @@ class SQLiteDictionaryAndroidTest {
     private fun lookup(repository: SQLiteDictionaryRepository, key: String): List<String> =
         repository.lookup(key).asComposite().lookup(DictionaryQuery(key)).map { it.text }
 
+    private fun databaseVersion(name: String): Int =
+        SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READONLY)
+            .use { it.version }
+
     private fun assertIndexedFixture(name: String) {
         SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READONLY).use { database ->
             database.rawQuery(
@@ -302,4 +291,24 @@ class SQLiteDictionaryAndroidTest {
         const val FIXTURE_PREFIX = "dictionary-it-"
         val UTF8_BOM = byteArrayOf(0xef.toByte(), 0xbb.toByte(), 0xbf.toByte())
     }
+}
+
+/** v1 と v2 に共通する辞書本体の列、制約、索引を作ります。 */
+internal fun createLegacyDictionaryTables(database: SQLiteDatabase) {
+    database.setForeignKeyConstraintsEnabled(true)
+    database.execSQL("""
+        CREATE TABLE dictionary_sources (
+            source_id TEXT PRIMARY KEY NOT NULL, source_name TEXT NOT NULL, source_kind INTEGER NOT NULL,
+            generation INTEGER NOT NULL, enabled INTEGER NOT NULL, source_order INTEGER NOT NULL
+        )
+    """.trimIndent())
+    database.execSQL("""
+        CREATE TABLE dictionary_candidates (
+            source_id TEXT NOT NULL, entry_key TEXT NOT NULL, ordinal INTEGER NOT NULL,
+            candidate_text TEXT NOT NULL, annotation TEXT, okuri_condition TEXT,
+            PRIMARY KEY(source_id, entry_key, ordinal),
+            FOREIGN KEY(source_id) REFERENCES dictionary_sources(source_id) ON DELETE CASCADE
+        )
+    """.trimIndent())
+    database.execSQL("CREATE INDEX candidates_key_lookup ON dictionary_candidates(entry_key, source_id, ordinal)")
 }

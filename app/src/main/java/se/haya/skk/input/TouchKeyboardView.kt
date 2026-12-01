@@ -304,6 +304,10 @@ internal class TouchKeyboardView(
 
     private fun keyboardHeightLimit(keyboardWidth: Int): Int {
         val viewport = TouchRegistrationModal.viewport(rootView)
+        if (!measuredCandidateViewport.isEmpty && measuredCandidateViewport != viewport) {
+            // 回転直後は可視領域が更新されても、親の測定上限が前回の高さのままの場合があります。
+            postOnAnimation { requestLayout() }
+        }
         measuredCandidateViewport = viewport
         val safeHeight = if (viewport.isEmpty) resources.displayMetrics.heightPixels else viewport.height()
         val keyboardLeft = IntArray(2).also(::getLocationOnScreen)[0]

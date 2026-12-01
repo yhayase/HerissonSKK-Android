@@ -1,6 +1,10 @@
 import importlib.util
 from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("display_runner", Path(__file__).with_name("test-display-emulator.py"))
 runner = importlib.util.module_from_spec(spec)
@@ -8,6 +12,48 @@ spec.loader.exec_module(runner)
 
 
 class DisplayRecoveryTest(unittest.TestCase):
+    def test_child_timeout_is_returned_after_display_restoration(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "scripts" / "test-display-emulator.py"
+            raw_log = root / "instrumentation.txt"
+            size = "Physical size: 320x640"
+            previous = {
+                ("getprop", "ro.kernel.qemu"): "1",
+                ("getprop", "ro.build.version.sdk"): "30",
+                ("wm", "size"): size,
+                ("wm", "density"): "Physical density: 160",
+                ("settings", "get", "system", "font_scale"): "null",
+            }
+            observed = dict(previous)
+
+            def run(command, **kwargs):
+                if command[0] == sys.executable:
+                    self.assertEqual(str(raw_log), kwargs["env"]["SKK_CI_INSTRUMENTATION_LOG"])
+                    self.assertEqual(size + "\nOverride size: 240x640", observed[("wm", "size")])
+                    return subprocess.CompletedProcess(command, 124, "instrumentation がタイムアウトしました\n")
+                arguments = tuple(command[4:])
+                if arguments == ("wm", "size", "240x640"):
+                    observed[("wm", "size")] = size + "\nOverride size: 240x640"
+                elif arguments == ("wm", "size", "reset"):
+                    observed[("wm", "size")] = size
+                elif arguments == ("settings", "put", "system", "font_scale", "1.3"):
+                    observed[("settings", "get", "system", "font_scale")] = "1.3"
+                elif arguments == ("settings", "delete", "system", "font_scale"):
+                    observed[("settings", "get", "system", "font_scale")] = "null"
+                return subprocess.CompletedProcess(command, 0, observed.get(arguments, ""))
+
+            with mock.patch.object(sys, "argv", [str(source), "--serial", "emulator-5558", "--font-scale", "1.3"]), \
+                    mock.patch.object(runner, "__file__", str(source)), \
+                    mock.patch.dict("os.environ", SKK_CI_INSTRUMENTATION_LOG=str(raw_log)), \
+                    mock.patch.object(subprocess, "run", side_effect=run), \
+                    mock.patch.object(runner.time, "sleep"), \
+                    mock.patch("builtins.print"):
+                with self.assertRaises(SystemExit) as error:
+                    runner.main()
+            self.assertEqual(124, error.exception.code)
+            self.assertEqual(previous, observed)
+
     def test_physical_and_override_values_are_distinct(self):
         self.assertEqual(((320, 640), None), runner.parse_size("Physical size: 320x640"))
         self.assertEqual(((320, 640), (240, 640)), runner.parse_size("Physical size: 320x640\nOverride size: 240x640"))

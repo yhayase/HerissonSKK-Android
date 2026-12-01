@@ -1,9 +1,15 @@
-"""接続試験の合否判定でスキップ・途中終了を成功扱いしないことを検証します。"""
+"""接続試験のログ保存と合否・復元の判定を端末なしで検証します。"""
+from contextlib import redirect_stdout, redirect_stderr
 import importlib.util
+from io import StringIO
 from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
-import subprocess
+
+import emulator_instrumentation
 
 spec = importlib.util.spec_from_file_location("emulator_runner", Path(__file__).with_name("test-emulator.py"))
 runner = importlib.util.module_from_spec(spec)
@@ -38,6 +44,61 @@ class InstrumentationResultTest(unittest.TestCase):
         for value in ("", report([], 0), report([1, 0], 2)):
             with self.subTest(value=value):
                 self.assertFalse(runner.instrumentation_succeeded(value))
+
+
+class InstrumentationLogTest(unittest.TestCase):
+    TARGET = "se.haya.skk.testeditor.RegistrationModalTest#testMethod"
+    RUNNER = "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner"
+
+    def run_with_child(self, program, raw_log, *, timeout=10):
+        run = subprocess.run
+
+        def run_child(command, **kwargs):
+            self.assertEqual(["adb", "-s", "emulator-5584", "shell", "am", "instrument", "-w", "-r",
+                              "-e", "class", self.TARGET, self.RUNNER], command)
+            return run([sys.executable, "-c", program], **kwargs)
+
+        with mock.patch.dict("os.environ", SKK_CI_INSTRUMENTATION_LOG=str(raw_log)), \
+                mock.patch.object(subprocess, "run", side_effect=run_child):
+            return emulator_instrumentation.run_instrumentation(
+                "emulator-5584", self.TARGET, self.RUNNER, timeout=timeout,
+            )
+
+    def test_raw_log_keeps_bytes_and_report_uses_universal_newlines(self):
+        result = report([1, 0], 1)
+        raw_result = result.replace("\n", "\r\n").encode()
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            path = Path(directory) / "instrumentation.txt"
+            self.assertEqual(result, self.run_with_child(f"import os; os.write(1, {raw_result!r})", path))
+            self.assertEqual(raw_result, path.read_bytes())
+
+    def test_instrumentation_timeout_keeps_partial_output_written_while_running(self):
+        partial = b"status from stdout\r\npartial from stderr"
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()), redirect_stderr(StringIO()) as stderr:
+            path = Path(directory) / "instrumentation.txt"
+            program = (
+                "import os, time\n"
+                "from pathlib import Path\n"
+                "os.write(1, b'status from stdout\\r\\n')\n"
+                "os.write(2, b'partial from stderr')\n"
+                f"assert Path(os.environ['SKK_CI_INSTRUMENTATION_LOG']).read_bytes() == {partial!r}\n"
+                "time.sleep(10)\n"
+            )
+            with self.assertRaises(SystemExit) as error:
+                self.run_with_child(program, path, timeout=1)
+            self.assertEqual(124, error.exception.code)
+            self.assertEqual(partial, path.read_bytes())
+            self.assertIn("タイムアウト", stderr.getvalue())
+            self.assertIn(self.TARGET, stderr.getvalue())
+
+    def test_adb_nonzero_exit_is_failure_even_with_passing_report(self):
+        raw_result = report([1, 0], 1).encode()
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+            path = Path(directory) / "instrumentation.txt"
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                self.run_with_child(f"import os; os.write(1, {raw_result!r}); raise SystemExit(7)", path)
+            self.assertEqual(7, error.exception.returncode)
+            self.assertEqual(raw_result, path.read_bytes())
 
 
 class ReinstallLifecycleTest(unittest.TestCase):

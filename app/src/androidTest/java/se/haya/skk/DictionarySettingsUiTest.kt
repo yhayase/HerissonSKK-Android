@@ -89,24 +89,30 @@ class DictionarySettingsUiTest {
                 )
             }
 
+            fun assertUnchangedRepositoryOrder() {
+                assertEquals(
+                    "保存前に永続化済みの順序を変更しません",
+                    original,
+                    repository.listSources().filter { it.kind == DictionarySourceKind.SYSTEM }
+                        .sortedBy { it.order }.map { it.id },
+                )
+            }
+
             awaitVisibleAndDraftOrder(original)
             val first = control(original[0]).visibleCenter
+            val second = control(original[1]).visibleCenter
             val third = control(original[2]).visibleCenter
-            assertTrue(device.drag(first.x, first.y, third.x, third.y + 12, 40))
-            val movedToBottom = listOf(original[1], original[2], original[0])
-            awaitVisibleAndDraftOrder(movedToBottom)
+            // 指を離す前に最終行の移動判定を越えるよう、実際の行間隔から終点を決めます。
+            assertTrue(device.drag(first.x, first.y, third.x, third.y + (third.y - second.y) / 2, 40))
+            awaitVisibleAndDraftOrder(listOf(original[1], original[2], original[0]))
+            assertUnchangedRepositoryOrder()
 
             val bottom = control(original[0]).visibleCenter
+            val middle = control(original[2]).visibleCenter
             val top = control(original[1]).visibleCenter
-            assertTrue(device.drag(bottom.x, bottom.y, top.x, top.y - 12, 40))
+            assertTrue(device.drag(bottom.x, bottom.y, top.x, top.y - (middle.y - top.y) / 2, 40))
             awaitVisibleAndDraftOrder(original)
-
-            assertEquals(
-                "保存前に永続化済みの順序を変更しません",
-                original,
-                repository.listSources().filter { it.kind == DictionarySourceKind.SYSTEM }
-                    .sortedBy { it.order }.map { it.id },
-            )
+            assertUnchangedRepositoryOrder()
         } finally {
             scenario?.close()
             DictionarySettingsActivity.managerFactoryForTest = null

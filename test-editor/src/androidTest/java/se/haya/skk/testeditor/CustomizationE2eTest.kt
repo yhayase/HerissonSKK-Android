@@ -17,6 +17,7 @@ import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.UiDevice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -523,7 +524,8 @@ class CustomizationE2eTest {
 
     private fun saveCurrentPage() {
         clickAppText("保存")
-        awaitAppText("設定")
+        // 保存後にウィンドウ一覧から設定画面のタイトルを取得できない場合があります。
+        awaitAppText("設定", includeActiveWindow = true)
     }
 
     private fun resetPages(vararg pages: String) {
@@ -634,8 +636,8 @@ class CustomizationE2eTest {
         assertTrue("確認操作を選べません: $text", clickNodeOrParent(node))
     }
 
-    private fun awaitAppText(text: String) {
-        awaitNode("画面表示が更新されません: $text") { root ->
+    private fun awaitAppText(text: String, includeActiveWindow: Boolean = false) {
+        awaitNode("画面表示が更新されません: $text", includeActiveWindow) { root ->
             root.takeIf(::isApp)?.findAccessibilityNodeInfosByText(text)
                 ?.firstOrNull { it.text?.toString() == text }
         }
@@ -658,9 +660,13 @@ class CustomizationE2eTest {
 
     private fun awaitImeReady(editor: EditText) {
         instrumentation.waitForIdleSync()
+        val device = UiDevice.getInstance(instrumentation)
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline) {
-            if (selectedIme() == SKK_IME && isServedEditor(editor)) return
+            if (selectedIme() == SKK_IME && isServedEditor(editor)) {
+                device.waitForIdle()
+                if (selectedIme() == SKK_IME && isServedEditor(editor)) return
+            }
             SystemClock.sleep(POLL_MS)
         }
         throw AssertionError("SKK と入力欄の接続が準備できません。selected=${selectedIme()}, " +
@@ -674,10 +680,9 @@ class CustomizationE2eTest {
     private fun isServedEditor(editor: EditText): Boolean {
         var served = false
         instrumentation.runOnMainSync {
-            // IMM の接続開始だけでなく、SKK が現在の接続を処理できるまで待ちます。
-            served = editor.hasFocus() && editor.isAttachedToWindow &&
-                editor.context.getSystemService(InputMethodManager::class.java).isActive(editor) &&
-                (editor as InputTestActivity.ImeConnectionProbe).imeConnectionReady
+            // カーソル位置の通知は表示に応じて要求されるため、入力接続は IMM で確認します。
+            served = editor.hasFocus() && editor.hasWindowFocus() && editor.isAttachedToWindow &&
+                editor.context.getSystemService(InputMethodManager::class.java).isActive(editor)
         }
         return served
     }
@@ -774,10 +779,17 @@ class CustomizationE2eTest {
         return value
     }
 
-    private fun awaitNode(message: String, find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?): AccessibilityNodeInfo {
+    private fun awaitNode(
+        message: String,
+        includeActiveWindow: Boolean = false,
+        find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
+    ): AccessibilityNodeInfo {
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline) {
-            automation.windows.asSequence().mapNotNull { it.root }.mapNotNull(find).firstOrNull()?.let { return it }
+            automation.windows.asSequence().mapNotNull { it.root }.firstNotNullOfOrNull(find)?.let { return it }
+            if (includeActiveWindow) {
+                automation.rootInActiveWindow?.takeIf(::isApp)?.let(find)?.let { return it }
+            }
             SystemClock.sleep(POLL_MS)
         }
         throw AssertionError(message + "\\n" + automation.windows.joinToString { window ->
