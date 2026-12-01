@@ -1,7 +1,6 @@
 package se.haya.skk.dictionary
 
 import android.content.Context
-import android.database.sqlite.SQLiteDatabase
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import se.haya.skk.core.DictionaryQuery
@@ -139,19 +138,34 @@ class CompleteDictionaryBackupAndroidTest {
     }
 
     @Test fun `削除済みソースの孤立抑止をそのまま復元する`() {
-        val sourceName = name()
-        SQLiteDictionaryRepository(context, sourceName).use { it.loadSnapshot() }
-        SQLiteDatabase.openDatabase(context.getDatabasePath(sourceName).path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
-            db.execSQL("INSERT INTO candidate_suppressions VALUES('gone','かな','抑止','')")
-            db.execSQL("INSERT INTO dictionary_source_versions VALUES('gone',9)")
+        val literal = SkkDictionaryCandidate("(skk-current-date)")
+        val expression = literal.copy(dateExpression = true)
+        val bytes = SQLiteDictionaryRepository(context, name()).use { source ->
+            val dictionary = source.importSystem("gone", "削除辞書", SkkDictionaryDocument(
+                listOf(SkkDictionaryEntry("きょう", listOf(literal, expression))),
+                SkkDictionaryEncoding.UTF8,
+            ))
+            val origins = listOf(literal, expression).map { candidate ->
+                StoredCandidateOriginRef(
+                    dictionary.id, dictionary.generation, CandidateOriginKind.STORED_SYSTEM,
+                    "きょう", candidate.text, null, candidate.dateExpression,
+                )
+            }
+            source.deleteCandidate(DeleteCandidateRequest(0, origins), emptyMap())
+            source.removeSystem(dictionary.id, dictionary.generation)
+            export(source)
         }
-        val bytes = SQLiteDictionaryRepository(context, sourceName).use { export(it) }
         ValidatedDictionaryBackup.prepare(context, bytes.inputStream()).use { staged ->
             SQLiteDictionaryRepository(context, name()).use { target ->
                 target.restoreComplete(staged, target.dictionaryRevision())
                 val actual = records(export(target))
-                assertEquals(listOf(BackupRecord.Suppression("gone", "かな", "抑止", null)), actual.filterIsInstance<BackupRecord.Suppression>())
-                assertTrue(BackupRecord.SourceVersion("gone", 9) in actual)
+                val suppression = BackupRecord.Suppression("gone", "きょう", literal.text, null)
+                assertEquals(
+                    listOf(suppression, suppression.copy(dateExpression = true)),
+                    actual.filterIsInstance<BackupRecord.Suppression>(),
+                )
+                assertFalse(target.listSources().any { it.id == "gone" })
+                assertTrue(BackupRecord.SourceVersion("gone", 1) in actual)
             }
         }
     }
@@ -201,13 +215,6 @@ class CompleteDictionaryBackupAndroidTest {
                 repository.listSources().map { it.id to it.order },
             )
             assertFalse(repository.listSources().single { it.id == "disabled" }.enabled)
-            assertEquals(
-                listOf(CandidateSuppressionKey("disabled", "かk", "送り候補", "く")),
-                repository.listCandidateSuppressions().suppressions.map { it.key },
-            )
-            val candidates = records(export(repository)).filterIsInstance<BackupRecord.Candidate>()
-            assertTrue(BackupRecord.Candidate("ordered", "かな", 0, "通常候補", "通常注釈", null) in candidates)
-            assertTrue(BackupRecord.Candidate("disabled", "かk", 0, "送り候補", "抑止注釈", "く") in candidates)
             assertTrue(BackupRecord.SourceVersion("removed", 7) in records(export(repository)))
 
             assertEquals(8L, repository.importSystem("removed", "再取込辞書", document("かな /再取込/")).generation)
@@ -218,45 +225,60 @@ class CompleteDictionaryBackupAndroidTest {
             assertEquals(1L, repository.dictionaryRevision())
             assertTrue(repository.loadSnapshot().allowFallback)
             assertFalse(repository.listSources().single { it.id == "disabled" }.enabled)
-            assertEquals(listOf("disabled", "ordered", "removed"), repository.listSources()
-                .filter { it.kind == DictionarySourceKind.SYSTEM }.map { it.id })
-            assertEquals(8L, records(export(repository)).filterIsInstance<BackupRecord.SourceVersion>()
+            assertEquals(
+                listOf("disabled" to 0, "ordered" to 1, "removed" to 2),
+                repository.listSources().filter { it.kind == DictionarySourceKind.SYSTEM }.map { it.id to it.order },
+            )
+            assertEquals(
+                listOf(CandidateSuppressionKey("disabled", "かk", "送り候補", "く")),
+                repository.listCandidateSuppressions().suppressions.map { it.key },
+            )
+            val actual = records(export(repository))
+            assertEquals(
+                listOf(
+                    BackupRecord.Candidate("disabled", "かk", 0, "送り候補", "抑止注釈", "く", SkkDictionarySection.OKURI_ARI),
+                    BackupRecord.Candidate("ordered", "かな", 0, "通常候補", "通常注釈", null, SkkDictionarySection.OKURI_NASI),
+                    BackupRecord.Candidate("removed", "かな", 0, "再取込", null, null, SkkDictionarySection.OKURI_NASI),
+                ),
+                actual.filterIsInstance<BackupRecord.Candidate>(),
+            )
+            assertEquals(8L, actual.filterIsInstance<BackupRecord.SourceVersion>()
                 .single { it.sourceId == "removed" }.lastGeneration)
         }
     }
 
     private fun createVersion2Fixture(databaseName: String) {
-        SQLiteDictionaryRepository(context, databaseName).use { repository ->
-            repository.importSystem("ordered", "順序付き辞書", SkkDictionaryDocument(listOf(
-                SkkDictionaryEntry("かな", listOf(
-                    SkkDictionaryCandidate("通常候補", "通常注釈"),
-                )),
-            ), SkkDictionaryEncoding.UTF8))
-            repository.importSystem("disabled", "無効辞書", SkkDictionaryDocument(listOf(
-                SkkDictionaryEntry("かk", listOf(SkkDictionaryCandidate("送り候補", "抑止注釈", "く"))),
-            ), SkkDictionaryEncoding.UTF8))
-            repository.setSourceEnabled("disabled", false)
-            repository.setSystemOrder(listOf("disabled", "ordered"))
-            repository.importSystem("removed", "削除済み辞書", document("かな /削除候補/"))
-            repository.removeSystem("removed", 1)
-        }
-        SQLiteDatabase.openDatabase(context.getDatabasePath(databaseName).path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
-            db.execSQL("INSERT INTO candidate_suppressions VALUES('disabled','かk','送り候補','く')")
-            db.execSQL("UPDATE dictionary_source_versions SET last_generation=7 WHERE source_id='removed'")
-            db.execSQL("DROP TABLE dictionary_metadata")
-            rebuildLegacySources(db)
+        context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { db ->
+            createLegacyDictionaryTables(db)
+            db.execSQL("""
+                CREATE TABLE candidate_suppressions (
+                    source_id TEXT NOT NULL, entry_key TEXT NOT NULL, candidate_text TEXT NOT NULL, okuri_condition TEXT NOT NULL,
+                    PRIMARY KEY(source_id, entry_key, candidate_text, okuri_condition)
+                )
+            """.trimIndent())
+            db.execSQL("CREATE INDEX suppressions_key_lookup ON candidate_suppressions(entry_key, source_id)")
+            db.execSQL("""
+                CREATE TABLE dictionary_source_versions (
+                    source_id TEXT PRIMARY KEY NOT NULL, last_generation INTEGER NOT NULL
+                )
+            """.trimIndent())
+            db.execSQL("INSERT INTO dictionary_sources VALUES ('personal', '個人辞書', 0, 0, 1, 0)")
+            db.execSQL("INSERT INTO dictionary_sources VALUES ('disabled', '無効辞書', 1, 1, 0, 0)")
+            db.execSQL("INSERT INTO dictionary_sources VALUES ('ordered', '順序付き辞書', 1, 1, 1, 1)")
+            db.execSQL("INSERT INTO dictionary_candidates VALUES ('disabled', 'かk', 0, '送り候補', '抑止注釈', 'く')")
+            db.execSQL("INSERT INTO dictionary_candidates VALUES ('ordered', 'かな', 0, '通常候補', '通常注釈', NULL)")
+            db.execSQL("INSERT INTO candidate_suppressions VALUES ('disabled', 'かk', '送り候補', 'く')")
+            db.execSQL("INSERT INTO dictionary_source_versions VALUES ('personal', 0), ('disabled', 1), ('ordered', 1), ('removed', 7)")
             db.version = 2
         }
     }
 
-    @Test fun `v1移行は候補と世代を保持する`() {
+    @Test fun `v1移行で作られた世代台帳を完全バックアップに出力する`() {
         val databaseName = name()
-        SQLiteDictionaryRepository(context, databaseName).use { it.replacePersonal(document("かな /保持/")) }
-        SQLiteDatabase.openDatabase(context.getDatabasePath(databaseName).path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
-            db.execSQL("DROP TABLE dictionary_metadata")
-            db.execSQL("DROP TABLE candidate_suppressions")
-            db.execSQL("DROP TABLE dictionary_source_versions")
-            rebuildLegacySources(db)
+        context.openOrCreateDatabase(databaseName, Context.MODE_PRIVATE, null).use { db ->
+            createLegacyDictionaryTables(db)
+            db.execSQL("INSERT INTO dictionary_sources VALUES ('personal', '個人辞書', 0, 1, 1, 0)")
+            db.execSQL("INSERT INTO dictionary_candidates VALUES ('personal', 'かな', 0, '保持', NULL, NULL)")
             db.version = 1
         }
         SQLiteDictionaryRepository(context, databaseName).use { repository ->
@@ -264,18 +286,10 @@ class CompleteDictionaryBackupAndroidTest {
             assertEquals(1L, repository.listSources().single().generation)
             assertEquals("保持", repository.lookup("かな").asComposite().lookup(DictionaryQuery("かな")).single().text)
             assertTrue(repository.loadSnapshot().allowFallback)
+            assertEquals(
+                listOf(BackupRecord.SourceVersion("personal", 1)),
+                records(export(repository)).filterIsInstance<BackupRecord.SourceVersion>(),
+            )
         }
     }
-    /** 旧SQLiteでも使えるDDLで、移行前の実際の6列構成を再現します。 */
-    private fun rebuildLegacySources(db: SQLiteDatabase) {
-        db.setForeignKeyConstraintsEnabled(false)
-        db.execSQL("CREATE TABLE legacy_sources (source_id TEXT PRIMARY KEY NOT NULL, source_name TEXT NOT NULL, " +
-            "source_kind INTEGER NOT NULL, generation INTEGER NOT NULL, enabled INTEGER NOT NULL, source_order INTEGER NOT NULL)")
-        db.execSQL("INSERT INTO legacy_sources SELECT source_id,source_name,source_kind,generation,enabled,source_order FROM dictionary_sources")
-        db.execSQL("DROP TABLE dictionary_sources")
-        db.execSQL("ALTER TABLE legacy_sources RENAME TO dictionary_sources")
-        db.rawQuery("PRAGMA table_info(dictionary_sources)", null).use { assertEquals(6, it.count) }
-        db.rawQuery("PRAGMA foreign_key_check", null).use { assertEquals(0, it.count) }
-    }
-
 }
