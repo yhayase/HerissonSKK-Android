@@ -11,6 +11,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.Switch
@@ -266,13 +267,13 @@ class SafDictionaryE2eTest {
                 scenario.onActivity { editor.requestFocus() }
                 awaitIme(editor)
                 var expectedText = ""
-                // アプリ側 setText の選択通知と次の打鍵を競合させず、連続変換を実際に検査します。
+                // 変換候補の表示でも本文が一致するため、確定とカーソル位置を確認してから次を入力します。
                 for ((reading, expected) in numericCases) {
                     key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
                     type("/$reading ")
                     confirmCandidate()
                     expectedText += expected
-                    awaitText(editor, expectedText)
+                    awaitCommittedText(editor, expectedText)
                 }
             }
 
@@ -817,6 +818,24 @@ class SafDictionaryE2eTest {
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline && text(view) != expected) SystemClock.sleep(POLL_MS)
         assertTrue("期待した変換結果ではありません: ${text(view)}", text(view) == expected)
+    }
+
+    private fun awaitCommittedText(editor: EditText, expected: String) {
+        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
+        var actual = ""
+        var committedAtEnd = false
+        do {
+            instrumentation.runOnMainSync {
+                val editable = editor.text
+                actual = editable.toString()
+                committedAtEnd = BaseInputConnection.getComposingSpanStart(editable) == -1 &&
+                    BaseInputConnection.getComposingSpanEnd(editable) == -1 &&
+                    editor.selectionStart == editable.length && editor.selectionEnd == editable.length
+            }
+            if (actual == expected && committedAtEnd) return
+            SystemClock.sleep(POLL_MS)
+        } while (SystemClock.uptimeMillis() < deadline)
+        throw AssertionError("変換結果を確定できません: 期待=$expected、実際=$actual、確定して末尾にカーソル=$committedAtEnd")
     }
 
     private fun text(view: TextView): String {
