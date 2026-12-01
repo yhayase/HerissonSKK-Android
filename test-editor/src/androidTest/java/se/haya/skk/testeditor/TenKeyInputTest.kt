@@ -274,7 +274,7 @@ class TenKeyInputTest {
     @Test fun layoutKeysPreserveReadingOkuriCandidatesAndRegistration() = withEditor { editor, _ ->
         tap("⇧")
         tap("か")
-        tap("ABC")
+        switchFace("ABC")
         tap("全Ａ")
         tap("QWERTYへ切替")
         key("10キーへ切替")
@@ -287,8 +287,8 @@ class TenKeyInputTest {
         key("A")
         key("abc")
         tap("A")
-        tap("123")
-        tap("かな")
+        switchFace("123")
+        switchFace("かな")
         tap("確定")
         awaitText(editor, "かき")
         composition(editor, false)
@@ -344,7 +344,7 @@ class TenKeyInputTest {
             instrumentation.waitForIdleSync()
         }
         // 通常欄の全角英字面を、特殊な欄の初期面で上書きしないことを調べます。
-        tap("ABC")
+        switchFace("ABC")
         tap("全Ａ")
         try {
             inputType(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED)
@@ -374,8 +374,8 @@ class TenKeyInputTest {
             inputType(InputType.TYPE_CLASS_TEXT)
             key("A")
             tap("A")
-            tap("123")
-            tap("かな")
+            switchFace("123")
+            switchFace("かな")
         }
     }
 
@@ -390,16 +390,26 @@ class TenKeyInputTest {
                     .first { it.isVisibleToUser && it.text?.toString() in setOf("ABC", "123", "かな") }
                     .text.toString()
                 if (current == next) return
-                tap(current)
+                switchFace(current)
             }
             error("目的の文字面へ切り替えられません")
+        }
+        fun shiftKey(expected: String, ready: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo {
+            var lastState: String? = null
+            return key("⇧", ready = { node ->
+                lastState = "選択状態=${node.isSelected}、状態の説明=${node.stateDescription ?: "なし"}"
+                ready(node)
+            }, timeoutMessage = {
+                lastState?.let { "「⇧」の状態が一致しません（期待: $expected、最終観測: $it）" }
+                    ?: "IMEに「⇧」がありません（期待: $expected）"
+            })
         }
         fun automatic(enabled: Boolean) {
             if (key("⇧").isSelected != enabled) {
                 gesture("⇧", emptyList(), hold = true,
                     holdMillis = ViewConfiguration.getLongPressTimeout().toLong() + 100)
             }
-            assertEquals(enabled, key("⇧").isSelected)
+            assertEquals(enabled, shiftKey("選択状態=$enabled") { it.isSelected == enabled }.isSelected)
         }
         try {
             face("ABC"); automatic(false)
@@ -412,12 +422,13 @@ class TenKeyInputTest {
             tap("か")
             awaitText(editor, "か")
             composition(editor, true)
-            tap("ABC")
+            switchFace("ABC")
             assertEquals(false, key("⇧").isSelected)
             tap("abc")
             awaitText(editor, "かa")
             composition(editor, true)
             tap("確定")
+            composition(editor, false)
             tap("abc")
             awaitText(editor, "かaa")
             composition(editor, false)
@@ -426,7 +437,7 @@ class TenKeyInputTest {
             awaitText(editor, "かaad")
             composition(editor, true)
             tap("確定")
-            tap("123")
+            switchFace("123")
             assertEquals(false, key("⇧").isSelected)
             tap("1", windowType = AccessibilityWindowInfo.TYPE_INPUT_METHOD)
             awaitText(editor, "かaad1")
@@ -439,13 +450,15 @@ class TenKeyInputTest {
             awaitText(editor, "かaad111")
             composition(editor, true)
             tap("確定")
-            tap("かな")
+            switchFace("かな")
             assertTrue(key("⇧").isSelected)
             tap("⇧")
-            assertTrue(key("⇧").stateDescription.toString().contains("シフトオン"))
+            assertTrue(shiftKey("シフトオン") { it.stateDescription.toString().contains("シフトオン") }
+                .stateDescription.toString().contains("シフトオン"))
             capture("shift-pending-and-automatic-reading")
             tap("か")
-            assertTrue(key("⇧").stateDescription.toString().contains("シフトオフ"))
+            assertTrue(shiftKey("シフトオフ") { it.stateDescription.toString().contains("シフトオフ") }
+                .stateDescription.toString().contains("シフトオフ"))
             awaitText(editor, "かaad111か")
             composition(editor, true)
             tap("⇧")
@@ -475,6 +488,8 @@ class TenKeyInputTest {
         key("候補1")
         capture("candidate-outlines-completion")
         tap("変換")
+        // 補完と変換の両方に「候補1」が表示されるため、変換後の描画を待ちます。
+        device.waitForIdle()
         key("候補1")
         capture("candidate-outlines-conversion")
         val keyboardBefore = Rect().also(key("ABC")::getBoundsInScreen)
@@ -554,6 +569,7 @@ class TenKeyInputTest {
             try { SystemClock.sleep(650) } finally { inject(MotionEvent.ACTION_UP) }
             key("注釈", exact = false)
             if (operation == 0) capture("annotation-text-only")
+            device.waitForIdle()
             when (operation) {
                 0 -> tap("あ")
                 1 -> gesture("あ", emptyList(), hold = true)
@@ -804,17 +820,21 @@ class TenKeyInputTest {
                 source = InputDevice.SOURCE_TOUCHSCREEN
             }.also { try { assertTrue(automation.injectInputEvent(it, true)) } finally { it.recycle() } }
         }
+        var repeatedText = ""
         inject(MotionEvent.ACTION_DOWN)
         try {
             awaitText(editor, "かかかかか")
             SystemClock.sleep(160)
             assertEquals("待ち時間より前に繰返し削除しました", "かかかかか", text(editor))
-            SystemClock.sleep(440)
+            // 繰返し削除が入力欄に届いた時点で指を離し、直前の本文を比較に使います。
+            await("長押しで繰返し削除しません", timeoutMillis = 440) {
+                repeatedText = text(editor)
+                repeatedText.length < 5
+            }
         } finally { inject(MotionEvent.ACTION_UP) }
-        val released = text(editor)
-        assertTrue("長押しで繰返し削除しません", released.length < 5)
+        assertTrue("指を離す前に本文が空になりました", repeatedText.isNotEmpty())
         SystemClock.sleep(200)
-        assertEquals("指を離しても削除が続きました", released, text(editor))
+        assertEquals("指を離しても削除が続きました", repeatedText, text(editor))
     }
 
     @Test fun heldReadingSurvivesFaceChangesAndConvertsWithoutSubmitting() = withEditor { editor, scenario ->
@@ -849,7 +869,7 @@ class TenKeyInputTest {
     }
 
     @Test fun fullWidthAlphaSpaceUsesIdeographicSpaceAndKeepsConversion() = withEditor { editor, scenario ->
-        tap("ABC")
+        switchFace("ABC")
         tap("全Ａ")
         tap("abc")
         tap("空白")
@@ -857,14 +877,14 @@ class TenKeyInputTest {
         tap("A")
         tap("空白")
         awaitText(editor, "ａ　 ")
-        tap("123")
-        tap("かな")
+        switchFace("123")
+        switchFace("かな")
         tap("⇧")
         gesture("な", listOf(-1 to 0))
         gesture("は", listOf(0 to 1))
         gesture("わ", listOf(0 to -1))
         awaitText(editor, "ａ　 にほん")
-        tap("ABC")
+        switchFace("ABC")
         tap("全Ａ")
         tap("変換")
         key("日本", exact = false)
@@ -874,8 +894,8 @@ class TenKeyInputTest {
         assertNoAction(scenario)
         // 面と幅は入力欄をまたいで保持されるため、次の試験へ標準状態を戻します。
         tap("A")
-        tap("123")
-        tap("かな")
+        switchFace("123")
+        switchFace("かな")
     }
 
     @Test fun alphabetCharactersRemainLiteralEvenDuringCandidates() = withEditor { editor, scenario ->
@@ -885,7 +905,7 @@ class TenKeyInputTest {
         gesture("わ", listOf(0 to -1))
         tap("変換")
         key("日本", exact = false)
-        tap("ABC")
+        switchFace("ABC")
         gesture("pqrs", listOf(-1 to 0))
         awaitText(editor, "日本q")
         composition(editor, false)
@@ -895,8 +915,8 @@ class TenKeyInputTest {
         gesture("PQRS", listOf(-1 to 0))
         awaitText(editor, "日本qx/Q")
         tap("A/a")
-        tap("123")
-        tap("かな")
+        switchFace("123")
+        switchFace("かな")
         composition(editor, false)
         assertNoAction(scenario)
     }
@@ -905,14 +925,14 @@ class TenKeyInputTest {
         for ((direction, expected) in listOf((0 to -1) to "APIカ", (1 to 0) to "APIｶ")) {
             withEditor { editor, scenario ->
                 tap("⇧")
-                tap("ABC")
+                switchFace("ABC")
                 tap("a/A")
                 tap("ABC")
                 tap("PQRS")
                 gesture("GHI", listOf(0 to -1))
                 tap("A/a")
-                tap("123")
-                tap("かな")
+                switchFace("123")
+                switchFace("かな")
                 tap("か")
                 awaitText(editor, "APIか")
                 gesture("ア", listOf(direction))
@@ -933,19 +953,51 @@ class TenKeyInputTest {
         }
     }
 
-    private fun cycleFaces() { listOf("ABC", "123", "かな").forEach(::tap) }
+    private fun cycleFaces() { listOf("ABC", "123", "かな").forEach(::switchFace) }
+
+    private fun switchFace(label: String) {
+        val next = when (label) {
+            "ABC" -> "123"
+            "123" -> "かな"
+            "かな" -> "ABC"
+            else -> error("文字面を切り替えるキーが不明です: $label")
+        }
+        tap(label)
+        touchBounds(next, AccessibilityWindowInfo.TYPE_INPUT_METHOD)
+    }
+
+    private fun touchBounds(label: String, windowType: Int? = null) = Rect().apply {
+        key(label, windowType = windowType, ready = { node ->
+            node.getBoundsInScreen(this)
+            node.isEnabled && !isEmpty
+        })
+    }
 
     private fun tap(label: String, windowType: Int? = null) {
-        device.waitForIdle()
-        val box = Rect().also(key(label, windowType = windowType)::getBoundsInScreen)
+        if (label == "QWERTYへ切替" || label == "10キーへ切替") device.waitForIdle()
+        val box = touchBounds(label, windowType)
         assertTrue(device.click(box.centerX(), box.centerY()))
         instrumentation.waitForIdleSync()
+        // 同じ位置に次のキーが現れる場合も、入れ替わった面の座標が取れるまで待ちます。
+        val nextLabel = when (label) {
+            "全Ａ" -> "A"
+            "A" -> "全Ａ"
+            "a/A" -> "A/a"
+            "A/a" -> "a/A"
+            "QWERTYへ切替" -> "10キーへ切替"
+            "10キーへ切替" -> "QWERTYへ切替"
+            else -> null
+        }
+        nextLabel?.let { touchBounds(it, AccessibilityWindowInfo.TYPE_INPUT_METHOD) }
+        when (label) {
+            "サイズ・位置を標準に戻す", "調整を閉じる", "記号・絵文字を閉じる", "取消" -> device.waitForIdle()
+        }
     }
 
     private fun gesture(label: String, path: List<Pair<Int, Int>>, hold: Boolean = false, cancel: Boolean = false,
         holdBeforePath: Boolean = false, stepMillis: Long = 0, holdMillis: Long = 450, captureHeld: String? = null) {
-        device.waitForIdle()
-        val box = Rect().also(key(label)::getBoundsInScreen)
+        if (captureHeld != null || label == "QWERTYへ切替" || label == "10キーへ切替") device.waitForIdle()
+        val box = touchBounds(label)
         val context = instrumentation.targetContext
         val density = context.resources.displayMetrics.density
         // 最小のキー高でもフリック開始距離を越えるようにします。
@@ -983,6 +1035,7 @@ class TenKeyInputTest {
             throw error
         }
         instrumentation.waitForIdleSync()
+        if (cancel) device.waitForIdle()
     }
 
     private fun withEditor(requireTenKey: Boolean = true, block: (EditText, ActivityScenario<InputTestActivity>) -> Unit) {
@@ -1112,17 +1165,19 @@ class TenKeyInputTest {
             key("$millis ms")
         }
 
-        private fun key(vararg labels: String, exact: Boolean = true, windowType: Int? = null): AccessibilityNodeInfo {
+        private fun key(vararg labels: String, exact: Boolean = true, windowType: Int? = null,
+            ready: ((AccessibilityNodeInfo) -> Boolean)? = null, timeoutMessage: (() -> String)? = null): AccessibilityNodeInfo {
             var result: AccessibilityNodeInfo? = null
-            await("IMEに「${labels.joinToString("」「")}」がありません") {
+            await("IMEに「${labels.joinToString("」「")}」がありません", timeoutMessage) {
                 result = automation.windows.asSequence().filter { windowType == null || it.type == windowType }
                     .mapNotNull { it.root }
                     .filter { it.packageName?.toString() == "se.haya.skk" }
                     .flatMap { root -> labels.asSequence().flatMap { label ->
                         root.findAccessibilityNodeInfosByText(label).asSequence().filter { node ->
-                            node.isVisibleToUser && sequenceOf(node.text, node.contentDescription).any {
+                            fun matchesLabel() = node.isVisibleToUser && sequenceOf(node.text, node.contentDescription).any {
                                 if (exact) it?.toString() == label else it?.toString()?.startsWith(label) == true
                             }
+                            matchesLabel() && (ready == null || (node.refresh() && matchesLabel() && ready(node)))
                         }
                     } }
                     .firstOrNull()
@@ -1131,10 +1186,11 @@ class TenKeyInputTest {
             return checkNotNull(result)
         }
 
-        private fun await(message: String, condition: () -> Boolean) {
-            val deadline = SystemClock.uptimeMillis() + 8000
+        private fun await(message: String, timeoutMessage: (() -> String)? = null, timeoutMillis: Long = 8_000,
+            condition: () -> Boolean) {
+            val deadline = SystemClock.uptimeMillis() + timeoutMillis
             while (!condition()) {
-                check(SystemClock.uptimeMillis() < deadline) { message }
+                check(SystemClock.uptimeMillis() < deadline) { timeoutMessage?.invoke() ?: message }
                 SystemClock.sleep(25)
             }
         }
