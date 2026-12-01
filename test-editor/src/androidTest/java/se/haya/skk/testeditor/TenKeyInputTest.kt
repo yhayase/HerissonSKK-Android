@@ -1,6 +1,7 @@
 package se.haya.skk.testeditor
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.SystemClock
 import android.os.Bundle
@@ -701,50 +702,59 @@ class TenKeyInputTest {
         assertNoAction(scenario)
     }
 
-    @Test fun flickGuideIsCenteredOnItsSourceIncludingEdgeKeys() = withEditor { editor, _ ->
-        for (label in listOf("か", "ア", "わ")) {
-            device.waitForIdle()
-            val source = Rect().also(key(label)::getBoundsInScreen)
-            val down = SystemClock.uptimeMillis()
-            fun inject(action: Int) {
-                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
-                    source.exactCenterX(), source.exactCenterY(), 0).apply { this.source = InputDevice.SOURCE_TOUCHSCREEN }
-                try { assertTrue(automation.injectInputEvent(event, true)) } finally { event.recycle() }
+    @Test fun flickGuideIsCenteredOnItsSourceIncludingEdgeKeys() {
+        try {
+            // 境界の太い外周線が選択セルの塗りを隠すため、通常タップ・フリックで位置を測ります。
+            configureOperation(holdMillis = null, operation = "通常タップ・フリック")
+            withEditor { editor, _ ->
+                val night = editor.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+                val fill = if (night) 0xff475d78.toInt() else 0xffc7d8ed.toInt()
+                for (label in listOf("か", "ア", "わ")) assertFlickGuideCentered(label, fill)
+                awaitText(editor, "")
+                composition(editor, false)
             }
-            inject(MotionEvent.ACTION_DOWN)
-            try {
-                SystemClock.sleep(250)
-                val diagnostic = java.io.File(instrumentation.targetContext.filesDir, "ten-key-ui-polish").apply { mkdirs() }
-                java.io.File(diagnostic, "active-guide.png").outputStream().use {
-                    automation.takeScreenshot().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-                }
-                // ガイドは触れない子窓なので、描画された選択セルで画面上の位置を検証します。
-                val bitmap = automation.takeScreenshot()
-                val pixels = IntArray(bitmap.width * bitmap.height)
-                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-                val fill = 0xffc7d8ed.toInt()
-                var left = bitmap.width
-                var top = bitmap.height
-                var right = -1
-                var bottom = -1
-                pixels.forEachIndexed { index, pixel -> if (pixel == fill) {
-                    val x = index % bitmap.width
-                    val y = index / bitmap.width
-                    left = minOf(left, x); right = maxOf(right, x)
-                    top = minOf(top, y); bottom = maxOf(bottom, y)
-                } }
-                assertTrue("画面上にガイドの選択セルがありません: $label", right >= left && bottom >= top)
-                assertTrue("ガイドが元キーから離れています: $label", source.contains((left + right) / 2, (top + bottom) / 2))
-                assertTrue("ガイドの左右位置が元キーからずれています: $label", kotlin.math.abs(source.exactCenterX() - (left + right + 1) / 2f) <= 1f)
-                assertTrue("ガイドの上下位置が元キーからずれています: $label", kotlin.math.abs(source.exactCenterY() - (top + bottom + 1) / 2f) <= 1f)
-                val folder = java.io.File(instrumentation.targetContext.filesDir, "ten-key-ui-polish").apply { mkdirs() }
-                java.io.File(folder, "guide-${listOf("か", "ア", "わ").indexOf(label)}.png").outputStream().use {
-                    automation.takeScreenshot().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-                }
-            } finally { inject(MotionEvent.ACTION_CANCEL) }
+        } finally { configureOperation(holdMillis = 350) }
+    }
+
+    private fun assertFlickGuideCentered(label: String, fill: Int) {
+        device.waitForIdle()
+        val source = Rect().also(key(label)::getBoundsInScreen)
+        val idle = checkNotNull(automation.takeScreenshot()) { "接触前の画面を取得できません: $label" }
+        val width = idle.width
+        val height = idle.height
+        val before = IntArray(width * height)
+        try { idle.getPixels(before, 0, width, 0, 0, width, height) } finally { idle.recycle() }
+        val pixels = IntArray(before.size)
+        val guide = Rect()
+        val down = SystemClock.uptimeMillis()
+        fun inject(action: Int) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
+                source.exactCenterX(), source.exactCenterY(), 0).apply { this.source = InputDevice.SOURCE_TOUCHSCREEN }
+            try { assertTrue(automation.injectInputEvent(event, true)) } finally { event.recycle() }
         }
-        awaitText(editor, "")
-        composition(editor, false)
+        inject(MotionEvent.ACTION_DOWN)
+        try {
+            await("画面上にガイドの選択セルがありません: $label, 元キー=$source") {
+                val frame = automation.takeScreenshot() ?: return@await false
+                try {
+                    frame.getPixels(pixels, 0, width, 0, 0, width, height)
+                } finally { frame.recycle() }
+                // 操作を受け付けない子窓の選択セルを、接触後に塗りが現れた画素から測ります。
+                for (index in pixels.indices) {
+                    if (pixels[index] != fill || before[index] == fill) continue
+                    val x = index % width
+                    val y = index / width
+                    guide.union(x, y, x + 1, y + 1)
+                }
+                !guide.isEmpty
+            }
+            val bounds = "$label, 元キー=$source, 選択セルの塗り=$guide"
+            assertEquals("ガイドの左右位置が元キーからずれています: $bounds", source.exactCenterX(), guide.exactCenterX(), 1f)
+            assertEquals("ガイドの上下位置が元キーからずれています: $bounds", source.exactCenterY(), guide.exactCenterY(), 1f)
+        } catch (error: Throwable) {
+            runCatching { capture("guide-$label") }.onFailure(error::addSuppressed)
+            throw error
+        } finally { inject(MotionEvent.ACTION_CANCEL) }
     }
 
     @Test fun keyboardAndPaletteFollowSystemNightMode() {
@@ -1056,7 +1066,7 @@ class TenKeyInputTest {
             configureOperation(holdMillis = 350)
         }
 
-        private fun configureOperation(holdMillis: Int) {
+        private fun configureOperation(holdMillis: Int?, operation: String = "ホールド＋往復") {
             device.executeShellCommand("am start -W -a android.intent.action.VIEW -f 0x14000000 -n se.haya.skk/.SettingsActivity")
             device.waitForIdle()
             if (!device.findObject(UiSelector().text("画面キーボード")).waitForExists(1_000)) {
@@ -1065,8 +1075,8 @@ class TenKeyInputTest {
             assertTrue(device.findObject(UiSelector().text("画面キーボード")).click())
             assertTrue(device.findObject(UiSelector().text("10キーの操作")).click())
             assertTrue(device.findObject(UiSelector().text("操作方式")).click())
-            assertTrue(device.findObject(UiSelector().text("ホールド＋往復")).click())
-            setHoldMillis(holdMillis)
+            assertTrue(device.findObject(UiSelector().text(operation)).click())
+            holdMillis?.let(::setHoldMillis)
             assertTrue(device.findObject(UiSelector().text("保存").className("android.widget.Button")).click())
             device.waitForIdle()
             await("設定の保存が完了しません") {
