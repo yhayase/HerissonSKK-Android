@@ -38,9 +38,12 @@ jobs:
         timeout-minutes: 8
         run: |
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-          "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name pr-ci --package 'system-images;android-30;google_apis;x86_64' --device pixel_2
-          sed -i '/^hw\.keyboard[[:space:]]*=/d' "$HOME/.android/avd/pr-ci.avd/config.ini"
-          echo 'hw.keyboard=yes' >> "$HOME/.android/avd/pr-ci.avd/config.ini"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/android-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avd_dir="$ANDROID_AVD_HOME/pr-ci.avd"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name pr-ci --path "$avd_dir" --package 'system-images;android-30;google_apis;x86_64' --device pixel_2
+          sed -i '/^hw\.keyboard[[:space:]]*=/d' "$avd_dir/config.ini"
+          echo 'hw.keyboard=yes' >> "$avd_dir/config.ini"
           "$ANDROID_HOME/emulator/emulator" -avd pr-ci -port 5554 -accel on -no-window -noaudio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -wipe-data >build/reports/android-ci/emulator.log 2>&1 &
           adb wait-for-device
           until [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]; do sleep 2; done
