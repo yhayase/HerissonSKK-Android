@@ -27,7 +27,7 @@ python3 scripts/test-emulator.py --serial emulator-5554
 
 ## Pull Request の CI
 
-`main` 宛ての PR では、マージ予定のコミットで依存関係を準備し、アプリと試験用エディターの debug APK と instrumentation APK を 1 回の準備ジョブでビルドします。準備後にホスト検証とエミュレーターでの端末試験を並行実行します。必須チェックの `Android CI` は準備とホスト検証の成功を条件とし、端末試験の完了を待ちません。準備またはホスト検証が失敗・取消・スキップの場合は成功しません。端末試験は引き続き実行し、その成否と検証記録を残します。端末試験の成功を必須条件から一時的に外しており、Issue #14 への対応で元に戻します。
+`main` 宛ての PR では、マージ予定のコミットで依存関係を準備し、アプリと試験用エディターの debug APK と instrumentation APK を 1 回の準備ジョブでビルドします。準備後にホスト検証とエミュレーターでの端末試験を並行実行します。必須チェックの `Android CI` は準備・ホスト検証・端末試験の完了を待ち、3 つすべての成功を条件とします。いずれかが失敗・取消・スキップの場合は成功しません。
 
 準備ジョブは、同じ PR の Gradle の外部依存と Robolectric の JAR をキャッシュから復元します。キャッシュがない場合や一部不足している場合は、必要な依存関係を取得します。Gradle Wrapper は準備ジョブごとに公式配布元から取得した ZIP を固定の SHA-256 で検証し、展開した配布物を同じ実行のホスト検証へ渡します。CI では Maven Central の依存を Google Cloud の公開ミラーからのみ取得し、Android Gradle Plugin や AndroidX などの依存には Google Maven を使います。Robolectric の API 26・30・35 用 JAR は、キャッシュから復元した場合もサイズと固定の SHA-256 を検証します。依存バージョンを変更するときは、Gradle の検証メタデータ `gradle/verification-metadata.xml` と、Robolectric に該当する場合は `scripts/prepare-ci-robolectric.py` の JAR 情報を確認して更新します。
 
