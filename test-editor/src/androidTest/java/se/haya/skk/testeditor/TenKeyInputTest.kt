@@ -761,28 +761,42 @@ class TenKeyInputTest {
         } finally { night(false) }
     }
 
-    @Test fun heldBackspaceWaitsThenRepeatsAndStopsOnRelease() = withEditor { editor, _ ->
-        repeat(6) { tap("か") }
-        awaitText(editor, "かかかかかか")
-        val box = Rect().also(key("⌫")::getBoundsInScreen)
-        val down = SystemClock.uptimeMillis()
-        fun inject(action: Int) {
+    @Test fun heldBackspaceRepeatsAndStopsOnRelease() = withEditor { editor, _ ->
+        val initial = "か".repeat(16)
+        repeat(initial.length) { tap("か") }
+        awaitText(editor, initial)
+        val imeWindow = AccessibilityWindowInfo.TYPE_INPUT_METHOD
+        val backspaceBounds = touchBounds("⌫", imeWindow)
+        val marker = "あ"
+        val markerBounds = touchBounds(marker, imeWindow)
+        fun inject(action: Int, box: Rect, down: Long) {
             MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
                 box.centerX().toFloat(), box.centerY().toFloat(), 0).apply {
                 source = InputDevice.SOURCE_TOUCHSCREEN
             }.also { try { assertTrue(automation.injectInputEvent(it, true)) } finally { it.recycle() } }
         }
-        inject(MotionEvent.ACTION_DOWN)
+        val down = SystemClock.uptimeMillis()
+        inject(MotionEvent.ACTION_DOWN, backspaceBounds, down)
         try {
-            awaitText(editor, "かかかかか")
-            SystemClock.sleep(160)
-            assertEquals("待ち時間より前に繰返し削除しました", "かかかかか", text(editor))
-            await("長押しで繰返し削除しません", timeoutMillis = 440) { text(editor).length < 5 }
-        } finally { inject(MotionEvent.ACTION_UP) }
-        val released = text(editor)
-        assertTrue("指を離した時点の本文は1〜4文字のはずです（実際: ${released.length}文字）", released.length in 1..4)
-        SystemClock.sleep(200)
-        assertEquals("指を離しても削除が続きました", released, text(editor))
+            // 400msの待機、60msの間隔、解放後の発行停止はTenKeyKeyboardViewTestの仮想時刻で検証します。
+            await("長押しで繰返し削除しません", timeoutMillis = 2_000) { text(editor).length <= initial.length - 2 }
+        } finally { inject(MotionEvent.ACTION_UP, backspaceBounds, down) }
+
+        // 指を離す前に受け付けた削除は後から届くため、同じかな面で入力した「あ」が届くまで待ちます。
+        val markerDown = SystemClock.uptimeMillis()
+        inject(MotionEvent.ACTION_DOWN, markerBounds, markerDown)
+        inject(MotionEvent.ACTION_UP, markerBounds, markerDown)
+        var afterMarker = ""
+        await("削除後に入力した「あ」が届きません",
+            timeoutMessage = { "削除後の本文に「あ」がありません（本文は「$afterMarker」です）" }) {
+            afterMarker = text(editor)
+            afterMarker.endsWith(marker)
+        }
+        val remaining = afterMarker.dropLast(marker.length)
+        assertTrue("繰返し削除後の本文が想定範囲外です（本文は「$afterMarker」です）",
+            remaining.length in 1..(initial.length - 2) && remaining.all { it == 'か' })
+        SystemClock.sleep(500)
+        assertEquals("「あ」の入力後も削除が続きました", afterMarker, text(editor))
     }
 
     @Test fun heldReadingSurvivesFaceChangesAndConvertsWithoutSubmitting() = withEditor { editor, scenario ->
