@@ -8,13 +8,21 @@ on:
 permissions:
   contents: read
 
+env:
+  PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
 jobs:
-  verify:
-    name: ビルド・単体試験・Lint
+  prepare:
+    name: 依存関係・端末試験用 APK の準備
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 90
     env:
-      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      SKK_CI_CENTRAL_MIRROR: '1'
+    outputs:
+      apk_artifact: ${{ steps.handoff.outputs.apk_artifact }}
+      apk_sha256: ${{ steps.handoff.outputs.apk_sha256 }}
+      dependencies_artifact: ${{ steps.handoff.outputs.dependencies_artifact }}
+      dependencies_sha256: ${{ steps.handoff.outputs.dependencies_sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -30,9 +38,130 @@ jobs:
         timeout-minutes: 15
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;35.0.0'
+      - name: CI 専用 Gradle ディレクトリを設定
+        run: echo "GRADLE_USER_HOME=$RUNNER_TEMP/skk-gradle" >> "$GITHUB_ENV"
+      - name: 同じ PR の依存関係キャッシュを復元
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ${{ runner.temp }}/skk-gradle/caches/modules-2
+            ${{ runner.temp }}/skk-gradle/wrapper/dists
+            ${{ runner.temp }}/skk-robolectric
+          key: android-deps-v1-${{ runner.os }}-${{ runner.arch }}-pr-${{ github.event.pull_request.number }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'gradle/verification-metadata.xml', 'gradle/wrapper/*', 'scripts/prepare-android-ci.gradle', 'scripts/prepare-ci-robolectric.py') }}
+          restore-keys: android-deps-v1-${{ runner.os }}-${{ runner.arch }}-pr-${{ github.event.pull_request.number }}-
+      - name: Robolectric と Gradle の依存関係を取得
+        timeout-minutes: 35
+        shell: bash
+        run: |
+          python3 scripts/prepare-ci-robolectric.py --directory "$RUNNER_TEMP/skk-robolectric" 2>&1 | tee build/reports/android-ci/robolectric-prepare.log
+          ./gradlew -I scripts/prepare-android-ci.gradle androidCiResolveDependencies 2>&1 | tee build/reports/android-ci/gradle-prepare.log
+      - name: 端末試験用の APK をビルド
+        timeout-minutes: 35
+        shell: bash
+        run: |
+          ./gradlew --offline :app:assembleDebug :app:assembleDebugAndroidTest :test-editor:assembleDebug :test-editor:assembleDebugAndroidTest 2>&1 | tee build/reports/android-ci/apk-build.log
+      - name: 同じ検証対象の APK と依存関係を梱包
+        id: handoff
+        shell: bash
+        run: |
+          ./gradlew --stop
+          find "$GRADLE_USER_HOME/caches/modules-2" "$GRADLE_USER_HOME/wrapper/dists" \
+            -type f \( -name '*.lock' -o -name '*.lck' -o -name gc.properties \) -delete
+
+          mkdir -p "$RUNNER_TEMP/skk-apk-handoff" "$RUNNER_TEMP/skk-dependency-handoff"
+          cp build/reports/android-ci/tested-sha.txt "$RUNNER_TEMP/skk-apk-handoff/"
+          cp build/reports/android-ci/tested-sha.txt "$RUNNER_TEMP/skk-dependency-handoff/"
+          tar -cf "$RUNNER_TEMP/skk-apk-handoff/debug-apks.tar" \
+            app/build/outputs/apk/debug/app-debug.apk \
+            app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk \
+            test-editor/build/outputs/apk/debug/test-editor-debug.apk \
+            test-editor/build/outputs/apk/androidTest/debug/test-editor-debug-androidTest.apk
+          tar -C "$RUNNER_TEMP" -I 'zstd -T2' -cf "$RUNNER_TEMP/skk-dependency-handoff/dependencies.tar.zst" \
+            skk-gradle/caches/modules-2 skk-gradle/wrapper/dists skk-robolectric
+
+          echo "apk_artifact=android-debug-apks-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "dependencies_artifact=android-dependencies-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$(sha256sum "$RUNNER_TEMP/skk-apk-handoff/debug-apks.tar" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          echo "dependencies_sha256=$(sha256sum "$RUNNER_TEMP/skk-dependency-handoff/dependencies.tar.zst" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: APK を受け渡す
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.handoff.outputs.apk_artifact }}
+          path: ${{ runner.temp }}/skk-apk-handoff/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - name: ホスト検証用の依存関係を受け渡す
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.handoff.outputs.dependencies_artifact }}
+          path: ${{ runner.temp }}/skk-dependency-handoff/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - name: 準備の記録を保存
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: android-prepare-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: error
+          path: build/reports/android-ci/
+
+  verify:
+    name: ビルド・単体試験・Lint
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      SKK_CI_CENTRAL_MIRROR: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: 実行対象と JDK を記録
+        run: |
+          mkdir -p build/reports/android-ci
+          git rev-parse HEAD | tee build/reports/android-ci/tested-sha.txt
+          echo "$PR_HEAD_SHA" > build/reports/android-ci/pr-head-sha.txt
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+      - name: Android SDK を準備
+        timeout-minutes: 15
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;35.0.0'
+      - name: CI 専用 Gradle ディレクトリを設定
+        run: echo "GRADLE_USER_HOME=$RUNNER_TEMP/skk-gradle" >> "$GITHUB_ENV"
+      - name: 準備済み APK を取得
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.prepare.outputs.apk_artifact || 'missing-prepared-apks' }}
+          path: ${{ runner.temp }}/skk-apk-handoff
+      - name: APK の検証対象と SHA256 を照合
+        env:
+          APK_SHA256: ${{ needs.prepare.outputs.apk_sha256 }}
+        run: |
+          cmp build/reports/android-ci/tested-sha.txt "$RUNNER_TEMP/skk-apk-handoff/tested-sha.txt"
+          printf '%s  %s\n' "$APK_SHA256" "$RUNNER_TEMP/skk-apk-handoff/debug-apks.tar" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/skk-prepared-apks"
+          tar -xf "$RUNNER_TEMP/skk-apk-handoff/debug-apks.tar" -C "$RUNNER_TEMP/skk-prepared-apks"
+      - name: 準備済みの依存関係を取得
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.prepare.outputs.dependencies_artifact || 'missing-prepared-dependencies' }}
+          path: ${{ runner.temp }}/skk-dependency-handoff
+      - name: 依存関係の検証対象と SHA256 を照合
+        env:
+          DEPENDENCIES_SHA256: ${{ needs.prepare.outputs.dependencies_sha256 }}
+        run: |
+          cmp build/reports/android-ci/tested-sha.txt "$RUNNER_TEMP/skk-dependency-handoff/tested-sha.txt"
+          printf '%s  %s\n' "$DEPENDENCIES_SHA256" "$RUNNER_TEMP/skk-dependency-handoff/dependencies.tar.zst" | sha256sum --check --strict
+          tar -xf "$RUNNER_TEMP/skk-dependency-handoff/dependencies.tar.zst" -C "$RUNNER_TEMP"
       - name: ビルド・単体試験・Lint を実行
         timeout-minutes: 65
-        run: python3 scripts/verify-local.py
+        run: |
+          export SKK_CI_ROBOLECTRIC_DIR="$RUNNER_TEMP/skk-robolectric"
+          python3 scripts/verify-local.py --offline --prepared-debug-apks "$RUNNER_TEMP/skk-prepared-apks"
       - name: 検証記録を保存
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -48,11 +177,11 @@ jobs:
             !**/pre-mutation-state/**
   emulator:
     name: エミュレーター端末試験
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
       ANDROID_SERIAL: emulator-5554
-      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -64,16 +193,26 @@ jobs:
           echo "$PR_HEAD_SHA" > build/reports/android-ci/pr-head-sha.txt
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+      - name: 準備済み APK を取得
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.prepare.outputs.apk_artifact || 'missing-prepared-apks' }}
+          path: ${{ runner.temp }}/skk-apk-handoff
+      - name: APK の検証対象と SHA256 を照合
+        env:
+          APK_SHA256: ${{ needs.prepare.outputs.apk_sha256 }}
+        run: |
+          cmp build/reports/android-ci/tested-sha.txt "$RUNNER_TEMP/skk-apk-handoff/tested-sha.txt"
+          printf '%s  %s\n' "$APK_SHA256" "$RUNNER_TEMP/skk-apk-handoff/debug-apks.tar" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/skk-prepared-apks"
+          tar -xf "$RUNNER_TEMP/skk-apk-handoff/debug-apks.tar" -C "$RUNNER_TEMP/skk-prepared-apks"
+      - name: 準備済み APK を端末試験用のパスに配置
+        run: cp -R "$RUNNER_TEMP/skk-prepared-apks/." .
       - name: Android SDK を準備
         timeout-minutes: 15
         run: |
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;35.0.0' 'emulator' 'platform-tools' 'system-images;android-30;google_apis;x86_64'
-      - name: 端末試験用の APK をビルド
-        timeout-minutes: 65
-        shell: bash
-        run: |
-          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest :test-editor:assembleDebug :test-editor:assembleDebugAndroidTest 2>&1 | tee build/reports/android-ci/apk-build.log
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'emulator' 'platform-tools' 'system-images;android-30;google_apis;x86_64'
       - name: 専用エミュレーターを起動
         timeout-minutes: 8
         run: |
@@ -120,13 +259,17 @@ jobs:
             !**/pre-mutation-state/**
   required:
     name: Android CI
-    needs: [verify, emulator]
+    needs: [prepare, verify, emulator]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: 必須検証の完了を確認
         env:
+          PREPARE_RESULT: ${{ needs.prepare.result }}
           VERIFY_RESULT: ${{ needs.verify.result }}
           EMULATOR_RESULT: ${{ needs.emulator.result }}
-        run: test "$VERIFY_RESULT" = success && test "$EMULATOR_RESULT" = success
+        run: |
+          test "$PREPARE_RESULT" = success &&
+          test "$VERIFY_RESULT" = success &&
+          test "$EMULATOR_RESULT" = success

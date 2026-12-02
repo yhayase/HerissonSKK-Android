@@ -16,9 +16,19 @@ REQUIRED_NOTICES = {"META-INF/HerissonSKK-MIT.txt", "META-INF/license-scope.txt"
 
 REQUIRED_DATA = {"se/haya/skk/core/dictionary/euc-jis-2004-std.txt"}
 
+DEBUG_APKS = (
+    "app/build/outputs/apk/debug/app-debug.apk",
+    "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk",
+    "test-editor/build/outputs/apk/debug/test-editor-debug.apk",
+    "test-editor/build/outputs/apk/androidTest/debug/test-editor-debug-androidTest.apk",
+)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="既存 Gradle キャッシュだけで検証します")
+    parser.add_argument("--prepared-debug-apks", type=Path, metavar="DIRECTORY",
+                        help="指定ディレクトリにある準備済みのデバッグ用 APK を使用します")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     report = root / "build/reports/local-verification" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -38,6 +48,12 @@ def main():
         return output
 
     try:
+        if args.prepared_debug_apks is not None:
+            args.prepared_debug_apks = args.prepared_debug_apks.resolve()
+            data["prepared_debug_apks"] = str(args.prepared_debug_apks)
+            for relative_path in DEBUG_APKS:
+                if not (args.prepared_debug_apks / relative_path).is_file():
+                    raise RuntimeError(f"準備済み APK がありません: {relative_path}")
         bundled_mit = root / "core/src/main/resources/META-INF/HerissonSKK-MIT.txt"
         if bundled_mit.read_bytes() != (root / "LICENSE").read_bytes():
             raise RuntimeError("本体の MIT 本文と APK 用リソースが一致しません")
@@ -64,8 +80,10 @@ def main():
             data["android_unit_tests_by_sdk"][str(sdk)] = validated_test_totals(
                 (android_results / str(sdk)).glob("TEST-*.xml"), f"API {sdk}")
         command = ["./gradlew", ":core:test", ":app:lintDebug", ":app:lintRelease",
-                   ":app:assembleDebug", ":app:assembleRelease", ":app:assembleBenchmark", ":app:bundleRelease",
-                   ":app:assembleDebugAndroidTest", ":test-editor:assembleDebug", ":test-editor:assembleDebugAndroidTest", ":test-editor:lintDebug"]
+                   ":app:assembleRelease", ":app:assembleBenchmark", ":app:bundleRelease", ":test-editor:lintDebug"]
+        if args.prepared_debug_apks is None:
+            command.extend([":app:assembleDebug", ":app:assembleDebugAndroidTest",
+                            ":test-editor:assembleDebug", ":test-editor:assembleDebugAndroidTest"])
         if args.offline:
             command.append("--offline")
         run(command, "gradle")
@@ -76,7 +94,8 @@ def main():
             data["unit_tests"][module] = validated_test_totals(result_files, module)
         aapt = find_aapt(root)
         for variant, filename in [("debug", "app-debug.apk"), ("release", "app-release-unsigned.apk"), ("benchmark", "app-benchmark.apk")]:
-            path = root / "app/build/outputs/apk" / variant / filename
+            apk_root = (args.prepared_debug_apks or root) if variant == "debug" else root
+            path = apk_root / "app/build/outputs/apk" / variant / filename
             with zipfile.ZipFile(path) as apk:
                 missing = (REQUIRED_NOTICES | REQUIRED_DATA) - set(apk.namelist())
                 if missing:
@@ -98,7 +117,7 @@ def main():
                 raise RuntimeError(f"デバッグ専用サービスが配布ソースセットにあります: {variant}")
             if "CompleteBackupFaultProvider" in manifest:
                 raise RuntimeError(f"試験 APK 専用プロバイダーがアプリに含まれています: {variant}")
-            data["artifacts"].append({"variant": variant, "path": str(path.relative_to(root)),
+            data["artifacts"].append({"variant": variant, "path": str(path.relative_to(apk_root)),
                                       "bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                                       "notices": sorted(REQUIRED_NOTICES)})
         bundle = root / "app/build/outputs/bundle/release/app-release.aab"
