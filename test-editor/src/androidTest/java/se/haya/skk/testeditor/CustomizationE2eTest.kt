@@ -123,7 +123,7 @@ class CustomizationE2eTest {
 
     private fun selectTestAppMode(label: String) {
         openSettings()
-        clickAppText("アプリごとの編集キー")
+        clickAppText("アプリごとの編集キー", inSettingsIndex = true)
         awaitAppText("アプリ別 Emacs 編集")
         // 旧パッケージの同名アプリが共存しても、対象の ID で絞り込みます。
         val search = awaitNode("アプリ検索欄がありません") { root ->
@@ -489,12 +489,12 @@ class CustomizationE2eTest {
 
     private fun openSettings() {
         shell("am start -W -a android.intent.action.VIEW -f 0x14000000 -n $SKK_PACKAGE/.SettingsActivity")
-        awaitAppText("設定")
+        awaitSettingsTitle(SETTINGS_INDEX_TITLE)
     }
 
     private fun openCustomizationPage(title: String) {
-        clickAppText(title)
-        awaitAppText(title)
+        clickAppText(title, inSettingsIndex = true)
+        awaitSettingsTitle(title)
     }
 
     private fun choosePreference(title: String, choice: String) {
@@ -514,8 +514,7 @@ class CustomizationE2eTest {
 
     private fun saveCurrentPage() {
         clickAppText("保存")
-        // 保存後にウィンドウ一覧から設定画面のタイトルを取得できない場合があります。
-        awaitAppText("設定", includeActiveWindow = true)
+        awaitSettingsTitle(SETTINGS_INDEX_TITLE)
     }
 
     private fun resetPages(vararg pages: String) {
@@ -586,20 +585,22 @@ class CustomizationE2eTest {
             it.isCheckable && switchLabelMatches(it, title) }
     }
 
-    private fun clickAppText(text: String) {
+    private fun clickAppText(text: String, inSettingsIndex: Boolean = false) {
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
         var scrollAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
         while (SystemClock.uptimeMillis() < deadline) {
-            val app = automation.windows.asSequence().mapNotNull { it.root }.firstOrNull(::isApp)
-            val node = descendants(app).firstOrNull {
-                val label = it.text?.toString()
-                it.isEnabled && label == text
+            val app = accessibilityRoots(includeActiveWindow = inSettingsIndex).firstOrNull {
+                isApp(it) && (!inSettingsIndex || findSettingsTitle(it, SETTINGS_INDEX_TITLE) != null)
+            }
+            val nodes = descendants(app)
+            val node = nodes.firstOrNull {
+                it.isEnabled && it.text?.toString() == text && (!inSettingsIndex || it.isVisibleToUser)
             }
             if (node != null) {
                 assertTrue("操作項目を選べません: $text", clickNodeOrParent(node))
                 return
             }
-            descendants(app).firstOrNull { it.isScrollable }?.let { scrollable ->
+            nodes.firstOrNull { it.isScrollable && (!inSettingsIndex || it.isVisibleToUser) }?.let { scrollable ->
                 if (!scrollable.performAction(scrollAction)) {
                     scrollAction = if (scrollAction == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) {
                         AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
@@ -611,7 +612,8 @@ class CustomizationE2eTest {
             }
             SystemClock.sleep(POLL_MS)
         }
-        throw AssertionError("操作項目がありません: $text\n" + automation.windows.joinToString { window ->
+        val activeWindow = if (inSettingsIndex) "\n${activeSettingsWindowSummary()}" else ""
+        throw AssertionError("操作項目がありません: $text$activeWindow\n" + automation.windows.joinToString { window ->
             "package=${window.root?.packageName}, nodes=${descendants(window.root).map { node ->
                 "${node.viewIdResourceName}:${node.text}:${node.isScrollable}"
             }}"
@@ -626,11 +628,30 @@ class CustomizationE2eTest {
         assertTrue("確認操作を選べません: $text", clickNodeOrParent(node))
     }
 
-    private fun awaitAppText(text: String, includeActiveWindow: Boolean = false) {
-        awaitNode("画面表示が更新されません: $text", includeActiveWindow) { root ->
+    private fun awaitAppText(text: String) {
+        awaitNode("画面表示が更新されません: $text") { root ->
             root.takeIf(::isApp)?.findAccessibilityNodeInfosByText(text)
                 ?.firstOrNull { it.text?.toString() == text }
         }
+    }
+
+    private fun awaitSettingsTitle(title: String) {
+        awaitNode("設定画面が表示されません: $title", includeActiveWindow = true) { root ->
+            findSettingsTitle(root, title)
+        }
+    }
+
+    private fun findSettingsTitle(root: AccessibilityNodeInfo, title: String): AccessibilityNodeInfo? =
+        settingsToolbar(root)?.findAccessibilityNodeInfosByText(title)
+            ?.firstOrNull { it.isVisibleToUser && it.text?.toString() == title }
+
+    private fun settingsToolbar(root: AccessibilityNodeInfo): AccessibilityNodeInfo? =
+        root.takeIf(::isApp)?.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/settings_top_bar")?.firstOrNull()
+
+    private fun activeSettingsWindowSummary(): String {
+        val root = automation.rootInActiveWindow
+        val toolbar = descendants(root?.let(::settingsToolbar)).mapNotNull { it.text }
+        return "active package=${root?.packageName}, toolbar=$toolbar"
     }
 
     private fun enableStatusDisplay() {
@@ -776,17 +797,21 @@ class CustomizationE2eTest {
     ): AccessibilityNodeInfo {
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline) {
-            automation.windows.asSequence().mapNotNull { it.root }.firstNotNullOfOrNull(find)?.let { return it }
-            if (includeActiveWindow) {
-                automation.rootInActiveWindow?.takeIf(::isApp)?.let(find)?.let { return it }
-            }
+            accessibilityRoots(includeActiveWindow).firstNotNullOfOrNull(find)?.let { return it }
             SystemClock.sleep(POLL_MS)
         }
-        throw AssertionError(message + "\\n" + automation.windows.joinToString { window ->
+        val activeWindow = if (includeActiveWindow) "\n${activeSettingsWindowSummary()}" else ""
+        throw AssertionError("$message$activeWindow\n" + automation.windows.joinToString { window ->
             "package=${window.root?.packageName}, nodes=${descendants(window.root).map { node ->
                 "${node.viewIdResourceName}:${node.text}:${node.contentDescription}"
             }.take(100)}"
         })
+    }
+
+    private fun accessibilityRoots(includeActiveWindow: Boolean): Sequence<AccessibilityNodeInfo> = sequence {
+        yieldAll(automation.windows.asSequence().mapNotNull { it.root })
+        // 保存後にウィンドウ一覧から設定画面を取得できない場合があります。
+        if (includeActiveWindow) automation.rootInActiveWindow?.takeIf(::isApp)?.let { yield(it) }
     }
 
     private fun clickNodeOrParent(node: AccessibilityNodeInfo): Boolean {
@@ -821,6 +846,7 @@ class CustomizationE2eTest {
     private companion object {
         const val SKK_PACKAGE = "se.haya.skk"
         const val SKK_IME = "$SKK_PACKAGE/.SkkInputMethodService"
+        const val SETTINGS_INDEX_TITLE = "設定"
         const val UI_TIMEOUT_MS = 10_000L
         const val POLL_MS = 25L
     }
