@@ -123,8 +123,7 @@ class CustomizationE2eTest {
 
     private fun selectTestAppMode(label: String) {
         openSettings()
-        clickAppText("アプリごとの編集キー", inSettingsIndex = true)
-        awaitAppText("アプリ別 Emacs 編集")
+        openCustomizationPage("アプリごとの編集キー", "アプリ別 Emacs 編集")
         // 旧パッケージの同名アプリが共存しても、対象の ID で絞り込みます。
         val search = awaitNode("アプリ検索欄がありません") { root ->
             root.takeIf(::isApp)?.findAccessibilityNodeInfosByViewId("android:id/search_src_text")
@@ -492,8 +491,8 @@ class CustomizationE2eTest {
         awaitSettingsTitle(SETTINGS_INDEX_TITLE)
     }
 
-    private fun openCustomizationPage(title: String) {
-        clickAppText(title, inSettingsIndex = true)
+    private fun openCustomizationPage(label: String, title: String = label) {
+        clickAppText(label, destinationTitle = title)
         awaitSettingsTitle(title)
     }
 
@@ -585,10 +584,20 @@ class CustomizationE2eTest {
             it.isCheckable && switchLabelMatches(it, title) }
     }
 
-    private fun clickAppText(text: String, inSettingsIndex: Boolean = false) {
+    private fun clickAppText(text: String, destinationTitle: String? = null) {
+        val inSettingsIndex = destinationTitle != null
+        val device = if (inSettingsIndex) UiDevice.getInstance(instrumentation) else null
+        var rejectedClicks = 0
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
         var scrollAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
         while (SystemClock.uptimeMillis() < deadline) {
+            if (device != null) {
+                device.waitForIdle((deadline - SystemClock.uptimeMillis()).coerceAtLeast(1L))
+                if (SystemClock.uptimeMillis() >= deadline) break
+            }
+            if (rejectedClicks > 0 && destinationTitle != null && accessibilityRoots(true).any {
+                findSettingsTitle(it, destinationTitle) != null
+            }) return
             val app = accessibilityRoots(includeActiveWindow = inSettingsIndex).firstOrNull {
                 isApp(it) && (!inSettingsIndex || findSettingsTitle(it, SETTINGS_INDEX_TITLE) != null)
             }
@@ -597,8 +606,10 @@ class CustomizationE2eTest {
                 it.isEnabled && it.text?.toString() == text && (!inSettingsIndex || it.isVisibleToUser)
             }
             if (node != null) {
-                assertTrue("操作項目を選べません: $text", clickNodeOrParent(node))
-                return
+                if (clickNodeOrParent(node)) return
+                if (!inSettingsIndex) throw AssertionError("操作項目を選べません: $text")
+                rejectedClicks++
+                continue
             }
             nodes.firstOrNull { it.isScrollable && (!inSettingsIndex || it.isVisibleToUser) }?.let { scrollable ->
                 if (!scrollable.performAction(scrollAction)) {
@@ -613,7 +624,8 @@ class CustomizationE2eTest {
             SystemClock.sleep(POLL_MS)
         }
         val activeWindow = if (inSettingsIndex) "\n${activeSettingsWindowSummary()}" else ""
-        throw AssertionError("操作項目がありません: $text$activeWindow\n" + automation.windows.joinToString { window ->
+        val failure = if (rejectedClicks > 0) "操作項目のクリックが拒否されました（${rejectedClicks}回）" else "操作項目がありません"
+        throw AssertionError("$failure: $text$activeWindow\n" + automation.windows.joinToString { window ->
             "package=${window.root?.packageName}, nodes=${descendants(window.root).map { node ->
                 "${node.viewIdResourceName}:${node.text}:${node.isScrollable}"
             }}"
