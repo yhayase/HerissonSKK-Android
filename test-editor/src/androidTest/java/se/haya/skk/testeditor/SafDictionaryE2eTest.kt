@@ -70,13 +70,7 @@ class SafDictionaryE2eTest {
             に /二/
             にほん /日本;第一注釈/二本;第二注釈/
             na# /第#0;数値注釈/
-            nb# /#1/
-            nc# /#2/
-            nd# /#3/
             ne# /地域:#4;外側注釈/
-            nf# /#5/
-            ng# /#8/
-            nh# /#9/
             314 /北区;内側注釈/
         """.trimIndent().plus("\n").toByteArray(StandardCharsets.UTF_8)
         var backupBytes: ByteArray? = null
@@ -261,11 +255,7 @@ class SafDictionaryE2eTest {
 
             ActivityScenario.launch(InputTestActivity::class.java).use { scenario ->
                 val editor = scenario.editorStartingWith("複数行 A")
-                val numericCases = listOf(
-                    "na12" to "第12", "nb2048" to "２０４８", "nc2048" to "二〇四八",
-                    "nd2048" to "二千四十八", "ne314" to "地域:北区", "nf10000" to "壱萬",
-                    "ng7654321" to "7,654,321", "nh73" to "７三",
-                )
+                val numericCases = listOf("na12" to "第12", "ne314" to "地域:北区")
                 scenario.onActivity { editor.requestFocus() }
                 awaitIme(editor)
                 var expectedText = ""

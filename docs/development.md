@@ -27,9 +27,17 @@ python3 scripts/test-emulator.py --serial emulator-5554
 
 ## Pull Request の CI
 
-`main` 宛ての PR では `Android CI` がマージ予定のコミットを検証します。`verify-local.py` のビルド・単体試験・Lint が成功すると、そのビルドの APK を使い捨ての API 30 エミュレーターへ導入します。物理キー経由の入力・Unicode、入力設定・候補・タッチ・テンキー・登録画面、240 dp 幅・文字倍率 1.3 の表示、辞書と SAF、完全バックアップの復元とプロバイダー障害を検証します。エミュレーターではホスト側の仮想キーボードデバイスを使います。
+`main` 宛ての PR では、マージ予定のコミットで依存関係を準備し、アプリと試験用エディターの debug APK と instrumentation APK を 1 回の準備ジョブでビルドします。準備後にホスト検証とエミュレーターでの端末試験を並行実行します。必須チェックの `Android CI` は準備とホスト検証の成功を条件とし、端末試験の完了を待ちません。準備またはホスト検証が失敗・取消・スキップの場合は成功しません。端末試験は引き続き実行し、その成否と検証記録を残します。端末試験の成功を必須条件から一時的に外しており、Issue #14 への対応で元に戻します。
 
-失敗時は Actions の `android-ci-…` 成果物を開き、`build/reports/android-ci/` の PR 先端 SHA、検証対象 SHA、端末の API、試験ごとの JSON・ログを確認します。`running` のままの JSON は、その試験の途中で実行が中断したことを示します。端末試験中の instrumentation 出力と logcat、各モジュールの詳細レポートも収録します。ログの保持期間は 7 日です。手元で同じ端末試験を実行する場合は、上記の `verify-local.py` を実行してから、使い捨て API 30 端末を指定して `python3 scripts/test-ci-emulator.py --serial emulator-5554` を実行します。
+準備ジョブは、同じ PR の Gradle の外部依存と Robolectric の JAR をキャッシュから復元します。キャッシュがない場合や一部不足している場合は、必要な依存関係を取得します。Gradle Wrapper は準備ジョブごとに公式配布元から取得した ZIP を固定の SHA-256 で検証し、展開した配布物を同じ実行のホスト検証へ渡します。CI では Maven Central の依存を Google Cloud の公開ミラーからのみ取得し、Android Gradle Plugin や AndroidX などの依存には Google Maven を使います。Robolectric の API 26・30・35 用 JAR は、キャッシュから復元した場合もサイズと固定の SHA-256 を検証します。依存バージョンを変更するときは、Gradle の検証メタデータ `gradle/verification-metadata.xml` と、Robolectric に該当する場合は `scripts/prepare-ci-robolectric.py` の JAR 情報を確認して更新します。
+
+準備ジョブから受け取ったアーカイブは、展開前に検証対象 SHA とアーカイブの SHA-256 を照合します。ホスト検証は準備済みの Gradle 依存と Robolectric JAR で `verify-local.py` を `--offline` で実行し、準備済みの debug APK を検査します。release・benchmark APK と release AAB はホスト検証でビルドします。端末試験は受け取った 4 つの APK を使い捨ての API 30 エミュレーターに導入します。端末試験ジョブで必要な Android SDK とシステムイメージは別途準備します。
+
+端末試験ではホスト側の仮想キーボードデバイスを使い、物理キー経由の入力・Unicode、入力設定・候補・タッチ・テンキー・登録画面、240 dp 幅・文字倍率 1.3 の表示、辞書と SAF、完全バックアップの復元とプロバイダー障害を検証します。
+
+Actions の `android-prepare-…` 成果物には依存関係の準備と端末試験用 APK のビルドログ、`android-host-verification-…` にはホスト検証の結果と各モジュールのレポート、`android-ci-…` には端末の API、試験ごとの JSON・ログ、instrumentation 出力、logcat、各モジュールの端末試験レポートが含まれます。`running` のままの JSON は、その試験の途中で実行が中断したことを示します。検証記録には PR 先端 SHA と検証対象 SHA を収録します。記録と受け渡し用の成果物はどちらも 7 日間保持します。受け渡し用の成果物が失効した場合は、準備を含む全ジョブを再実行します。
+
+手元では `python3 scripts/verify-local.py` で通常の依存取得先を使い、デバッグ用の 4 つの APK もビルドします。その後、使い捨ての API 30 端末を指定して `python3 scripts/test-ci-emulator.py --serial emulator-5554` を実行します。
 
 ## 変更と検証
 

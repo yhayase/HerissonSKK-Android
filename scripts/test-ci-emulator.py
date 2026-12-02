@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PR 検証用の使い捨て API 30 エミュレーターで必須の端末試験を順に実行します。"""
+"""PR 検証用の使い捨て API 30 エミュレーターで端末試験を順に実行します。"""
 import argparse
 import json
 import os

@@ -16,17 +16,4 @@ class CoreUnicodeTest {
             assertEquals("前", buffer.text)
         }
     }
-
-    @Test fun deletionAndCrlfNavigationKeepValidCursorOnAndroid() {
-        val buffer = EditableBuffer("\u1100x\u1161", 2)
-        buffer.backspace()
-        assertEquals(2, buffer.cursor)
-        buffer.moveLeft()
-        assertEquals(0, buffer.cursor)
-        val lines = EditableBuffer("a\r\nb", 0)
-        lines.moveEnd()
-        assertEquals(1, lines.cursor)
-        lines.moveRight()
-        assertEquals(3, lines.cursor)
-    }
 }

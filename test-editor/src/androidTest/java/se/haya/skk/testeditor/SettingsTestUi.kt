@@ -1,5 +1,6 @@
 package se.haya.skk.testeditor
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Instrumentation
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
@@ -10,6 +11,13 @@ import androidx.test.uiautomator.UiSelector
 /** 公開設定画面から文字キーを有効にし、保存の完了を待ちます。 */
 internal fun enableTouchKeysThroughSettings(instrumentation: Instrumentation) {
     val device = UiDevice.getInstance(instrumentation)
+    val automation = instrumentation.uiAutomation
+    val serviceInfo = automation.serviceInfo
+    val flags = serviceInfo.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+    if (serviceInfo.flags != flags) {
+        serviceInfo.flags = flags
+        automation.serviceInfo = serviceInfo
+    }
     device.executeShellCommand("am start -W -a android.intent.action.VIEW -f 0x14000000 -n se.haya.skk/.SettingsActivity")
     device.waitForIdle()
     val page = "画面キーボードとモード表示"
@@ -21,7 +29,7 @@ internal fun enableTouchKeysThroughSettings(instrumentation: Instrumentation) {
         for (i in 0 until node.childCount) node.getChild(i)?.let { addAll(descendants(it)) }
     }
     fun switch(): AccessibilityNodeInfo? {
-        val roots = instrumentation.uiAutomation.windows.mapNotNull { it.root }
+        val roots = automation.windows.mapNotNull { it.root }
             .filter { it.packageName?.toString() == "se.haya.skk" }
         for (root in roots) {
             var node = root.findAccessibilityNodeInfosByText(label).firstOrNull { it.text?.toString() == label }
@@ -46,7 +54,7 @@ internal fun enableTouchKeysThroughSettings(instrumentation: Instrumentation) {
     }
     check(device.findObject(UiSelector().text("保存").className("android.widget.Button")).click())
     await("文字キー設定の保存が完了しません") {
-        instrumentation.uiAutomation.windows.mapNotNull { it.root }.any {
+        automation.windows.mapNotNull { it.root }.any {
             it.packageName?.toString() == "se.haya.skk" &&
                 it.findAccessibilityNodeInfosByText("設定").any { node -> node.text?.toString() == "設定" }
         }

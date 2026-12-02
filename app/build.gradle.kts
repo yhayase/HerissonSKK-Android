@@ -8,6 +8,13 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     providers.gradleProperty("robolectric.enabledSdks").orNull?.let {
         systemProperty("robolectric.enabledSdks", it)
     }
+    providers.environmentVariable("SKK_CI_ROBOLECTRIC_DIR").orNull?.let {
+        val dependencyDir = File(it)
+        require(dependencyDir.isAbsolute && dependencyDir.isDirectory) {
+            "SKK_CI_ROBOLECTRIC_DIR に既存のディレクトリの絶対パスを指定してください: $it"
+        }
+        systemProperty("robolectric.dependency.dir", dependencyDir.absolutePath)
+    }
 }
 
 android {

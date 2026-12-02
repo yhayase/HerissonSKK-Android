@@ -196,14 +196,6 @@ class CandidateDisplayE2eTest {
             }
             assertEquals("前ページで同じ候補境界を復元しません", firstPageWords,
                 restoredPage.rows.map { it.word })
-            // アクセシビリティ通知の後に描画が反映されるため、撮影前にフレームを待ちます。
-            instrumentation.waitForIdleSync()
-            SystemClock.sleep(600)
-            automation.takeScreenshot()?.let { screenshot ->
-                java.io.File(instrumentation.targetContext.getExternalFilesDir(null), "candidate-menu-api35.png")
-                    .outputStream().use { screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
-                screenshot.recycle()
-            }
             val seen = mutableSetOf<String>()
             var page = restoredPage
             var lastHead = initialHead

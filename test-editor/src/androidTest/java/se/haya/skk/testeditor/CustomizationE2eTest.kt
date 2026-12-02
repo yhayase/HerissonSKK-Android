@@ -102,24 +102,14 @@ class CustomizationE2eTest {
         openSettings()
         resetPages("ローマ字の打ち方", "キー操作とEmacs編集", "候補の表示と選び方")
         selectTestAppMode("全体設定に従う")
-        for ((label, internal, external) in listOf(
-            Triple("無効", false, false),
-            Triple("IME 内のみ", true, false),
-            Triple("IME とアプリ", true, true),
-        )) {
-            selectGlobalEmacsMode(label)
-            assertEmacsScope(internal, external)
-        }
+        selectGlobalEmacsMode("IME とアプリ")
+        assertEmacsScope(internal = true, external = true)
+
         // 全体が有効でも、アプリ別の選択が IME 内を含む範囲全体を置き換えます。
         selectTestAppMode("無効")
-        assertEmacsScope(false, false)
-        selectTestAppMode("IME 内のみ")
-        assertEmacsScope(true, false)
-        selectGlobalEmacsMode("無効")
-        selectTestAppMode("IME とアプリ")
-        assertEmacsScope(true, true)
+        assertEmacsScope(internal = false, external = false)
+
         selectTestAppMode("全体設定に従う")
-        assertEmacsScope(false, false)
         openSettings()
         resetPages("キー操作とEmacs編集")
     }

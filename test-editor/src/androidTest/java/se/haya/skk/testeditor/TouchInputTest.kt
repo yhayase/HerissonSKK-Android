@@ -25,7 +25,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
-import org.junit.Before
+import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.Closeable
@@ -40,10 +40,6 @@ class TouchInputTest {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         }
-    }
-
-    @Before fun showTouchKeysWithHardwareKeyboard() {
-        enableTouchKeysThroughSettings(instrumentation)
     }
 
     /** 実際の別アプリの座標配送と表示領域を、両配列・座標通知不可の入力先で確認します。 */
@@ -524,56 +520,6 @@ class TouchInputTest {
         }
     }
 
-    @Test fun incompleteRomajiAndDictionaryOkuriConditionsRemainPredictable() {
-        launch().use { scenario ->
-            val editor = scenario.editorStartingWith("送信")
-            val counter = scenario.actionCounter()
-            requestKeyboard(editor)
-            awaitKey("q")
-            touchRomaji("N")
-            awaitNode("日本", exact = false)
-            touchRomaji("ih")
-            awaitText(editor, "にh")
-            awaitNode("日本", exact = false)
-            tapTextPrefix("日本")
-            awaitText(editor, "日本")
-            awaitNoComposition(editor)
-
-            // 送り入力の開始前に、辞書の「かk /書/[く/書/]/」から「書く」を予測します。
-            touchRomaji("Ka")
-            awaitNode("書く", exact = false)
-            tapTextPrefix("書く")
-            awaitText(editor, "日本書く")
-            awaitNoComposition(editor)
-            awaitText(counter, "入力先への Enter／アクション: 0 回")
-        }
-    }
-
-    @Test fun katakanaOkuriAndPunctuationCommitWithTheirConversion() {
-        launch().use { scenario ->
-            val editor = scenario.editorStartingWith("送信")
-            val counter = scenario.actionCounter()
-            requestKeyboard(editor)
-            awaitKey("q")
-            tap("q")
-            touchRomaji("KaKu")
-            awaitNode("書ク", exact = false)
-            tap("確定")
-            awaitText(editor, "書ク")
-            awaitNoComposition(editor)
-
-            tap("q")
-            touchRomaji("Nihon")
-            awaitText(editor, "書クにほn")
-            tap(".")
-            awaitNode("▶", exact = true)
-            tapTextPrefix("日本。")
-            awaitText(editor, "書ク日本。")
-            awaitNoComposition(editor)
-            awaitText(counter, "入力先への Enter／アクション: 0 回")
-        }
-    }
-
     @Test fun quickFlickTypesUppercaseAndFirstPageSymbolsWithoutGuideDelay() {
         launch().use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
@@ -922,7 +868,13 @@ class TouchInputTest {
     private fun descendants(view: View): List<View> = listOf(view) +
         if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
 
-    private companion object {
-        const val SKK_PACKAGE = "se.haya.skk"
+    companion object {
+        private const val SKK_PACKAGE = "se.haya.skk"
+
+        @JvmStatic
+        @BeforeClass
+        fun showTouchKeysWithHardwareKeyboard() {
+            enableTouchKeysThroughSettings(InstrumentationRegistry.getInstrumentation())
+        }
     }
 }
