@@ -22,11 +22,15 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.UiScrollable
+import androidx.test.uiautomator.UiSelector
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+
+private typealias SettingsAction = (String, (AccessibilityNodeInfo) -> AccessibilityNodeInfo?) -> Unit
 
 /** 狭い画面と大きい文字で、候補領域の寸法と全文表示のキー配送を確認します。 */
 @RunWith(AndroidJUnit4::class)
@@ -301,44 +305,44 @@ class CandidateDisplayE2eTest {
     }
 
     @Test fun keyboardOnlyCustomizationNavigationSaveDiscardAndReset() {
-        openCandidateSettingsWithKeyboard()
+        openCandidateSettings(::focusAndPressEnter)
 
         // 既存の有効なカスタム割当てが候補ラベルと競合しないよう、退避済み設定から
         // 試験用の標準値へ物理キーだけで移してから変更・保存を確認します。
-        resetCustomizationWithKeyboard()
-        openCandidateSettingsWithKeyboard()
+        resetCustomization(::focusAndPressEnter)
+        openCandidateSettings(::focusAndPressEnter)
 
         val original = selectedCandidateLabels()
         assertEquals("標準候補ラベルを読み取れません", "asdfjkl", original)
         val replacement = if (original == "asdfjkl") "1234567" else "asdfjkl"
         setCandidateLabelsWithKeyboard(replacement)
-        saveCustomizationWithKeyboard()
+        saveCustomization(::focusAndPressEnter)
 
         // 保存した値を別画面で読み直し、次の未保存変更が破棄されることを確認します。
-        openCandidateSettingsWithKeyboard()
+        openCandidateSettings(::focusAndPressEnter)
         assertEquals("保存した候補ラベルを再読込できません", replacement, selectedCandidateLabels())
         setCandidateLabelsWithKeyboard(original)
         settingsKey(KeyEvent.KEYCODE_BACK)
-        pressSettingsDialogButton("変更を保存しますか？", "破棄")
+        pressSettingsDialogButton(::focusAndPressEnter, "変更を保存しますか？", "破棄")
         awaitSettingsPage("設定")
 
-        openCandidateSettingsWithKeyboard()
+        openCandidateSettings(::focusAndPressEnter)
         assertEquals("破棄した値が保存されてしまいました", replacement, selectedCandidateLabels())
-        resetCustomizationWithKeyboard()
-        openCandidateSettingsWithKeyboard()
+        resetCustomization(::focusAndPressEnter)
+        openCandidateSettings(::focusAndPressEnter)
         assertEquals("標準候補ラベルへ戻りません", "asdfjkl", selectedCandidateLabels())
     }
 
     private fun configurePhysicalCandidateDefaults() {
-        openCandidateSettingsWithKeyboard()
-        resetCustomizationWithKeyboard()
+        openCandidateSettings(::clickSettingsRow)
+        resetCustomization(::clickSettingsControl)
         enableStatusDisplay()
     }
 
-    private fun resetCustomizationWithKeyboard() {
-        focusAndPressEnter("標準に戻す") { root -> settingsView(root, "settings_defaults") }
+    private fun resetCustomization(activate: SettingsAction) {
+        activate("標準に戻す") { root -> settingsView(root, "settings_defaults") }
         pressSettingsDialogButton(
-            "標準に戻しますか？", "標準に戻す",
+            activate, "標準に戻しますか？", "標準に戻す",
             "この画面の設定を標準値に戻します。保存するまでは反映されません。",
         )
         awaitSettingsNode("標準値が下書きに反映されません") { root ->
@@ -346,29 +350,29 @@ class CandidateDisplayE2eTest {
                 it.isVisibleToUser && it.text?.toString() == "標準値を表示しています。保存すると反映します。"
             }
         }
-        saveCustomizationWithKeyboard()
+        saveCustomization(activate)
     }
 
-    private fun saveCustomizationWithKeyboard() {
-        focusAndPressEnter("保存") { root -> settingsView(root, "settings_save") }
+    private fun saveCustomization(activate: SettingsAction) {
+        activate("保存") { root -> settingsView(root, "settings_save") }
         awaitSettingsPage("設定")
     }
 
-    private fun pressSettingsDialogButton(title: String, label: String, message: String? = null) {
+    private fun pressSettingsDialogButton(activate: SettingsAction, title: String, label: String, message: String? = null) {
         val target = { root: AccessibilityNodeInfo ->
             root.takeIf { visibleText(it, title) != null && (message == null || visibleText(it, message) != null) }
                 ?.let { visibleText(it, label) }
                 ?.takeIf { it.className?.toString() == "android.widget.Button" }
         }
         awaitSettingsNode("確認画面の操作がありません: $title / $label", target)
-        focusAndPressEnter("$title / $label", target)
+        activate("$title / $label", target)
     }
 
-    private fun openCandidateSettingsWithKeyboard() {
-        // 保存・破棄後の戻り先は別途確認し、次のキー操作は設定の起動完了後に始めます。
+    private fun openCandidateSettings(activate: SettingsAction) {
+        // 保存・破棄後の戻り先は別途確認し、次の操作は設定の起動完了後に始めます。
         openSettings()
         val title = "候補の表示と選び方"
-        focusAndPressEnter(title) { root -> preferenceRow(root, title) }
+        activate(title) { root -> preferenceRow(root, title) }
         awaitSettingsPage(title, editable = true)
     }
 
@@ -505,20 +509,35 @@ class CandidateDisplayE2eTest {
         }
     }
 
+    private fun clickSettingsRow(title: String, target: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?) {
+        val label = UiSelector().packageName(SKK_PACKAGE).text(title)
+        if (activeSettingsRoot()?.let(target)?.isVisibleToUser != true) {
+            val list = UiScrollable(UiSelector().packageName(SKK_PACKAGE).scrollable(true))
+            assertTrue("設定一覧に項目がありません: $title", list.scrollIntoView(label))
+        }
+        clickSettingsControl(title, target)
+    }
+
+    private fun clickSettingsControl(description: String, target: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?) {
+        val control = awaitSettingsNode("操作できる項目がありません: $description") { root ->
+            target(root)?.takeIf { it.isVisibleToUser && it.isEnabled }
+        }
+        assertTrue("設定項目を押せません: $description", clickNodeOrParent(control))
+    }
+
     private fun enableStatusDisplay() {
         openSettings()
         val title = "画面キーボードとモード表示"
-        focusAndPressEnter(title) { root -> preferenceRow(root, title) }
+        clickSettingsRow(title) { root -> preferenceRow(root, title) }
         awaitSettingsPage(title, editable = true)
         val control = awaitSettingsNode("状態表示の設定がありません") { root ->
-            findPreferenceSwitch(root, "入力モードを表示する")
+            findPreferenceSwitch(root, "入力モードを表示する")?.takeIf { it.isVisibleToUser && it.isEnabled }
         }
         if (!control.isChecked) assertTrue("状態表示を有効にできません", clickNodeOrParent(control))
-        val save = awaitSettingsNode("表示設定の保存操作がありません") { root ->
-            settingsView(root, "settings_save")
+        awaitSettingsNode("状態表示が有効になりません") { root ->
+            findPreferenceSwitch(root, "入力モードを表示する")?.takeIf { it.isChecked }
         }
-        assertTrue("表示設定を保存できません", clickNodeOrParent(save))
-        awaitSettingsPage("設定")
+        saveCustomization(::clickSettingsControl)
     }
 
     private fun findPreferenceSwitch(root: AccessibilityNodeInfo, title: String): AccessibilityNodeInfo? {
