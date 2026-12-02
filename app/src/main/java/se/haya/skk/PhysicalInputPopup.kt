@@ -9,8 +9,10 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.View
+import android.view.ViewParent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.CursorAnchorInfo
 import android.widget.TextView
 import androidx.core.view.OneShotPreDrawListener
@@ -107,7 +109,7 @@ internal class PhysicalInputPopup(
         if (refreshMenuOnMove && previous != null && previous != box && attached[content] == box &&
             previous.width() == box.width() && previous.height() == box.height()) {
             // Android 11 では移動後に古い座標が届くことがあります。最初の描画後に同じ窓の配置を一度更新します。
-            val root = content.parent
+            val root = content.parent ?: return
             afterNextContentLayout {
                 val task = Runnable {
                     positionRefreshTask = null
@@ -115,8 +117,7 @@ internal class PhysicalInputPopup(
                     windows.updateViewLayout(content, content.layoutParams)
                     afterNextContentLayout {
                         if (content.parent === root && attached[content] == box) {
-                            // 読み上げ側にも移動後の窓の領域を通知します。
-                            content.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+                            notifyContentPositionChanged(root)
                         }
                     }
                 }
@@ -124,6 +125,21 @@ internal class PhysicalInputPopup(
                 handler.post(task)
             }
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun notifyContentPositionChanged(root: ViewParent) {
+        if (!content.isAttachedToWindow || !content.isShown ||
+            !content.context.getSystemService(AccessibilityManager::class.java).isEnabled) return
+
+        // 子ビューの候補や注釈を取り込まず、移動後の窓を読み上げ側へ通知します。
+        val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
+            setSource(content)
+            className = content.accessibilityClassName
+            packageName = content.context.packageName
+            isEnabled = content.isEnabled
+        }
+        if (!root.requestSendAccessibilityEvent(content, event)) event.recycle()
     }
 
     private fun cancelPositionRefresh() {
