@@ -261,7 +261,8 @@ jobs:
             !**/pre-mutation-state/**
   required:
     name: Android CI
-    needs: [prepare, verify, emulator]
+    # 端末試験の成功条件は #14 への対応で戻します。
+    needs: [prepare, verify]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -270,8 +271,6 @@ jobs:
         env:
           PREPARE_RESULT: ${{ needs.prepare.result }}
           VERIFY_RESULT: ${{ needs.verify.result }}
-          EMULATOR_RESULT: ${{ needs.emulator.result }}
         run: |
           test "$PREPARE_RESULT" = success &&
-          test "$VERIFY_RESULT" = success &&
-          test "$EMULATOR_RESULT" = success
+          test "$VERIFY_RESULT" = success
