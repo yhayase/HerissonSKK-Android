@@ -11,6 +11,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.Switch
@@ -166,8 +167,15 @@ class CustomizationE2eTest {
     }
 
     private fun chooseDialogItem(label: String) {
-        val option = awaitNode("選択肢がありません: $label") { root ->
-            descendants(root).firstOrNull { it.text?.toString() == label && it.isEnabled }
+        val option = awaitNode("選択ダイアログに項目がありません: $label") { root ->
+            // 現在値の要約にも同じ文字列があるため、ダイアログ内の選択肢に限定します。
+            val list = descendants(root).firstOrNull {
+                it.className?.toString() == "android.widget.ListView" && it.isVisibleToUser
+            } ?: return@awaitNode null
+            descendants(list).firstOrNull {
+                it.className?.toString() == "android.widget.CheckedTextView" &&
+                    it.text?.toString() == label && it.isEnabled && it.isVisibleToUser
+            }
         }
         assertTrue("選択肢を選べません: $label", clickNodeOrParent(option))
     }
@@ -506,17 +514,7 @@ class CustomizationE2eTest {
 
     private fun choosePreference(title: String, choice: String) {
         tapPreference(title)
-        val option = awaitNode("選択ダイアログに項目がありません: $choice") { root ->
-            // 現在値の要約にも同じ文字列があるため、開いたダイアログのリストに限定します。
-            if (!isApp(root)) return@awaitNode null
-            val list = descendants(root).firstOrNull {
-                it.className?.toString() == "android.widget.ListView" && it.isVisibleToUser
-            } ?: return@awaitNode null
-            descendants(list).firstOrNull { node ->
-                node.text?.toString() == choice && node.isEnabled && node.isVisibleToUser
-            }
-        }
-        assertTrue("選択肢を選べません: $choice", clickNodeOrParent(option))
+        chooseDialogItem(choice)
     }
 
     private fun saveCurrentPage() {
@@ -635,7 +633,7 @@ class CustomizationE2eTest {
             SystemClock.sleep(POLL_MS)
         }
         throw AssertionError("設定項目を表示できません: $settingsPage / $title, 表示中=$visibleTitles, " +
-            activeSettingsWindowSummary())
+            settingsWindowSummary())
     }
 
     private fun clickPageButton(id: String, text: String) {
@@ -649,7 +647,7 @@ class CustomizationE2eTest {
     private fun clickDialogPositive(text: String) {
         val node = awaitNode("確認操作がありません: $text") { root ->
             root.takeIf(::isApp)?.findAccessibilityNodeInfosByViewId("android:id/button1")
-                ?.firstOrNull { it.text?.toString() == text && it.isEnabled }
+                ?.firstOrNull { it.text?.toString() == text && it.isEnabled && it.isVisibleToUser }
         }
         assertTrue("確認操作を選べません: $text", clickNodeOrParent(node))
     }
@@ -657,12 +655,12 @@ class CustomizationE2eTest {
     private fun awaitAppText(text: String) {
         awaitNode("画面表示が更新されません: $text") { root ->
             root.takeIf(::isApp)?.findAccessibilityNodeInfosByText(text)
-                ?.firstOrNull { it.text?.toString() == text }
+                ?.firstOrNull { it.isVisibleToUser && it.text?.toString() == text }
         }
     }
 
     private fun awaitSettingsTitle(title: String) {
-        awaitNode("設定画面が表示されません: $title", includeActiveWindow = true) { root ->
+        awaitNode("設定画面が表示されません: $title") { root ->
             findSettingsTitle(root, title)
         }
         settingsPage = title
@@ -675,10 +673,19 @@ class CustomizationE2eTest {
     private fun settingsToolbar(root: AccessibilityNodeInfo): AccessibilityNodeInfo? =
         root.takeIf(::isApp)?.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/settings_top_bar")?.firstOrNull()
 
-    private fun activeSettingsWindowSummary(): String {
-        val root = automation.rootInActiveWindow
-        val toolbar = descendants(root?.let(::settingsToolbar)).mapNotNull { it.text }
-        return "active package=${root?.packageName}, toolbar=$toolbar"
+    private fun settingsWindowSummary(): String {
+        fun summary(root: AccessibilityNodeInfo?): String {
+            val views = root?.takeIf(::isApp)?.let(::descendants).orEmpty().asSequence()
+                .filter { it.isVisibleToUser && (it.text != null || it.contentDescription != null) }
+                .take(30).map { "${it.viewIdResourceName}:${it.text ?: it.contentDescription}" }.toList()
+            return "id=${root?.windowId}, package=${root?.packageName}, views=$views"
+        }
+        val active = summary(automation.rootInActiveWindow)
+        val listed = automation.windows.joinToString { window ->
+            "id=${window.id}, type=${window.type}, active=${window.isActive}, focused=${window.isFocused}, " +
+                summary(window.root)
+        }
+        return "serviceFlags=${automation.serviceInfo.flags}, active=[$active], listed=[$listed]"
     }
 
     private fun enableStatusDisplay() {
@@ -810,26 +817,26 @@ class CustomizationE2eTest {
 
     private fun awaitNode(
         message: String,
-        includeActiveWindow: Boolean = false,
         find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
     ): AccessibilityNodeInfo {
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline) {
-            accessibilityRoots(includeActiveWindow).firstNotNullOfOrNull(find)?.let { return it }
+            settingsRoots().firstNotNullOfOrNull(find)?.let { return it }
             SystemClock.sleep(POLL_MS)
         }
-        val activeWindow = if (includeActiveWindow) "\n${activeSettingsWindowSummary()}" else ""
-        throw AssertionError("$message$activeWindow\n" + automation.windows.joinToString { window ->
-            "package=${window.root?.packageName}, nodes=${descendants(window.root).map { node ->
-                "${node.viewIdResourceName}:${node.text}:${node.contentDescription}"
-            }.take(100)}"
-        })
+        throw AssertionError("$message\n${settingsWindowSummary()}")
     }
 
-    private fun accessibilityRoots(includeActiveWindow: Boolean): Sequence<AccessibilityNodeInfo> = sequence {
-        yieldAll(automation.windows.asSequence().mapNotNull { it.root })
-        // 保存後にウィンドウ一覧から設定画面を取得できない場合があります。
-        if (includeActiveWindow) automation.rootInActiveWindow?.takeIf(::isApp)?.let { yield(it) }
+    private fun settingsRoots(): Sequence<AccessibilityNodeInfo> = sequence {
+        // ウィンドウ一覧に設定がまだ載っていない遷移中も、現在の画面を先に調べます。
+        val active = automation.rootInActiveWindow?.takeIf { isApp(it) && it.isVisibleToUser }
+        if (active != null) yield(active)
+        // ダイアログの背後に見える Activity を、操作後の画面として扱わないようにします。
+        automation.windows.asSequence()
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isActive || it.isFocused) }
+            .mapNotNull { it.root }
+            .filter { isApp(it) && it.isVisibleToUser && it.windowId != active?.windowId }
+            .firstOrNull()?.let { yield(it) }
     }
 
     private fun clickNodeOrParent(node: AccessibilityNodeInfo): Boolean {
