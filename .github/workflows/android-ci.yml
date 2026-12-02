@@ -45,7 +45,6 @@ jobs:
         with:
           path: |
             ${{ runner.temp }}/skk-gradle/caches/modules-2
-            ${{ runner.temp }}/skk-gradle/wrapper/dists
             ${{ runner.temp }}/skk-robolectric
           key: android-deps-v1-${{ runner.os }}-${{ runner.arch }}-pr-${{ github.event.pull_request.number }}-${{ hashFiles('**/*.gradle.kts', 'gradle.properties', 'gradle/verification-metadata.xml', 'gradle/wrapper/*', 'scripts/prepare-android-ci.gradle', 'scripts/prepare-ci-robolectric.py') }}
           restore-keys: android-deps-v1-${{ runner.os }}-${{ runner.arch }}-pr-${{ github.event.pull_request.number }}-
@@ -54,6 +53,7 @@ jobs:
         shell: bash
         run: |
           python3 scripts/prepare-ci-robolectric.py --directory "$RUNNER_TEMP/skk-robolectric" 2>&1 | tee build/reports/android-ci/robolectric-prepare.log
+          rm -rf -- "${RUNNER_TEMP:?}/skk-gradle/wrapper"
           ./gradlew --info -I scripts/prepare-android-ci.gradle androidCiResolveDependencies 2>&1 | tee build/reports/android-ci/gradle-prepare.log
       - name: 端末試験用の APK をビルド
         timeout-minutes: 35
