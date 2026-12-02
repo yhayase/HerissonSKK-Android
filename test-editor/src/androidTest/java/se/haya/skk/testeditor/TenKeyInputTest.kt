@@ -438,10 +438,43 @@ class TenKeyInputTest {
 
     @Test fun candidateAnnotationPreservesKeyboardAndEditorGeometry() = withEditor { editor, scenario ->
         gesture("た", listOf(1 to 0), hold = true)
+        // ホールドで読み入力に入ったことを、入力先の本文と未確定範囲で待ちます。
+        awaitComposedText(editor, "て")
         gesture("さ", listOf(0 to -1))
         gesture("た", listOf(0 to 1))
-        awaitText(editor, "てすと")
-        key("候補1")
+        awaitComposedText(editor, "てすと")
+        key("候補1", timeoutMessage = {
+            // 最初の補完候補が見つからない場合だけ、合成入力と対象IMEの状態を記録します。
+            val tag = "TenKeyAnnotationProbe"
+            runCatching {
+                instrumentation.runOnMainSync {
+                    android.util.Log.e(tag, "source=fixture textMatches=${editor.text.toString() == "てすと"} " +
+                        "length=${editor.text.length} selection=${editor.selectionStart}:${editor.selectionEnd} " +
+                        "composing=${BaseInputConnection.getComposingSpanStart(editor.text)}:" +
+                        "${BaseInputConnection.getComposingSpanEnd(editor.text)}")
+                }
+            }.onFailure { android.util.Log.e(tag, "source=fixture diagnosticFailure=${it.javaClass.name}") }
+            runCatching {
+                automation.windows.forEach { window ->
+                    val root = window.root
+                    // 対象IMEの識別と候補の可視性だけを記録し、本文は出力しません。
+                    if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
+                        root?.packageName?.toString() == "se.haya.skk") {
+                        android.util.Log.e(tag, "source=accessibility windowId=${window.id} " +
+                            "type=${window.type} root=${root != null}")
+                        if (root?.packageName?.toString() == "se.haya.skk") {
+                            val matches = descendants(root).filter { node ->
+                                node.text?.toString() == "候補1" || node.contentDescription?.toString() == "候補1"
+                            }
+                            android.util.Log.e(tag, "source=exact-candidate windowId=${window.id} " +
+                                "visible=${matches.count { it.isVisibleToUser }} " +
+                                "invisible=${matches.count { !it.isVisibleToUser }}")
+                        }
+                    }
+                }
+            }.onFailure { android.util.Log.e(tag, "source=accessibility diagnosticFailure=${it.javaClass.name}") }
+            "IMEに「候補1」がありません (TenKeyAnnotationProbe参照)"
+        })
         capture("candidate-outlines-completion")
         tap("変換")
         // 補完と変換の両方に「候補1」が表示されるため、変換後の描画を待ちます。
@@ -962,6 +995,23 @@ class TenKeyInputTest {
         return value
     }
     private fun awaitText(editor: EditText, expected: String) = await("本文が一致しません: $expected") { text(editor) == expected }
+    private fun awaitComposedText(editor: EditText, expected: String) {
+        var actual = Triple("", -1, -1)
+        var selection = -1 to -1
+        await("本文と未確定範囲が一致しません", timeoutMessage = {
+            "本文と未確定範囲が一致しません: 本文一致=${actual.first == expected} " +
+                "文字数=${actual.first.length}/${expected.length} 選択範囲=${selection.first}:${selection.second} 未確定範囲=[${actual.second},${actual.third}) 期待=[0,${expected.length})"
+        }) {
+            // 本文と範囲を同じメインスレッド処理で取得し、更新途中の値を混ぜません。
+            instrumentation.runOnMainSync {
+                val editable = editor.text
+                selection = editor.selectionStart to editor.selectionEnd
+                actual = Triple(editable.toString(), BaseInputConnection.getComposingSpanStart(editable),
+                    BaseInputConnection.getComposingSpanEnd(editable))
+            }
+            actual == Triple(expected, 0, expected.length)
+        }
+    }
     private fun composition(editor: EditText, expected: Boolean) = await("未確定範囲が一致しません: $expected") {
         var actual = false
         instrumentation.runOnMainSync { actual = BaseInputConnection.getComposingSpanStart(editor.text) >= 0 }
