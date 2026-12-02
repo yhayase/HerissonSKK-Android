@@ -301,7 +301,6 @@ class CandidateDisplayE2eTest {
     }
 
     @Test fun keyboardOnlyCustomizationNavigationSaveDiscardAndReset() {
-        openSettings()
         openCandidateSettingsWithKeyboard()
 
         // 既存の有効なカスタム割当てが候補ラベルと競合しないよう、退避済み設定から
@@ -331,7 +330,6 @@ class CandidateDisplayE2eTest {
     }
 
     private fun configurePhysicalCandidateDefaults() {
-        openSettings()
         openCandidateSettingsWithKeyboard()
         resetCustomizationWithKeyboard()
         enableStatusDisplay()
@@ -367,6 +365,8 @@ class CandidateDisplayE2eTest {
     }
 
     private fun openCandidateSettingsWithKeyboard() {
+        // 保存・破棄後の戻り先は別途確認し、次のキー操作は設定の起動完了後に始めます。
+        openSettings()
         val title = "候補の表示と選び方"
         focusAndPressEnter(title) { root -> preferenceRow(root, title) }
         awaitSettingsPage(title, editable = true)
