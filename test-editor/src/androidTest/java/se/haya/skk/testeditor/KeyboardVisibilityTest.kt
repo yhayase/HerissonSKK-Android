@@ -55,9 +55,11 @@ class KeyboardVisibilityTest {
             }
             awaitImeHiddenFor()
 
+            awaitEditorFocus(scenario, editor)
             assertTrue("通知ドロワーを開けません", device.openNotification())
-            awaitCondition("通知ドロワーが開きません") { systemUiHasFocus() }
+            awaitCondition("通知ドロワーが開きません") { notificationShadeHasFocus() == true }
             collapseNotificationShade()
+            awaitEditorFocus(scenario, editor)
             awaitImeHiddenFor()
 
             val bounds = Rect()
@@ -191,7 +193,31 @@ class KeyboardVisibilityTest {
     private fun collapseNotificationShade() {
         // Back は入力先へ届く場合があるため、SystemUI 自身にドロワーを閉じさせます。
         shell("cmd statusbar collapse")
-        awaitCondition("通知ドロワーを閉じられません") { !systemUiHasFocus() }
+        awaitCondition("通知ドロワーを閉じられません") { notificationShadeHasFocus() == false }
+    }
+
+    private fun awaitEditorFocus(scenario: ActivityScenario<InputTestActivity>, editor: EditText) =
+        awaitCondition("入力先のフォーカスが戻りません") {
+            var focused = false
+            scenario.onActivity { activity ->
+                focused = activity.hasWindowFocus() && editor.hasWindowFocus() && editor.hasFocus()
+            }
+            focused
+        }
+
+    private fun notificationShadeHasFocus(): Boolean? {
+        // Android 11 の通知窓は読み上げツリーにフォーカスを公開しない場合があります。
+        if (android.os.Build.VERSION.SDK_INT != android.os.Build.VERSION_CODES.R) return systemUiHasFocus()
+        val displayHeader = Regex("""\s*Display: mDisplayId=(\d+)(?:\s.*)?""")
+        val display = shell("dumpsys window displays").lineSequence()
+            .dropWhile { displayHeader.matchEntire(it)?.groupValues?.get(1) != "0" }
+            .drop(1)
+            .takeWhile { displayHeader.matchEntire(it) == null }
+        val focus = display.firstOrNull { it.trimStart().startsWith("mCurrentFocus=") }
+            ?.trim()?.let { Regex("""mCurrentFocus=Window\{[0-9a-fA-F]+ u\d+ ([^{}]+)\}""").matchEntire(it) }
+            ?.groupValues?.get(1)?.takeIf { it.isNotBlank() } ?: return null
+        // null や未解析の値を「閉じた」と見なさず、既知のフォーカス先だけで判定します。
+        return focus == "NotificationShade"
     }
 
     private fun systemUiHasFocus(): Boolean = automation.windows.any { window ->
