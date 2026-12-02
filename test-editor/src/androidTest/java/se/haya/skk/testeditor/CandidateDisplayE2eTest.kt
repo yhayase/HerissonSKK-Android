@@ -256,10 +256,17 @@ class CandidateDisplayE2eTest {
         val parentBounds: Rect,
     )
 
-    private data class MenuPage(val bounds: Rect, val rows: List<MenuRow>) {
-        fun hasFullyVisibleRows(): Boolean = rows.isNotEmpty() && rows.all {
-            it.visible && !it.screenBounds.isEmpty && bounds.contains(it.screenBounds) &&
-                it.screenBounds.height() == it.parentBounds.height()
+    private data class MenuPage(val bounds: Rect, val windowBounds: Rect?, val rows: List<MenuRow>) {
+        fun hasFullyVisibleRows(): Boolean {
+            if (windowBounds != null && (bounds.left != windowBounds.left || bounds.top != windowBounds.top)) {
+                return false
+            }
+            return rows.isNotEmpty() && rows.all {
+                it.visible && !it.screenBounds.isEmpty && bounds.contains(it.screenBounds) &&
+                    it.screenBounds.width() == it.parentBounds.width() &&
+                    it.screenBounds.height() == it.parentBounds.height() &&
+                    (windowBounds == null || windowBounds.contains(it.screenBounds))
+            }
         }
     }
 
@@ -275,7 +282,12 @@ class CandidateDisplayE2eTest {
             MenuRow(match.groupValues[1], match.groupValues[2], description, node.isVisibleToUser,
                 Rect().also(node::getBoundsInScreen), Rect().also(node::getBoundsInParent))
         }
-        return MenuPage(Rect().also(container::getBoundsInScreen), rows)
+        // Android 11 では窓とノードの座標がずれることがあるので、ウィンドウの領域も確認します。
+        val windowBounds = if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R) {
+            val window = container.window ?: return null
+            Rect().also(window::getBoundsInScreen)
+        } else null
+        return MenuPage(Rect().also(container::getBoundsInScreen), windowBounds, rows)
     }
 
     private fun awaitMenuPage(message: String, matches: (MenuPage) -> Boolean = { true }): MenuPage {
