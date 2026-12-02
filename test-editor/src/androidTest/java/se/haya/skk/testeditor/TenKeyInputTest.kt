@@ -22,10 +22,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiScrollable
 import androidx.test.uiautomator.UiSelector
-import org.junit.After
+import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Before
 import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -33,10 +32,6 @@ import org.junit.runner.RunWith
 /** 公開設定と実IMEの指操作で10キーの入力・境界・確定を検証します。 */
 @RunWith(AndroidJUnit4::class)
 class TenKeyInputTest {
-    @Before fun configureTenKey() { configureLayout("10キー") }
-
-    @After fun restoreQwerty() { device.pressBack(); configureLayout("QWERTY") }
-
     @Test fun holdTimeSliderControlsMinimumAndMaximumDelay() {
         try {
             configureOperation(holdMillis = 100)
@@ -210,19 +205,21 @@ class TenKeyInputTest {
     }
 
     @Test fun extendedRightFlickOpensSettingsFromBothLayouts() {
-        for (qwerty in listOf(false, true)) {
-            withEditor { editor, _ ->
-                if (qwerty) tap("QWERTYへ切替")
-                val label = if (qwerty) "10キーへ切替" else "QWERTYへ切替"
-                gesture(label, listOf(3 to 0), hold = true,
-                    captureHeld = if (qwerty) "settings-flick-qwerty" else "settings-flick-ten-key")
-                await("HerissonSKKの設定画面が開きません") {
-                    device.currentPackageName == "se.haya.skk" &&
-                        device.findObject(UiSelector().text("ローマ字の打ち方")).exists()
+        try {
+            for (qwerty in listOf(false, true)) {
+                withEditor { editor, _ ->
+                    if (qwerty) tap("QWERTYへ切替")
+                    val label = if (qwerty) "10キーへ切替" else "QWERTYへ切替"
+                    gesture(label, listOf(3 to 0), hold = true,
+                        captureHeld = if (qwerty) "settings-flick-qwerty" else "settings-flick-ten-key")
+                    await("HerissonSKKの設定画面が開きません") {
+                        device.currentPackageName == "se.haya.skk" &&
+                            device.findObject(UiSelector().text("ローマ字の打ち方")).exists()
+                    }
+                    awaitText(editor, "")
                 }
-                awaitText(editor, "")
             }
-        }
+        } finally { device.pressBack() }
     }
 
     @Test fun layoutKeysPreserveReadingOkuriCandidatesAndRegistration() = withEditor { editor, _ ->
@@ -276,10 +273,15 @@ class TenKeyInputTest {
         awaitText(editor, "かき書くりよ")
         tap("確定")
         capture("layout-switch-roundtrip")
-        gesture("QWERTYへ切替", listOf(1 to 0))
-        await("IME切替ダイアログが開きません") {
-            device.findObject(UiSelector().resourceId("android:id/alertTitle")).exists() &&
-                device.findObject(UiSelector().textContains("HerissonSKK")).exists()
+        try {
+            gesture("QWERTYへ切替", listOf(1 to 0))
+            await("IME切替ダイアログが開きません") {
+                device.findObject(UiSelector().resourceId("android:id/alertTitle")).exists() &&
+                    device.findObject(UiSelector().textContains("HerissonSKK")).exists()
+            }
+        } catch (error: Throwable) {
+            runCatching { device.pressBack() }.onFailure(error::addSuppressed)
+            throw error
         }
         device.pressBack()
         key("QWERTYへ切替")
@@ -581,60 +583,69 @@ class TenKeyInputTest {
     }
 
     @Test fun geometrySlidersCanBeHiddenWithoutCommittingReading() = withEditor { editor, scenario ->
-        fun openAdjustment() {
-            gesture("QWERTYへ切替", listOf(0 to -1), hold = true, captureHeld = "layout-switch-guide")
+        fun openAdjustment(guideScreenshot: String? = "layout-switch-guide") {
+            gesture("QWERTYへ切替", listOf(0 to -1), hold = true, captureHeld = guideScreenshot)
             key("サイズ・位置を調整")
         }
-        // 前回の試験が途中終了しても、公開操作で標準形状から始めます。
-        openAdjustment()
-        tap("サイズ・位置を標準に戻す")
-        tap("調整を閉じる")
-        tap("⇧")
-        tap("か")
-        awaitText(editor, "か")
-        composition(editor, true)
-        val before = Rect().also(key("か")::getBoundsInScreen)
-        val originalBottom = Rect().also(key("わ")::getBoundsInScreen).bottom
-        capture("geometry-initial")
-        fun setSlider(label: String, fraction: Float) {
-            val node = key(label)
-            val range = checkNotNull(node.rangeInfo)
-            val arguments = Bundle().apply {
-                putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE,
-                    range.min + (range.max - range.min) * fraction)
+        try {
+            // 前回の試験が途中終了しても、公開操作で標準形状から始めます。
+            openAdjustment()
+            tap("サイズ・位置を標準に戻す")
+            tap("調整を閉じる")
+            tap("⇧")
+            tap("か")
+            awaitText(editor, "か")
+            composition(editor, true)
+            val before = Rect().also(key("か")::getBoundsInScreen)
+            val originalBottom = Rect().also(key("わ")::getBoundsInScreen).bottom
+            capture("geometry-initial")
+            fun setSlider(label: String, fraction: Float) {
+                val node = key(label)
+                val range = checkNotNull(node.rangeInfo)
+                val arguments = Bundle().apply {
+                    putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE,
+                        range.min + (range.max - range.min) * fraction)
+                }
+                assertTrue(node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id, arguments))
+                device.waitForIdle()
             }
-            assertTrue(node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id, arguments))
+            openAdjustment()
             device.waitForIdle()
+            val openedBottom = Rect().also(key("わ")::getBoundsInScreen).bottom
+            capture("geometry-opened")
+            setSlider("10キーの幅", 0f)
+            setSlider("10キーの左右位置", 1f)
+            setSlider("10キーの高さ", 0f)
+            val after = Rect().also(key("か")::getBoundsInScreen)
+            assertTrue("幅を狭めてもキー幅が変わりません", after.width() < before.width())
+            assertTrue("右寄せしても位置が変わりません", after.left > before.left)
+            val bottomBeforeMargin = Rect().also(key("わ")::getBoundsInScreen).bottom
+            capture("geometry-resized")
+            assertEquals("高さを下げるとキーボードの下端が移動しました（調整開始直後: $openedBottom）", originalBottom, bottomBeforeMargin)
+            setSlider("10キーの下の余白", .25f)
+            val bottomAfterMargin = Rect().also(key("わ")::getBoundsInScreen).bottom
+            assertTrue("下の余白を増やしてもキー位置が変わりません", bottomAfterMargin < bottomBeforeMargin)
+            tap("調整を閉じる")
+            assertEquals("調整を閉じると下端が移動しました", bottomAfterMargin,
+                Rect().also(key("わ")::getBoundsInScreen).bottom)
+            awaitText(editor, "か")
+            composition(editor, true)
+            tap("か")
+            awaitText(editor, "かか")
+            openAdjustment()
+            tap("サイズ・位置を標準に戻す")
+            tap("調整を閉じる")
+            awaitText(editor, "かか")
+            composition(editor, true)
+            assertNoAction(scenario)
+        } catch (error: Throwable) {
+            // 入力欄を閉じる前に、元の失敗を記録して標準形状と閉じた状態に戻します。
+            runCatching { capture("geometry-failure") }.onFailure(error::addSuppressed)
+            runCatching { openAdjustment(guideScreenshot = null) }.onFailure(error::addSuppressed)
+            runCatching { tap("サイズ・位置を標準に戻す") }.onFailure(error::addSuppressed)
+            runCatching { tap("調整を閉じる") }.onFailure(error::addSuppressed)
+            throw error
         }
-        openAdjustment()
-        device.waitForIdle()
-        val openedBottom = Rect().also(key("わ")::getBoundsInScreen).bottom
-        capture("geometry-opened")
-        setSlider("10キーの幅", 0f)
-        setSlider("10キーの左右位置", 1f)
-        setSlider("10キーの高さ", 0f)
-        val after = Rect().also(key("か")::getBoundsInScreen)
-        assertTrue("幅を狭めてもキー幅が変わりません", after.width() < before.width())
-        assertTrue("右寄せしても位置が変わりません", after.left > before.left)
-        val bottomBeforeMargin = Rect().also(key("わ")::getBoundsInScreen).bottom
-        capture("geometry-resized")
-        assertEquals("高さを下げるとキーボードの下端が移動しました（調整開始直後: $openedBottom）", originalBottom, bottomBeforeMargin)
-        setSlider("10キーの下の余白", .25f)
-        val bottomAfterMargin = Rect().also(key("わ")::getBoundsInScreen).bottom
-        assertTrue("下の余白を増やしてもキー位置が変わりません", bottomAfterMargin < bottomBeforeMargin)
-        tap("調整を閉じる")
-        assertEquals("調整を閉じると下端が移動しました", bottomAfterMargin,
-            Rect().also(key("わ")::getBoundsInScreen).bottom)
-        awaitText(editor, "か")
-        composition(editor, true)
-        tap("か")
-        awaitText(editor, "かか")
-        openAdjustment()
-        tap("サイズ・位置を標準に戻す")
-        tap("調整を閉じる")
-        awaitText(editor, "かか")
-        composition(editor, true)
-        assertNoAction(scenario)
     }
 
     @Test fun paletteInsertsEmojiSequencesIntoTheSameReading() = withEditor { editor, scenario ->
@@ -872,16 +883,6 @@ class TenKeyInputTest {
         }
     }
 
-    private fun configureLayout(layout: String) {
-        // 配列は実際のキーボードの切替キーで選び、次の入力欄にも保持されることを使います。
-        withEditor(requireTenKey = false) { _, _ ->
-            val switchTo = if (layout == "10キー") "10キーへ切替" else "QWERTYへ切替"
-            val switchBack = if (layout == "10キー") "QWERTYへ切替" else "10キーへ切替"
-            if (key(switchTo, switchBack).contentDescription?.toString() == switchTo) tap(switchTo)
-            key(switchBack)
-        }
-    }
-
     private fun cycleFaces() { listOf("ABC", "123", "かな").forEach(::switchFace) }
 
     private fun switchFace(label: String) {
@@ -893,34 +894,6 @@ class TenKeyInputTest {
         }
         tap(label)
         touchBounds(next, AccessibilityWindowInfo.TYPE_INPUT_METHOD)
-    }
-
-    private fun touchBounds(label: String, windowType: Int? = null) = Rect().apply {
-        key(label, windowType = windowType, ready = { node ->
-            node.getBoundsInScreen(this)
-            node.isEnabled && !isEmpty
-        })
-    }
-
-    private fun tap(label: String, windowType: Int? = null) {
-        if (label == "QWERTYへ切替" || label == "10キーへ切替") device.waitForIdle()
-        val box = touchBounds(label, windowType)
-        assertTrue(device.click(box.centerX(), box.centerY()))
-        instrumentation.waitForIdleSync()
-        // 同じ位置に次のキーが現れる場合も、入れ替わった面の座標が取れるまで待ちます。
-        val nextLabel = when (label) {
-            "全Ａ" -> "A"
-            "A" -> "全Ａ"
-            "a/A" -> "A/a"
-            "A/a" -> "a/A"
-            "QWERTYへ切替" -> "10キーへ切替"
-            "10キーへ切替" -> "QWERTYへ切替"
-            else -> null
-        }
-        nextLabel?.let { touchBounds(it, AccessibilityWindowInfo.TYPE_INPUT_METHOD) }
-        when (label) {
-            "サイズ・位置を標準に戻す", "調整を閉じる", "記号・絵文字を閉じる", "取消" -> device.waitForIdle()
-        }
     }
 
     private fun gesture(label: String, path: List<Pair<Int, Int>>, hold: Boolean = false, cancel: Boolean = false,
@@ -966,50 +939,6 @@ class TenKeyInputTest {
         if (cancel) device.waitForIdle()
     }
 
-    private fun withEditor(requireTenKey: Boolean = true, block: (EditText, ActivityScenario<InputTestActivity>) -> Unit) {
-        ActivityScenario.launch<InputTestActivity>(android.content.Intent(instrumentation.targetContext,
-            InputTestActivity::class.java).putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)).use { scenario ->
-            lateinit var editor: EditText
-            scenario.onActivity { activity ->
-                editor = descendants(activity.window.decorView).filterIsInstance<EditText>()
-                    .first { it.hint.toString().startsWith("送信") }
-                editor.requestFocus()
-            }
-            try {
-                // 設定画面から切り替わった直後でも、SKK が入力欄に接続してから表示を要求します。
-                val manager = editor.context.getSystemService(InputMethodManager::class.java)
-                await("SKKと入力欄の接続が準備できません") {
-                    var ready = false
-                    scenario.onActivity {
-                        ready = editor.hasWindowFocus() && editor.hasFocus() && manager.isActive(editor)
-                    }
-                    ready
-                }
-                scenario.onActivity { manager.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT) }
-                if (requireTenKey) key("QWERTYへ切替")
-                block(editor, scenario)
-            } catch (error: Throwable) {
-                runCatching { capture("failure") }.onFailure(error::addSuppressed)
-                throw error
-            }
-        }
-    }
-
-    private fun capture(name: String) {
-        val folder = java.io.File(instrumentation.targetContext.filesDir, "ten-key-ui-polish").apply { mkdirs() }
-        saveScreenshot(java.io.File(folder, "$name.png"))
-        device.dumpWindowHierarchy(java.io.File(folder, "$name.xml"))
-        val descriptor = automation.executeShellCommand("dumpsys window windows")
-        android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
-            java.io.File(folder, "$name-window.txt").outputStream().use(input::copyTo)
-        }
-    }
-
-    private fun saveScreenshot(file: java.io.File) {
-        val screenshot = automation.takeScreenshot() ?: return
-        file.outputStream().use { screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
-    }
-
     private fun assertNoAction(scenario: ActivityScenario<InputTestActivity>) {
         scenario.onActivity { assertEquals("確定で入力先へアクションを送りました", 0, it.editorActionCount) }
     }
@@ -1027,17 +956,107 @@ class TenKeyInputTest {
     private fun descendants(node: AccessibilityNodeInfo): List<AccessibilityNodeInfo> = listOf(node) +
         (0 until node.childCount).flatMap { index -> node.getChild(index)?.let(::descendants).orEmpty() }
 
-    private fun descendants(view: View): List<View> = listOf(view) +
-        if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
-
     companion object {
         private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
         private val device by lazy { UiDevice.getInstance(instrumentation) }
         private val automation get() = instrumentation.uiAutomation
+        private var keyboardSettingsReady = false
+
+        private fun touchBounds(label: String, windowType: Int? = null) = Rect().apply {
+            key(label, windowType = windowType, ready = { node ->
+                node.getBoundsInScreen(this)
+                node.isEnabled && !isEmpty
+            })
+        }
+
+        private fun tap(label: String, windowType: Int? = null) {
+            if (label == "QWERTYへ切替" || label == "10キーへ切替") device.waitForIdle()
+            val box = touchBounds(label, windowType)
+            assertTrue(device.click(box.centerX(), box.centerY()))
+            instrumentation.waitForIdleSync()
+            // 同じ位置に次のキーが現れる場合も、入れ替わった面の座標が取れるまで待ちます。
+            val nextLabel = when (label) {
+                "全Ａ" -> "A"
+                "A" -> "全Ａ"
+                "a/A" -> "A/a"
+                "A/a" -> "a/A"
+                "QWERTYへ切替" -> "10キーへ切替"
+                "10キーへ切替" -> "QWERTYへ切替"
+                else -> null
+            }
+            nextLabel?.let { touchBounds(it, AccessibilityWindowInfo.TYPE_INPUT_METHOD) }
+            when (label) {
+                "サイズ・位置を標準に戻す", "調整を閉じる", "記号・絵文字を閉じる", "取消" -> device.waitForIdle()
+            }
+        }
+
+        private fun withEditor(qwerty: Boolean = false, block: (EditText, ActivityScenario<InputTestActivity>) -> Unit) {
+            ActivityScenario.launch<InputTestActivity>(android.content.Intent(instrumentation.targetContext,
+                InputTestActivity::class.java).putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)).use { scenario ->
+                lateinit var editor: EditText
+                scenario.onActivity { activity ->
+                    editor = descendants(activity.window.decorView).filterIsInstance<EditText>()
+                        .first { it.hint.toString().startsWith("送信") }
+                    editor.requestFocus()
+                }
+                try {
+                    // 設定画面から切り替わった直後でも、SKK が入力欄に接続してから表示を要求します。
+                    val manager = editor.context.getSystemService(InputMethodManager::class.java)
+                    await("SKKと入力欄の接続が準備できません") {
+                        var ready = false
+                        scenario.onActivity {
+                            ready = editor.hasWindowFocus() && editor.hasFocus() &&
+                                manager.isActive(editor) && manager.isAcceptingText
+                        }
+                        ready
+                    }
+                    scenario.onActivity { manager.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT) }
+                    val imeWindow = AccessibilityWindowInfo.TYPE_INPUT_METHOD
+                    // 送信キーが有効になってから、この入力欄で必要な場合だけ配列を切り替えます。
+                    touchBounds("送信", imeWindow)
+                    val switchTo = if (qwerty) "QWERTYへ切替" else "10キーへ切替"
+                    val switchBack = if (qwerty) "10キーへ切替" else "QWERTYへ切替"
+                    val layoutKey = key(switchTo, switchBack, windowType = imeWindow, ready = { node ->
+                        node.isEnabled && !Rect().also(node::getBoundsInScreen).isEmpty
+                    })
+                    if (layoutKey.contentDescription?.toString() == switchTo) tap(switchTo, imeWindow)
+                    block(editor, scenario)
+                } catch (error: Throwable) {
+                    runCatching { capture("failure") }.onFailure(error::addSuppressed)
+                    throw error
+                }
+            }
+        }
+
+        private fun capture(name: String) {
+            val folder = java.io.File(instrumentation.targetContext.filesDir, "ten-key-ui-polish").apply { mkdirs() }
+            saveScreenshot(java.io.File(folder, "$name.png"))
+            device.dumpWindowHierarchy(java.io.File(folder, "$name.xml"))
+            val descriptor = automation.executeShellCommand("dumpsys window windows")
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
+                java.io.File(folder, "$name-window.txt").outputStream().use(input::copyTo)
+            }
+        }
+
+        private fun saveScreenshot(file: java.io.File) {
+            val screenshot = automation.takeScreenshot() ?: return
+            file.outputStream().use { screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        }
+
+        private fun descendants(view: View): List<View> = listOf(view) +
+            if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
+
+        // 設定を退避するランナーを経由せずに実行した場合も、配列は一度だけ QWERTY に戻します。
+        @JvmStatic
+        @AfterClass
+        fun restoreQwerty() {
+            if (keyboardSettingsReady) withEditor(qwerty = true) { _, _ -> }
+        }
 
         @JvmStatic
         @BeforeClass
         fun configureKeyboardSettings() {
+            keyboardSettingsReady = false
             automation.apply {
                 serviceInfo = serviceInfo.apply {
                     flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
@@ -1045,6 +1064,7 @@ class TenKeyInputTest {
             }
             enableTouchKeysThroughSettings(instrumentation)
             configureOperation(holdMillis = 350)
+            keyboardSettingsReady = true
         }
 
         private fun configureOperation(holdMillis: Int?, operation: String = "ホールド＋往復") {
