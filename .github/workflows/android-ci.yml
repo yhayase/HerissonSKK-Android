@@ -54,7 +54,7 @@ jobs:
         shell: bash
         run: |
           python3 scripts/prepare-ci-robolectric.py --directory "$RUNNER_TEMP/skk-robolectric" 2>&1 | tee build/reports/android-ci/robolectric-prepare.log
-          ./gradlew -I scripts/prepare-android-ci.gradle androidCiResolveDependencies 2>&1 | tee build/reports/android-ci/gradle-prepare.log
+          ./gradlew --info -I scripts/prepare-android-ci.gradle androidCiResolveDependencies 2>&1 | tee build/reports/android-ci/gradle-prepare.log
       - name: 端末試験用の APK をビルド
         timeout-minutes: 35
         shell: bash
@@ -106,7 +106,9 @@ jobs:
           name: android-prepare-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 7
           if-no-files-found: error
-          path: build/reports/android-ci/
+          path: |
+            build/reports/android-ci/
+            build/reports/dependency-verification/
 
   verify:
     name: ビルド・単体試験・Lint
