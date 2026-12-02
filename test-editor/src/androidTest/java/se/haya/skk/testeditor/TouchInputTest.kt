@@ -25,7 +25,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
-import org.junit.Before
+import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.Closeable
@@ -40,10 +40,6 @@ class TouchInputTest {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         }
-    }
-
-    @Before fun showTouchKeysWithHardwareKeyboard() {
-        enableTouchKeysThroughSettings(instrumentation)
     }
 
     /** 実際の別アプリの座標配送と表示領域を、両配列・座標通知不可の入力先で確認します。 */
@@ -872,7 +868,13 @@ class TouchInputTest {
     private fun descendants(view: View): List<View> = listOf(view) +
         if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
 
-    private companion object {
-        const val SKK_PACKAGE = "se.haya.skk"
+    companion object {
+        private const val SKK_PACKAGE = "se.haya.skk"
+
+        @JvmStatic
+        @BeforeClass
+        fun showTouchKeysWithHardwareKeyboard() {
+            enableTouchKeysThroughSettings(InstrumentationRegistry.getInstrumentation())
+        }
     }
 }

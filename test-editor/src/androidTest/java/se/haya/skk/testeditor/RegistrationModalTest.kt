@@ -22,7 +22,7 @@ import androidx.test.uiautomator.UiDevice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Before
+import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
@@ -39,10 +39,6 @@ class RegistrationModalTest {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         }
-    }
-
-    @Before fun showTouchKeysWithHardwareKeyboard() {
-        enableTouchKeysThroughSettings(instrumentation)
     }
 
     @Test fun modalKeepsGeometryAndRoutesKeyboardTouchesUntilCancel() {
@@ -566,10 +562,16 @@ class RegistrationModalTest {
         }
     }
 
-    private companion object {
-        const val IME = "se.haya.skk"
-        const val MODAL = "単語登録モーダル"
+    companion object {
+        private const val IME = "se.haya.skk"
+        private const val MODAL = "単語登録モーダル"
         // モード切替にも使う q や「あ」は避け、本文を変えるキーを選びます。
-        val CHARACTER_KEYS = setOf("a", "か", "カ")
+        private val CHARACTER_KEYS = setOf("a", "か", "カ")
+
+        @JvmStatic
+        @BeforeClass
+        fun showTouchKeysWithHardwareKeyboard() {
+            enableTouchKeysThroughSettings(InstrumentationRegistry.getInstrumentation())
+        }
     }
 }
