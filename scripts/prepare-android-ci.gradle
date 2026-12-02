@@ -1,0 +1,42 @@
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+
+gradle.rootProject { root ->
+    root.tasks.register('androidCiResolveDependencies') {
+        description = 'Android CI で使用する外部依存を取得します'
+
+        doLast {
+            // verify-local.py のビルド・単体試験・Lint と、端末試験が使う構成を解決します。
+            def classpaths = [
+                ':app'        : ['debug', 'release', 'benchmark', 'debugUnitTest', 'releaseUnitTest', 'debugAndroidTest'],
+                ':test-editor': ['debug', 'debugUnitTest', 'debugAndroidTest'],
+                ':core'       : ['', 'test'],
+            ]
+            classpaths.each { path, variants ->
+                def target = root.project(path)
+                def configurations = ['kotlinCompilerClasspath', 'kotlinBuildToolsApiClasspath']
+                variants.each { variant ->
+                    configurations.add(variant ? "${variant}CompileClasspath" : 'compileClasspath')
+                    configurations.add(variant ? "${variant}RuntimeClasspath" : 'runtimeClasspath')
+                }
+                configurations.each { name ->
+                    logger.info("Android CI: ${path} ${name}")
+                    target.configurations.getByName(name).incoming.artifactView {
+                        // プロジェクト間の依存のビルドを伴わず、外部成果物だけを取得します。
+                        componentFilter { id -> id instanceof ModuleComponentIdentifier }
+                    }.artifacts.artifactFiles.files
+                }
+                // Kotlin がコンパイルごとに使うプラグインの依存も取得します。
+                variants.each { variant ->
+                    target.tasks.named("compile${variant.capitalize()}Kotlin").get().pluginClasspath.files
+                }
+            }
+
+            // AGP が別の構成で解決する AAPT2 と Lint は、実行タスクと同じファイルを取得します。
+            [':app', ':test-editor'].each { path ->
+                def target = root.project(path)
+                target.tasks.named('processDebugResources').get().aapt2.binaryDirectory.files
+                target.tasks.named('lintAnalyzeDebug').get().lintTool.classpath.files
+            }
+        }
+    }
+}
