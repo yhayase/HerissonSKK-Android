@@ -34,13 +34,36 @@ class PhysicalInputTest {
             type("Tesuto   a")
             // 既存の学習順位は保持し、検索を待たず送ったキー列の順序と一回確定を検証します。
             val expected = Regex("日本書く候補(?:10|[1-9])")
+            val expectedCounter = "入力先への Enter／アクション: 2 回"
+            data class EditorSnapshot(
+                val text: String,
+                val composingSpanStart: Int,
+                val composingSpanEnd: Int,
+                val counterText: String,
+            )
+
+            // 候補のプレビューと確定後の本文は同じなので、未確定範囲と配送回数も同じ時点で確認します。
             val deadline = SystemClock.uptimeMillis() + 5000
-            while (SystemClock.uptimeMillis() < deadline && !expected.matches(text(editor))) SystemClock.sleep(20)
-            assertTrue("確定文字の順序が一致しません: ${text(editor)}", expected.matches(text(editor)))
-            instrumentation.runOnMainSync {
-                assertEquals(-1, BaseInputConnection.getComposingSpanStart(editor.text))
-            }
-            awaitText(counter, "入力先への Enter／アクション: 2 回")
+            lateinit var snapshot: EditorSnapshot
+            do {
+                instrumentation.runOnMainSync {
+                    val editable = editor.text
+                    snapshot = EditorSnapshot(
+                        editable.toString(),
+                        BaseInputConnection.getComposingSpanStart(editable),
+                        BaseInputConnection.getComposingSpanEnd(editable),
+                        counter.text.toString(),
+                    )
+                }
+                if (expected.matches(snapshot.text) && snapshot.composingSpanStart == -1 &&
+                    snapshot.composingSpanEnd == -1 && snapshot.counterText == expectedCounter
+                ) return@withSendEditor
+                SystemClock.sleep(20)
+            } while (SystemClock.uptimeMillis() < deadline)
+
+            fail("本文が $expected に一致し、未確定範囲の両端が -1 で、配送回数が 2 回になるまでに時間切れになりました。" +
+                "最後の観測は本文「${snapshot.text}」、未確定範囲の開始位置 ${snapshot.composingSpanStart}、" +
+                "終了位置 ${snapshot.composingSpanEnd}、配送回数表示「${snapshot.counterText}」です。")
         }
     }
 
