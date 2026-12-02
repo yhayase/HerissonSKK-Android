@@ -586,6 +586,21 @@ class CustomizationE2eTest {
             it.isCheckable && switchLabelMatches(it, title) }
     }
 
+    private data class PreferencePosition(val windowId: Int, val rows: List<Pair<Int, Rect>>)
+
+    private fun preferencePosition(list: AccessibilityNodeInfo): PreferencePosition {
+        // 同じタイトルが残ったまま移動する場合も、行番号と画面上の位置で判別します。
+        val rows = buildList {
+            for (index in 0 until list.childCount) {
+                val row = list.getChild(index) ?: continue
+                if (row.refresh() && row.isVisibleToUser) {
+                    add((row.collectionItemInfo?.rowIndex ?: index) to Rect().also(row::getBoundsInScreen))
+                }
+            }
+        }
+        return PreferencePosition(list.windowId, rows)
+    }
+
     private fun tapPreference(
         title: String,
         matchesRow: (List<AccessibilityNodeInfo>) -> Boolean = { true },
@@ -595,27 +610,40 @@ class CustomizationE2eTest {
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
         var direction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
         var visibleTitles = emptyList<String>()
+        var beforeScroll: PreferencePosition? = null
+        var lastPosition: PreferencePosition? = null
+        var stableSince = 0L
+        device.waitForIdle((deadline - SystemClock.uptimeMillis()).coerceAtLeast(1L))
         while (SystemClock.uptimeMillis() < deadline) {
-            device.waitForIdle((deadline - SystemClock.uptimeMillis()).coerceAtLeast(1L))
-            if (SystemClock.uptimeMillis() >= deadline) break
             val root = automation.rootInActiveWindow
             val list = root?.takeIf { findSettingsTitle(it, settingsPage) != null }
                 ?.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/recycler_view")
-                ?.firstOrNull { it.isVisibleToUser && it.collectionInfo != null }
-            if (list != null) {
+                ?.firstOrNull { it.refresh() && it.isVisibleToUser && it.collectionInfo != null }
+            val position = list?.let(::preferencePosition)
+            val now = SystemClock.uptimeMillis()
+            if (now >= deadline) break
+            if (position != lastPosition) {
+                lastPosition = position
+                stableSince = now
+            }
+            // スクロール要求の受理直後は元の位置のままです。移動と、その後の静止を別々に待ちます。
+            if (list != null && position != null && position.rows.isNotEmpty() && position != beforeScroll &&
+                now - stableSince >= VIEWPORT_STABLE_MS) {
+                beforeScroll = null
                 val viewport = Rect().also(list::getBoundsInScreen)
                 val titles = mutableListOf<String>()
                 for (index in 0 until list.childCount) {
                     val row = list.getChild(index) ?: continue
                     val nodes = descendants(row)
                     val label = nodes.firstOrNull {
-                        it.viewIdResourceName == "android:id/title" && it.isVisibleToUser
+                        it.viewIdResourceName == "android:id/title" && it.refresh() && it.isVisibleToUser
                     } ?: continue
                     titles += label.text.toString()
                     if (label.text?.toString() != title || !label.isEnabled || !row.isClickable ||
                         !row.isEnabled || !matchesRow(nodes)) continue
                     val hit = Rect().also(label::getBoundsInScreen)
                     if (!hit.intersect(viewport) || !hit.intersect(Rect().also(row::getBoundsInScreen))) continue
+                    if (SystemClock.uptimeMillis() >= deadline) break
                     if (shouldTap(nodes)) {
                         assertTrue("設定項目をタップできません: $settingsPage / $title ($hit)",
                             device.click(hit.centerX(), hit.centerY()))
@@ -627,12 +655,14 @@ class CustomizationE2eTest {
                     direction = if (direction == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
                         AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
                 }
-                // スクロール前の行は使わず、レイアウトが落ち着いてから取り直します。
-                list.performAction(direction)
+                if (SystemClock.uptimeMillis() >= deadline) break
+                if (list.actionList.any { it.id == direction } && list.performAction(direction)) {
+                    beforeScroll = position
+                }
             }
             SystemClock.sleep(POLL_MS)
         }
-        throw AssertionError("設定項目を表示できません: $settingsPage / $title, 表示中=$visibleTitles, " +
+        throw AssertionError("設定項目を表示できません: $settingsPage / $title, 表示中=$visibleTitles, 移動待ち=${beforeScroll != null}, " +
             settingsWindowSummary())
     }
 
@@ -873,6 +903,7 @@ class CustomizationE2eTest {
         const val SKK_IME = "$SKK_PACKAGE/.SkkInputMethodService"
         const val SETTINGS_INDEX_TITLE = "設定"
         const val UI_TIMEOUT_MS = 10_000L
+        const val VIEWPORT_STABLE_MS = 150L
         const val POLL_MS = 25L
     }
 }
