@@ -213,6 +213,60 @@ class PredictionPrefixIntegrationTest {
         checkDeferredCompletion(warm = false, failLoad = true)
     }
 
+    @Test fun `追加取得を予約した後に補完の読込が失敗または拒否されても既存候補から再開する`() {
+        for (reject in listOf(false, true)) {
+            val background = QueueExecutor()
+            val callbacks = QueueExecutor()
+            val searched = mutableListOf<Int>()
+            val delegate = object : BasicSkkDictionary {
+                override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+                override fun complete(query: CompletionQuery): List<String> =
+                    throw DeferredDictionaryReadException { error("辞書を読み込めません") }
+                override fun predict(query: PredictionQuery): PredictionSearchResult {
+                    searched += query.limit
+                    return syntheticPredictions(query)
+                }
+            }
+            var rejectNext = false
+            val executor = Executor { task ->
+                if (rejectNext) {
+                    rejectNext = false
+                    throw java.util.concurrent.RejectedExecutionException()
+                }
+                background.execute(task)
+            }
+            val connection = BaseInputConnection(View(context), true)
+            Selection.setSelection(connection.editable, 0)
+            val session = EditorSession(1, connection, false, true, 0, 0, delegate,
+                dictionaryExecutor = executor, callbackExecutor = callbacks, candidatePageSizeProvider = { 20 })
+            session.setTouchCandidatePresentation(true)
+            session.handleTouch(BasicSkkAction.TouchText("か", boundary = true))
+            background.runNext()
+            callbacks.runAll()
+            val published = session.view.prediction!!.items
+            assertEquals(16, published.size)
+            assertEquals(1, background.size)
+
+            rejectNext = reject
+            session.handle(BasicSkkAction.CompleteForward)
+            if (!reject) {
+                assertTrue(session.dictionaryReadPending)
+                background.runAll()
+                assertEquals(listOf(16), searched)
+                callbacks.runAll()
+            }
+            assertEquals(published, session.view.prediction!!.items)
+            background.runAll()
+            callbacks.runAll()
+            assertEquals(listOf(16, 32), searched)
+            assertEquals(20, session.view.prediction!!.pageSize)
+            assertEquals(published, session.view.prediction!!.items.take(16))
+            assertEquals(if (reject) "辞書の検索を開始できませんでした" else "辞書の検索に失敗しました。入力をやり直してください",
+                session.notice)
+            session.close()
+        }
+    }
+
     private fun checkDeferredCompletion(warm: Boolean, failLoad: Boolean) {
         val background = QueueExecutor()
         val callbacks = QueueExecutor()
