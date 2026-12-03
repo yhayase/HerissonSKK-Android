@@ -27,6 +27,8 @@ import se.haya.skk.core.CandidateCommitRequest
 import se.haya.skk.core.CandidateDeletionRequest
 import se.haya.skk.core.CandidateDeletionOutcome
 import se.haya.skk.core.CandidateDeletionCompletion
+import se.haya.skk.core.DictionaryCandidate
+import se.haya.skk.core.TouchCandidatePageMeasurement
 import se.haya.skk.core.dictionary.DictionaryReadScope
 import se.haya.skk.core.dictionary.DeferredDictionaryReadException
 import se.haya.skk.dictionary.BuiltinDictionary
@@ -52,8 +54,9 @@ class EditorSession(
     punctuationConfig: se.haya.skk.core.PunctuationConfig = se.haya.skk.core.PunctuationConfig(),
     candidateDisplayConfig: se.haya.skk.core.CandidateDisplayConfig = se.haya.skk.core.CandidateDisplayConfig(),
     candidatePageSizeProvider: () -> Int = { candidateDisplayConfig.fixedPageSize },
-    candidatePageCapacityProvider: ((List<se.haya.skk.core.DictionaryCandidate>, Int) -> Int)? = null,
-    touchCandidatePageCapacityProvider: ((List<se.haya.skk.core.DictionaryCandidate>, Int, Boolean) -> Int)? = null,
+    candidatePageCapacityProvider: ((List<DictionaryCandidate>, Int) -> Int)? = null,
+    touchCandidatePageCapacityProvider:
+        ((List<DictionaryCandidate>, Int, Boolean, Boolean) -> TouchCandidatePageMeasurement)? = null,
     private val emacsEnabled: Boolean = false,
     private val internalEmacsEnabled: Boolean = false,
     private val touchEditorAction: Int = android.view.inputmethod.EditorInfo.IME_ACTION_NONE,
@@ -73,6 +76,7 @@ class EditorSession(
     private var connection = connection
     private val editPortFactory = editPortFactory
     private val predictionRevision = AtomicReference(AsyncPredictionRevision(generation, 0, 0))
+    private var predictionGrowthPosted = false
     private val predictionDictionary = AsyncPredictionDictionary(
         dictionary, dictionaryExecutor, callbackExecutor, predictionRevision::get,
     ) { revision, _ -> refreshPredictionIfCurrent(revision) }
@@ -196,11 +200,13 @@ class EditorSession(
                             }
                         }
                         onStateChanged()
+                        schedulePredictionFirstPageGrowth()
                     }
                 }
             } catch (_: java.util.concurrent.RejectedExecutionException) {
                 invalidateDictionaryRead()
                 notice = "辞書の検索を開始できませんでした"
+                schedulePredictionFirstPageGrowth(notifyPublished = true)
             }
             true
         } finally {
@@ -590,9 +596,10 @@ class EditorSession(
         val hasMenu = view.candidate != null || view.prediction?.items?.isNotEmpty() == true ||
             view.registration?.innerCandidate != null
         val updated = engine.repaginateTouchMenu()
-        if (!hasMenu || updated == view) return false
-        view = updated
-        return true
+        val changed = hasMenu && updated != view
+        if (changed) view = updated
+        schedulePredictionFirstPageGrowth()
+        return changed
     }
 
     /** 右下キーは未確定状態だけを確定し、その同じ押下を入力先アクションへ続けません。 */
@@ -855,20 +862,48 @@ class EditorSession(
         predictionDictionary.invalidateRevision()
         engine.resetPredictionDemand()
         refreshPredictionStateOnly()
+        schedulePredictionFirstPageGrowth(notifyPublished = true)
     }
 
     private fun refreshPredictionIfCurrent(revision: AsyncPredictionRevision) {
         if (!active || failed || predictionRevision.get() != revision) return
-        refreshPredictionStateOnly()
+        if (!refreshPredictionStateOnly()) return
         onStateChanged()
+        schedulePredictionFirstPageGrowth()
     }
 
-    private fun refreshPredictionStateOnly() {
+    private fun refreshPredictionStateOnly(): Boolean {
         val result = engine.dispatch(BasicSkkAction.RefreshPrediction)
-        if (!result.handled) return
+        if (!result.handled) return false
         view = result.view
-        notice = result.notice
         publishEditState()
+        return true
+    }
+
+    // 辞書待ちの操作は再試行まで以前の読みを保持するため、後続入力まで処理してから広げます。
+    private fun canGrowPredictionFirstPage() = active && !failed && !dictionaryReadPending &&
+        queuedDictionaryOperations.isEmpty() && engine.canExtendPredictionFirstPage()
+
+    private fun schedulePredictionFirstPageGrowth(notifyPublished: Boolean = false) {
+        if (predictionGrowthPosted || !canGrowPredictionFirstPage()) return
+        predictionGrowthPosted = true
+        // キャッシュに追加範囲がある場合も、先頭ページを公開してから取得を始めます。
+        if (notifyPublished) onStateChanged()
+        try {
+            callbackExecutor.execute {
+                predictionGrowthPosted = false
+                if (!canGrowPredictionFirstPage()) return@execute
+                val updated = engine.extendPredictionFirstPage()
+                if (updated.prediction !== view.prediction) {
+                    view = updated
+                    publishEditState()
+                    onStateChanged()
+                }
+                schedulePredictionFirstPageGrowth()
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            predictionGrowthPosted = false
+        }
     }
 
     private fun submitExternal(command: EditCommand) {
@@ -1035,6 +1070,7 @@ class EditorSession(
             }
         }
         publishEditState()
+        schedulePredictionFirstPageGrowth(notifyPublished = true)
         return true
     }
 

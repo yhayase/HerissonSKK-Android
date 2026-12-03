@@ -9,13 +9,18 @@ import java.util.concurrent.Executor
 import se.haya.skk.core.BasicSkkAction
 import se.haya.skk.core.BasicSkkDictionary
 import se.haya.skk.core.BasicSkkEngine
+import se.haya.skk.core.CompletionQuery
 import se.haya.skk.core.DictionaryCandidate
 import se.haya.skk.core.DictionaryQuery
 import se.haya.skk.core.PredictionQuery
+import se.haya.skk.core.PredictionCandidate
+import se.haya.skk.core.PredictionCancellation
+import se.haya.skk.core.TouchCandidatePageMeasurement
 import se.haya.skk.core.PredictionHistoryTarget
 import se.haya.skk.core.predictionCandidateRetainedChars
 import se.haya.skk.core.PredictionSearchFailure
 import se.haya.skk.core.PredictionSearchResult
+import se.haya.skk.core.dictionary.DeferredDictionaryReadException
 import se.haya.skk.core.dictionary.SkkDictionaryCandidate
 import se.haya.skk.core.dictionary.SkkDictionaryDocument
 import se.haya.skk.core.dictionary.SkkDictionaryEncoding
@@ -45,7 +50,265 @@ class PredictionPrefixIntegrationTest {
         private val tasks = ArrayDeque<Runnable>()
         val size: Int get() = tasks.size
         override fun execute(command: Runnable) { tasks.addLast(command) }
-        fun runAll() { while (tasks.isNotEmpty()) tasks.removeFirst().run() }
+        fun runNext() { tasks.removeFirst().run() }
+        fun runAll() { while (tasks.isNotEmpty()) runNext() }
+    }
+
+    private fun syntheticPredictions(query: PredictionQuery) = PredictionSearchResult.Ready(
+        List(query.limit) { index ->
+            val text = "${query.prefix}候補$index"
+            PredictionCandidate(DictionaryCandidate(text), text,
+                PredictionHistoryTarget(query.prefix, text, null, text), candidateOrder = index)
+        },
+        hasMore = true,
+    )
+
+    @Test fun `最初の16件を公開してから必要な追加検索を予約し同じ検索で次ページへ進む`() {
+        val background = QueueExecutor()
+        val callbacks = QueueExecutor()
+        val searched = mutableListOf<Int>()
+        val delegate = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun predict(query: PredictionQuery): PredictionSearchResult {
+                searched += query.limit
+                return syntheticPredictions(query)
+            }
+        }
+        val connection = BaseInputConnection(View(context), true)
+        Selection.setSelection(connection.editable, 0)
+        val session = EditorSession(1, connection, false, true, 0, 0, delegate,
+            dictionaryExecutor = background, callbackExecutor = callbacks,
+            touchCandidatePageCapacityProvider = { items, start, _, _ ->
+                val remaining = items.size - start
+                TouchCandidatePageMeasurement(minOf(20, remaining), 20 > remaining)
+            })
+        session.setTouchCandidatePresentation(true)
+        session.handleTouch(BasicSkkAction.TouchText("か", boundary = true))
+        assertEquals("か", connection.editable.toString())
+        assertTrue(searched.isEmpty())
+        assertEquals(1, background.size)
+        background.runNext()
+        callbacks.runNext()
+        assertEquals(listOf(16), searched)
+        assertEquals(16, session.view.prediction!!.pageSize)
+        assertEquals(0, background.size)
+
+        callbacks.runNext()
+        assertEquals(1, background.size)
+        session.handleTouch(BasicSkkAction.NextCandidatePage)
+        assertTrue(session.view.prediction!!.loadingMore)
+        assertEquals(0, session.view.prediction!!.pageStart)
+        assertEquals(16, session.view.prediction!!.pageSize)
+        assertEquals(1, background.size)
+        background.runNext()
+        callbacks.runNext()
+        assertEquals(listOf(16, 32), searched)
+        assertEquals(0, session.view.prediction!!.pageStart)
+        assertEquals(1, background.size)
+        background.runNext()
+        callbacks.runAll()
+        assertEquals(listOf(16, 32, 48), searched)
+        assertEquals(16, session.view.prediction!!.pageStart)
+        assertEquals(20, session.view.prediction!!.pageSize)
+        session.handleTouch(BasicSkkAction.PreviousCandidatePage)
+        assertEquals(0, session.view.prediction!!.pageStart)
+        assertEquals(16, session.view.prediction!!.pageSize)
+        assertEquals(0, background.size)
+        session.close()
+    }
+
+    @Test fun `追加範囲がキャッシュにあっても最初の16件を先に通知する`() {
+        val searched = mutableListOf<Int>()
+        val published = mutableListOf<Int>()
+        val delegate = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun predict(query: PredictionQuery): PredictionSearchResult {
+                searched += query.limit
+                return syntheticPredictions(query)
+            }
+        }
+        val connection = BaseInputConnection(View(context), true)
+        Selection.setSelection(connection.editable, 0)
+        lateinit var session: EditorSession
+        session = EditorSession(1, connection, false, true, 0, 0, delegate,
+            onStateChanged = { session.view.prediction?.let { published += it.pageSize } },
+            dictionaryExecutor = direct, callbackExecutor = direct, candidatePageSizeProvider = { 20 })
+        session.setTouchCandidatePresentation(true)
+        session.handleTouch(BasicSkkAction.TouchText("か", boundary = true))
+        assertEquals(listOf(16, 20), published)
+        assertEquals(listOf(16, 32), searched)
+
+        session.handleTouch(BasicSkkAction.Cancel)
+        published.clear()
+        session.handleTouch(BasicSkkAction.TouchText("か", boundary = true))
+        assertEquals(listOf(16, 20), published)
+        assertEquals(listOf(16, 32), searched)
+        session.close()
+    }
+
+    @Test fun `補完を開始すると予約済みの追加取得を破棄し巡回と取消でも現在の読みを予測する`() {
+        val background = QueueExecutor()
+        val callbacks = QueueExecutor()
+        val searched = mutableListOf<Pair<String, Int>>()
+        val delegate = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun complete(query: CompletionQuery) = listOf("かな", "かに")
+            override fun predict(query: PredictionQuery): PredictionSearchResult {
+                searched += query.prefix to query.limit
+                val ranked = syntheticPredictions(query)
+                return if (query.prefix == "か") ranked else ranked.copy(items = ranked.items.take(1), hasMore = false)
+            }
+        }
+        val connection = BaseInputConnection(View(context), true)
+        Selection.setSelection(connection.editable, 0)
+        val session = EditorSession(1, connection, false, true, 0, 0, delegate,
+            dictionaryExecutor = background, callbackExecutor = callbacks, candidatePageSizeProvider = { 20 })
+        session.setTouchCandidatePresentation(true)
+        val startReading = BasicSkkAction.TouchText("か", boundary = true)
+        session.handleTouch(startReading)
+        repeat(2) {
+            background.runAll()
+            callbacks.runAll()
+        }
+        assertEquals(20, session.view.prediction!!.pageSize)
+        assertEquals(listOf("か" to 16, "か" to 32), searched)
+        session.handleTouch(BasicSkkAction.Cancel)
+        session.handleTouch(startReading)
+        assertEquals(16, session.view.prediction!!.pageSize)
+        assertEquals(1, callbacks.size)
+        assertEquals(0, background.size)
+
+        session.handle(BasicSkkAction.CompleteBackward)
+        assertEquals("かな", connection.editable.toString())
+        assertEquals(PredictionSearchFailure.PENDING, session.view.prediction!!.failure)
+        assertTrue(session.view.prediction!!.items.isEmpty())
+        callbacks.runAll()
+        background.runAll()
+        callbacks.runAll()
+        assertEquals("かな候補0", session.view.prediction!!.items.single().committedText)
+        assertEquals("これより前の補完候補はありません", session.notice)
+
+        session.handle(BasicSkkAction.CompleteForward)
+        background.runAll()
+        callbacks.runAll()
+        assertEquals("かに候補0", session.view.prediction!!.items.single().committedText)
+        assertEquals(null, session.notice)
+        session.handle(BasicSkkAction.CompleteBackward)
+        assertEquals("かな候補0", session.view.prediction!!.items.single().committedText)
+        session.handle(BasicSkkAction.Cancel)
+        assertEquals("か", connection.editable.toString())
+        assertEquals(16, session.view.prediction!!.pageSize)
+        assertTrue(session.view.prediction!!.items.all { it.historyTarget.readingKey == "か" })
+        assertEquals(listOf("か" to 16, "か" to 32, "かな" to 16, "かに" to 16), searched)
+        session.close()
+    }
+
+    @Test fun `補完の辞書待ちでは旧読みの追加検索もキャッシュ済みの追加表示も行わない`() {
+        for (warm in listOf(false, true)) {
+            checkDeferredCompletion(warm, failLoad = false)
+        }
+    }
+
+    @Test fun `補完の辞書検索が失敗すると元の読みの追加取得を再開する`() {
+        checkDeferredCompletion(warm = false, failLoad = true)
+    }
+
+    private fun checkDeferredCompletion(warm: Boolean, failLoad: Boolean) {
+        val background = QueueExecutor()
+        val callbacks = QueueExecutor()
+        val searched = mutableListOf<Pair<String, Int>>()
+        var ready = false
+        val delegate = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun complete(query: CompletionQuery): List<String> {
+                if (!ready) throw DeferredDictionaryReadException {
+                    check(!failLoad)
+                    ready = true
+                }
+                return listOf("かな")
+            }
+            override fun predict(query: PredictionQuery): PredictionSearchResult {
+                searched += query.prefix to query.limit
+                return syntheticPredictions(query)
+            }
+        }
+        val connection = BaseInputConnection(View(context), true)
+        Selection.setSelection(connection.editable, 0)
+        val session = EditorSession(1, connection, false, true, 0, 0, delegate,
+            dictionaryExecutor = background, callbackExecutor = callbacks, candidatePageSizeProvider = { 20 })
+        session.setTouchCandidatePresentation(true)
+        val start = BasicSkkAction.TouchText("か", boundary = true)
+        session.handleTouch(start)
+        background.runNext()
+        callbacks.runNext()
+        if (warm) {
+            callbacks.runAll()
+            background.runAll()
+            callbacks.runAll()
+            assertEquals(20, session.view.prediction!!.pageSize)
+            session.handleTouch(BasicSkkAction.Cancel)
+            session.handleTouch(start)
+        }
+        searched.clear()
+        session.handle(BasicSkkAction.CompleteForward)
+        assertTrue(session.dictionaryReadPending)
+        callbacks.runAll()
+        assertEquals(16, session.view.prediction!!.pageSize)
+        assertEquals(1, background.size)
+
+        repeat(3) {
+            background.runAll()
+            callbacks.runAll()
+        }
+        val prefix = if (failLoad) "か" else "かな"
+        val expected = if (failLoad) listOf(prefix to 32) else listOf(prefix to 16, prefix to 32)
+        assertEquals(expected, searched)
+        assertEquals(20, session.view.prediction!!.pageSize)
+        assertEquals(prefix, session.view.prediction!!.items.first().historyTarget.readingKey)
+        assertEquals(if (failLoad) "辞書の検索に失敗しました。入力をやり直してください" else null, session.notice)
+        session.close()
+    }
+
+    @Test fun `先頭ページの追加を実行中に読みを変更すると検索を中止して新しい先頭を表示する`() {
+        val background = QueueExecutor()
+        val callbacks = QueueExecutor()
+        val searched = mutableListOf<Pair<String, Int>>()
+        var cancelled = false
+        lateinit var session: EditorSession
+        val delegate = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun predict(query: PredictionQuery): PredictionSearchResult {
+                searched += query.prefix to query.limit
+                if (query.prefix == "か" && query.limit == 32) {
+                    checkNotNull(PredictionCancellation.current).onCancel { cancelled = true }.use {
+                        session.handleTouch(BasicSkkAction.TouchText("な"))
+                        PredictionCancellation.check()
+                    }
+                }
+                return if (query.prefix == "かな") {
+                    val first = syntheticPredictions(query).items.first()
+                    PredictionSearchResult.Ready(listOf(first), hasMore = false)
+                } else syntheticPredictions(query)
+            }
+        }
+        val connection = BaseInputConnection(View(context), true)
+        Selection.setSelection(connection.editable, 0)
+        session = EditorSession(1, connection, false, true, 0, 0, delegate,
+            dictionaryExecutor = background, callbackExecutor = callbacks, candidatePageSizeProvider = { 20 })
+        session.setTouchCandidatePresentation(true)
+        session.handleTouch(BasicSkkAction.TouchText("か", boundary = true))
+        background.runAll()
+        callbacks.runAll()
+        assertEquals(16, session.view.prediction!!.pageSize)
+        assertEquals(1, background.size)
+
+        background.runAll()
+        callbacks.runAll()
+        assertTrue(cancelled)
+        assertEquals(listOf("か" to 16, "か" to 32, "かな" to 16), searched)
+        assertEquals("かな", connection.editable.toString())
+        assertEquals("かな候補0", session.view.prediction!!.items.single().committedText)
+        session.close()
     }
 
     @Test fun `境界付きの最初のかなだけで非同期SQLite予測を表示し空読みは検索しない`() {

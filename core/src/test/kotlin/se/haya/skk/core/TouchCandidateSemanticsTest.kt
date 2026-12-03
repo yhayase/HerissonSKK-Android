@@ -59,13 +59,38 @@ class TouchCandidateSemanticsTest {
         assertEquals("候補3", engine.dispatch(BasicSkkAction.CommitPageHead).commit)
     }
 
+    @Test fun `画面候補は7件を超えて順位順に表示し次ページの絶対位置で確定する`() {
+        val engine = BasicSkkEngine(
+            dictionary = BasicSkkDictionary { (1..13).map { DictionaryCandidate("候補$it") } },
+            registrationPolicy = RegistrationPolicy(),
+            touchCandidatePageCapacityProvider = { _, start, _, _ ->
+                TouchCandidatePageMeasurement(if (start == 0) 9 else 2, false)
+            },
+        )
+        engine.startConversion()
+        val first = engine.currentView.candidate!!
+        assertEquals((0..8).toList(), first.pageItems.map { it.index })
+        assertEquals((1..9).map { "候補$it" }, first.pageItems.map { it.committedText })
+        assertTrue(first.pageItems.all { it.label == ' ' })
+        assertTrue(first.canNextPage)
+
+        val second = engine.dispatch(BasicSkkAction.NextCandidatePage).view.candidate!!
+        assertEquals(listOf(9, 10), second.pageItems.map { it.index })
+        val third = engine.dispatch(BasicSkkAction.NextCandidatePage).view.candidate!!
+        assertEquals(listOf(11, 12), third.pageItems.map { it.index })
+        assertFalse(third.canNextPage)
+        assertEquals(second.pageItems, engine.dispatch(BasicSkkAction.PreviousCandidatePage).view.candidate!!.pageItems)
+        val picked = second.pageItems.last()
+        assertEquals("候補11", engine.dispatch(BasicSkkAction.SelectCandidate(picked.index, picked.candidate)).commit)
+    }
+
     @Test fun `表示幅の変更後も現在ページの先頭を保ち前後の候補を重複なく辿る`() {
         var capacity = 3
         val engine = BasicSkkEngine(
             dictionary = BasicSkkDictionary { (1..9).map { DictionaryCandidate("候補$it") } },
             registrationPolicy = RegistrationPolicy(),
             candidatePageCapacityProvider = { _, _ -> 4 },
-            touchCandidatePageCapacityProvider = { _, _, _ -> capacity },
+            touchCandidatePageCapacityProvider = { _, _, _, _ -> TouchCandidatePageMeasurement(capacity, false) },
         )
         engine.startConversion()
         engine.dispatch(BasicSkkAction.NextCandidatePage)
@@ -100,6 +125,27 @@ class TouchCandidateSemanticsTest {
         assertEquals(listOf("候補5", "候補6", "候補7"),
             engine.currentView.candidate!!.menu.map { it.candidate.text })
         assertEquals("候補6", engine.dispatch(BasicSkkAction.Text("s")).commit)
+    }
+
+    @Test fun `画面候補が7件を超えても物理候補の英字と数字ラベルは7件分を選択する`() {
+        for (labels in listOf("asdfjkl", "1234567")) {
+            labels.forEachIndexed { offset, label ->
+                val engine = BasicSkkEngine(
+                    dictionary = BasicSkkDictionary { (1..12).map { DictionaryCandidate("候補$it") } },
+                    registrationPolicy = RegistrationPolicy(),
+                    candidateDisplayConfig = CandidateDisplayConfig(labels = labels),
+                    candidatePageCapacityProvider = { _, _ -> 12 },
+                    touchCandidatePageCapacityProvider = { _, _, _, _ -> TouchCandidatePageMeasurement(12, false) },
+                )
+                engine.startConversion()
+                repeat(2) { engine.dispatch(BasicSkkAction.ConvertNext) }
+                val candidate = engine.currentView.candidate!!
+                assertEquals(12, candidate.pageItems.size)
+                assertEquals(labels.toList(), candidate.menu.map { it.label })
+                assertEquals((2..8).toList(), candidate.menu.map { it.index })
+                assertEquals("候補${offset + 3}", engine.dispatch(BasicSkkAction.Text(label.toString())).commit)
+            }
+        }
     }
 
     @Test fun `未消化ローマ字の予測は到達する読みと入力中の字面をまとめて検索する`() {

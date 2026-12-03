@@ -8,21 +8,32 @@ class PredictionPagingTest {
         val queries = mutableListOf<PredictionQuery>()
         var pending = false
         var failure: PredictionSearchFailure? = null
+        var total = 100
         override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
         override fun predict(query: PredictionQuery): PredictionSearchResult {
             queries += query
             failure?.let { return PredictionSearchResult.Indeterminate(it) }
             if (pending) return PredictionSearchResult.Indeterminate(PredictionSearchFailure.PENDING)
-            return PredictionSearchResult.Ready((0 until query.limit).map { index ->
+            return PredictionSearchResult.Ready((0 until minOf(query.limit, total)).map { index ->
                 val text = "${query.prefix}候補$index"
                 PredictionCandidate(DictionaryCandidate(text), text,
                     PredictionHistoryTarget(query.prefix, text, null, text))
-            }, hasMore = true)
+            }, hasMore = query.limit < total)
         }
     }
 
-    private fun engine(dictionary: Dictionary, capacity: Int = 4) = BasicSkkEngine(
-        dictionary, RegistrationPolicy(enabled = true), candidatePageCapacityProvider = { _, _ -> capacity },
+    private fun pageMeasurement(capacity: Int, remaining: Int) =
+        TouchCandidatePageMeasurement(minOf(capacity, remaining), capacity > remaining)
+
+    private fun engine(
+        dictionary: Dictionary,
+        capacity: Int = 4,
+        measure: (start: Int, pageControls: Boolean) -> Int = { _, _ -> capacity },
+    ) = BasicSkkEngine(
+        dictionary, RegistrationPolicy(enabled = true),
+        touchCandidatePageCapacityProvider = { items, start, _, pageControls ->
+            pageMeasurement(measure(start, pageControls), items.size - start)
+        },
     ).also {
         it.dispatch(BasicSkkAction.SetTouchPrediction(true))
         it.dispatch(BasicSkkAction.StartReading)
@@ -43,6 +54,66 @@ class PredictionPagingTest {
         assertEquals(12, engine.currentView.prediction!!.pageStart)
         engine.dispatch(BasicSkkAction.NextCandidatePage)
         assertEquals(2, dictionary.queries.size)
+    }
+
+    @Test fun `六件のページは保存済みの六件なら検索せず四件なら不足分を取得する`() {
+        val dictionary = Dictionary()
+        val engine = engine(dictionary, 6)
+        engine.dispatch(BasicSkkAction.NextCandidatePage)
+        assertEquals(6, engine.currentView.prediction!!.pageStart)
+        assertEquals(6, engine.currentView.prediction!!.pageSize)
+        assertEquals(listOf(16), dictionary.queries.map { it.limit })
+
+        engine.dispatch(BasicSkkAction.NextCandidatePage)
+        val next = engine.currentView.prediction!!
+        assertEquals(listOf(16, 32), dictionary.queries.map { it.limit })
+        assertEquals(12, next.pageStart)
+        assertEquals((12..17).map { "か候補$it" },
+            next.items.subList(next.pageStart, next.pageStart + next.pageSize).map { it.committedText })
+    }
+
+    @Test fun `広い先頭ページは取得済みの候補を先に表示して空きがある間だけ取得する`() {
+        val dictionary = Dictionary()
+        val engine = engine(dictionary, 40)
+        assertEquals(16, engine.currentView.prediction!!.pageSize)
+        assertEquals(listOf(16), dictionary.queries.map { it.limit })
+
+        assertTrue(engine.canExtendPredictionFirstPage())
+        assertEquals(32, engine.extendPredictionFirstPage().prediction!!.pageSize)
+        assertTrue(engine.canExtendPredictionFirstPage())
+        assertEquals(40, engine.extendPredictionFirstPage().prediction!!.pageSize)
+        assertFalse(engine.canExtendPredictionFirstPage())
+        assertEquals(listOf(16, 32, 48), dictionary.queries.map { it.limit })
+    }
+
+    @Test fun `全候補を先頭ページに表示できる場合だけページ送りの幅を使う`() {
+        val dictionary = Dictionary().apply { total = 10 }
+        val engine = engine(dictionary) { _, controls -> if (controls) 8 else 10 }
+        assertEquals(10, engine.currentView.prediction!!.pageSize)
+        assertFalse(engine.currentView.prediction!!.canNextPage)
+        assertFalse(engine.canExtendPredictionFirstPage())
+
+        dictionary.total = 11
+        engine.resetPredictionDemand()
+        val first = engine.dispatch(BasicSkkAction.RefreshPrediction).view.prediction!!
+        assertEquals(8, first.pageSize)
+        assertTrue(first.canNextPage)
+        engine.dispatch(BasicSkkAction.NextCandidatePage)
+        assertEquals(8, engine.currentView.prediction!!.pageStart)
+        assertEquals(3, engine.currentView.prediction!!.pageSize)
+        assertEquals(listOf(16, 16), dictionary.queries.map { it.limit })
+    }
+
+    @Test fun `一度の次ページ操作で必要な範囲を取得して辞書末尾で止まる`() {
+        val dictionary = Dictionary().apply { total = 36 }
+        val engine = engine(dictionary) { start, _ -> if (start == 0) 10 else 40 }
+        engine.dispatch(BasicSkkAction.NextCandidatePage)
+        val next = engine.currentView.prediction!!
+        assertEquals(listOf(16, 32, 48), dictionary.queries.map { it.limit })
+        assertEquals(10, next.pageStart)
+        assertEquals(26, next.pageSize)
+        assertFalse(next.canNextPage)
+        assertFalse(next.hasMore)
     }
 
     @Test fun `追加取得中は元のページを残し完了後に次のページへ進む`() {
@@ -69,7 +140,9 @@ class PredictionPagingTest {
         val dictionary = Dictionary()
         var capacity = 4
         val engine = BasicSkkEngine(dictionary, RegistrationPolicy(),
-            touchCandidatePageCapacityProvider = { _, _, _ -> capacity })
+            touchCandidatePageCapacityProvider = { items, start, _, _ ->
+                pageMeasurement(capacity, items.size - start)
+            })
         engine.dispatch(BasicSkkAction.SetTouchPrediction(true))
         engine.dispatch(BasicSkkAction.StartReading)
         engine.dispatch(BasicSkkAction.Text("ka", interpretCommands = false))
@@ -118,8 +191,8 @@ class PredictionPagingTest {
         assertEquals(listOf(16, 32, 48, 64), dictionary.queries.map { it.limit })
         val view = engine.currentView.prediction!!
         assertEquals(64, view.items.size)
-        assertEquals(63, view.pageStart)
-        assertEquals(1, view.pageSize)
+        assertEquals(60, view.pageStart)
+        assertEquals(4, view.pageSize)
         assertFalse(view.canNextPage)
         assertFalse(view.hasMore)
     }
@@ -141,6 +214,40 @@ class PredictionPagingTest {
         assertEquals(16, dictionary.queries.last().limit)
         assertEquals(0, engine.currentView.prediction!!.pageStart)
     }
+    @Test fun `追加取得の失敗後も先頭範囲の残りを次ページで選べる`() {
+        val dictionary = Dictionary()
+        val engine = engine(dictionary, 6)
+        engine.dispatch(BasicSkkAction.NextCandidatePage)
+        dictionary.failure = PredictionSearchFailure.RESULT_LIMIT
+        engine.dispatch(BasicSkkAction.NextCandidatePage)
+        val failed = engine.currentView.prediction!!
+        assertEquals(6, failed.pageStart)
+        assertTrue(failed.canNextPage)
+        assertEquals(PredictionSearchFailure.RESULT_LIMIT, failed.failure)
+
+        engine.dispatch(BasicSkkAction.NextCandidatePage)
+        val tail = engine.currentView.prediction!!
+        assertEquals(12, tail.pageStart)
+        assertEquals(4, tail.pageSize)
+        assertFalse(tail.canNextPage)
+        assertEquals(listOf(16, 32), dictionary.queries.map { it.limit })
+        assertEquals("か候補15", engine.dispatch(BasicSkkAction.CommitPrediction(15)).commit)
+    }
+
+    @Test fun `途中から取得結果が短くなっても確定済みの候補を失わない`() {
+        val dictionary = Dictionary()
+        val engine = engine(dictionary, 6)
+        engine.dispatch(BasicSkkAction.NextCandidatePage)
+        dictionary.total = 5
+        val current = engine.dispatch(BasicSkkAction.NextCandidatePage).view.prediction!!
+        assertEquals(6, current.pageStart)
+        assertEquals(16, current.items.size)
+        assertTrue(current.canNextPage)
+        engine.dispatch(BasicSkkAction.NextCandidatePage)
+        assertEquals(12, engine.currentView.prediction!!.pageStart)
+        assertEquals(4, engine.currentView.prediction!!.pageSize)
+    }
+
     @Test fun `登録の内部予測は独立して取得し空の登録から戻ると外側のページを復元する`() {
         val dictionary = Dictionary()
         val engine = engine(dictionary)
