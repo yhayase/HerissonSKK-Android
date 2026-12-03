@@ -12,6 +12,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -28,6 +29,7 @@ import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.UUID
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -335,6 +337,160 @@ class SafDictionaryE2eTest {
                 removeFiles(backup, fixture, learned, exported, restored, systemFixture, recovery)
             }
         }
+    }
+
+    @Test fun touchCandidatesFillTheViewportAndPagePastTheFirstPredictionBatch() =
+        withTouchKeysThroughSettings(instrumentation, ::checkTouchCandidatePages)
+
+    private fun checkTouchCandidatePages() {
+        val path = "$DOWNLOADS/skk-saf-e2e-${UUID.randomUUID()}-pages.utf8.txt"
+        val source = fileName(path)
+        // 同じ幅の短い候補を、初回の予測取得件数を超えるように並べます。
+        val short = "天地玄黄宇宙洪荒日月盈昃辰宿列張寒来暑往秋収冬蔵閏余成歳律呂調陽".map { "試験$it" }
+        // 1列に2件収まり、本文を折り返さずにページ送りを確認できる幅にします。
+        val long = listOf("甲", "乙", "丙").map { it.repeat(16) }
+        val exact = short.take(9)
+        val dictionary = listOf(
+            "ぬめそ /${exact.joinToString("/")}/",
+            "ぬめそら /${short.drop(exact.size).joinToString("/")}/",
+            "らめそ /${long.joinToString("/")}/",
+        ).joinToString("\n", postfix = "\n")
+        var importStarted = false
+        try {
+            writeFile(path, dictionary.toByteArray(StandardCharsets.UTF_8))
+            openDictionarySettings()
+            importStarted = true
+            addSystemDictionary(source)
+            applyDictionaryChanges()
+
+            fun firstShortPage(): List<String> {
+                val page = awaitTouchCandidatePage(short, short.first())
+                assertTrue("初回取得の残りが1ページ未満になる試験幅が必要です: $page", page.size in 9..15)
+                assertEquals(short.take(page.size), page)
+                return page
+            }
+
+            withTouchEditor { editor ->
+                type("Numeso")
+                awaitText(editor, "ぬめそ")
+                tapConversionSpace()
+                // より長い読みを含む予測を終え、完全一致候補だけになってから選びます。
+                awaitNode("完全一致候補の末尾へ切り替わりません") { root ->
+                    descendants(touchCandidateContainer(root)).firstOrNull {
+                        it.isVisibleToUser && !it.isEnabled && it.contentDescription == "次の候補ページ"
+                    }
+                }
+                assertEquals(exact, awaitTouchCandidatePage(short, short.first()))
+                tapTouchCandidate(short[7])
+                awaitCommittedText(editor, short[7])
+            }
+
+            withTouchEditor { editor ->
+                type("Nume")
+                awaitText(editor, "ぬめ")
+                firstShortPage()
+                tapTouchCandidate(short[7])
+                awaitCommittedText(editor, short[7])
+            }
+
+            withTouchEditor { editor ->
+                type("Nume")
+                awaitText(editor, "ぬめ")
+                val first = firstShortPage()
+                tapImeNode(awaitTouchControl("次の候補ページ"))
+                val next = awaitTouchCandidatePage(short, short[first.size])
+                assertEquals("1回の次ページ操作で順位を保ち、取得範囲をまたいで表示します",
+                    short.drop(first.size).take(first.size), next)
+                tapImeNode(awaitTouchControl("前の候補ページ"))
+                assertEquals(first, awaitTouchCandidatePage(short, short.first()))
+            }
+
+            withTouchEditor { editor ->
+                type("Rameso")
+                awaitText(editor, "らめそ")
+                tapConversionSpace()
+                assertEquals(long.take(2), awaitTouchCandidatePage(long, long.first()))
+                tapConversionSpace()
+                assertEquals(long.drop(2), awaitTouchCandidatePage(long, long[2]))
+                tapTouchCandidate(long[2])
+                awaitCommittedText(editor, long[2])
+            }
+        } finally {
+            try {
+                if (importStarted) {
+                    openDictionarySettings()
+                    check(removeSystemIfPresent(source)) { "試験用辞書を削除できません: $source" }
+                    applyDictionaryChanges()
+                }
+            } finally {
+                removeFiles(path)
+            }
+        }
+    }
+
+    private fun withTouchEditor(block: (EditText) -> Unit) {
+        val intent = android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
+            .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
+        ActivityScenario.launch<InputTestActivity>(intent).use { scenario ->
+            val editor = scenario.editorStartingWith("送信")
+            scenario.onActivity { editor.requestFocus() }
+            awaitIme(editor)
+            scenario.onActivity {
+                editor.context.getSystemService(InputMethodManager::class.java)
+                    .showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+            }
+            awaitTouchControl("10キーへ切替", "QWERTYへ切替")
+            block(editor)
+        }
+    }
+
+    private fun awaitTouchCandidatePage(words: List<String>, head: String): List<String> {
+        var page = emptyList<String>()
+        awaitNode("候補ページの先頭が $head になりません") { root ->
+            val container = touchCandidateContainer(root) ?: return@awaitNode null
+            val viewport = Rect().also(container::getBoundsInScreen)
+            val tiles = descendants(container).mapNotNull { node ->
+                val word = node.contentDescription?.toString()
+                if (word !in words || !node.isVisibleToUser || !node.isClickable) return@mapNotNull null
+                val bounds = Rect().also(node::getBoundsInScreen)
+                if (bounds.isEmpty || !viewport.contains(bounds)) null else checkNotNull(word) to bounds
+            }
+            // 2段表示は列の上から下へ順位順に並びます。
+            page = tiles.sortedWith(compareBy({ it.second.left }, { it.second.top })).map { it.first }
+            container.takeIf { page.firstOrNull() == head }
+        }
+        return page
+    }
+
+    private fun touchCandidateContainer(root: AccessibilityNodeInfo): AccessibilityNodeInfo? =
+        root.takeIf { it.packageName?.toString() == SKK_PACKAGE }
+            ?.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/candidate_status_container")
+            ?.firstOrNull { it.isVisibleToUser }
+
+    private fun tapTouchCandidate(word: String) = tapImeNode(awaitNode("候補をタップできません: $word") { root ->
+        descendants(touchCandidateContainer(root)).firstOrNull {
+            it.isVisibleToUser && it.isClickable && it.contentDescription?.toString() == word
+        }
+    })
+
+    private fun tapConversionSpace() {
+        device.waitForIdle()
+        tapImeNode(awaitTouchControl("変換", "空白", "␣", windowType = AccessibilityWindowInfo.TYPE_INPUT_METHOD))
+    }
+
+    private fun awaitTouchControl(vararg labels: String, windowType: Int? = null): AccessibilityNodeInfo =
+        awaitNode("画面キーボードの操作がありません: ${labels.joinToString()}", windowType) { root ->
+            root.takeIf { it.packageName?.toString() == SKK_PACKAGE }?.let { descendants(it) }?.firstOrNull { node ->
+                node.isVisibleToUser && node.isEnabled && node.isClickable &&
+                    listOf(node.text, node.contentDescription).any { it?.toString() in labels }
+            }
+        }
+
+    private fun tapImeNode(node: AccessibilityNodeInfo) {
+        val bounds = Rect().also(node::getBoundsInScreen)
+        assertTrue("タップ可能な範囲がありません: ${node.contentDescription}", !bounds.isEmpty)
+        assertTrue(device.click(bounds.centerX(), bounds.centerY()))
+        instrumentation.waitForIdleSync()
     }
 
     private fun openDictionarySettings() {
@@ -742,10 +898,15 @@ class SafDictionaryE2eTest {
         assertTrue(message, node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
     }
 
-    private fun awaitNode(message: String, find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?): AccessibilityNodeInfo {
+    private fun awaitNode(
+        message: String,
+        windowType: Int? = null,
+        find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
+    ): AccessibilityNodeInfo {
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline) {
-            automation.windows.asSequence().mapNotNull { it.root }.mapNotNull(find).firstOrNull()?.let { return it }
+            automation.windows.asSequence().filter { windowType == null || it.type == windowType }
+                .mapNotNull { it.root }.mapNotNull(find).firstOrNull()?.let { return it }
             SystemClock.sleep(POLL_MS)
         }
         throw AssertionError(message + "\n" + automation.windows.joinToString { window ->
