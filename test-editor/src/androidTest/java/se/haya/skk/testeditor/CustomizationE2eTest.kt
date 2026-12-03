@@ -2,6 +2,7 @@ package se.haya.skk.testeditor
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.UiAutomation
+import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.InputDevice
@@ -10,6 +11,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.Switch
@@ -34,6 +36,8 @@ class CustomizationE2eTest {
         }
     }
 
+    private var settingsPage = SETTINGS_INDEX_TITLE
+
     @Test fun publicCustomizationSaveAppliesToNewEditorAndResetRestoresDefaults() {
         openSettings()
         // 既存の個人設定を各ページで標準値へ戻し、独自割当てが試験へ混ざらないようにします。
@@ -49,8 +53,14 @@ class CustomizationE2eTest {
 
         // 標準表を UI から複製し、既存の ka 規則だけを置き換えます。
         choosePreference("ローマ字規則", "カスタム")
-        clickAppText("標準規則をコピーして編集")
-        clickAppText("ka → か")
+        tapPreference("標準規則をコピーして編集")
+        tapPreference("ka → か")
+        awaitNode("打つ文字が ka の規則を開けません") { root ->
+            root.takeIf(::isApp)?.let(::descendants)?.firstOrNull {
+                it.isVisibleToUser && it.isEditable && it.contentDescription?.toString() == "打つ文字" &&
+                    it.text?.toString() == "ka"
+            }
+        }
         setText("入力される文字", "か゚")
         clickDialogPositive("変更")
         saveCurrentPage()
@@ -80,10 +90,10 @@ class CustomizationE2eTest {
         saveCurrentPage()
         openCustomizationPage("キー操作とEmacs編集")
         choosePreference("Emacs キーバインド", "IME とアプリ")
-        clickAppText("半角カナ")
+        tapPreference("半角カナ")
         setText("半角カナ", "C-S-Q", standardPreference = true)
         clickDialogPositive(instrumentation.targetContext.getString(android.R.string.ok))
-        clickAppText("かな種別切替")
+        tapPreference("かな種別切替")
         setText("かな種別切替", "U-]", standardPreference = true)
         clickDialogPositive(instrumentation.targetContext.getString(android.R.string.ok))
         saveCurrentPage()
@@ -123,8 +133,7 @@ class CustomizationE2eTest {
 
     private fun selectTestAppMode(label: String) {
         openSettings()
-        clickAppText("アプリごとの編集キー")
-        awaitAppText("アプリ別 Emacs 編集")
+        openCustomizationPage("アプリごとの編集キー", "アプリ別 Emacs 編集")
         // 旧パッケージの同名アプリが共存しても、対象の ID で絞り込みます。
         val search = awaitNode("アプリ検索欄がありません") { root ->
             root.takeIf(::isApp)?.findAccessibilityNodeInfosByViewId("android:id/search_src_text")
@@ -133,14 +142,13 @@ class CustomizationE2eTest {
         assertTrue(search.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "se.haya.skk.testeditor")
         }))
-        val app = awaitNode("対象アプリがありません") { root ->
-            root.takeIf(::isApp)?.let(::descendants)?.firstOrNull {
+        tapPreference(instrumentation.targetContext.getString(R.string.app_name), matchesRow = { nodes ->
+            nodes.any {
                 val lines = it.text?.toString()?.lines().orEmpty()
                 it.viewIdResourceName == "android:id/summary" &&
                     lines.size == 3 && lines[2] == "se.haya.skk.testeditor"
             }
-        }
-        assertTrue(clickNodeOrParent(app))
+        })
         chooseDialogItem(label)
         awaitNode("アプリ別設定の保存が反映されません: $label") { root ->
             if (!isApp(root)) return@awaitNode null
@@ -159,8 +167,15 @@ class CustomizationE2eTest {
     }
 
     private fun chooseDialogItem(label: String) {
-        val option = awaitNode("選択肢がありません: $label") { root ->
-            descendants(root).firstOrNull { it.text?.toString() == label && it.isEnabled }
+        val option = awaitNode("選択ダイアログに項目がありません: $label") { root ->
+            // 現在値の要約にも同じ文字列があるため、ダイアログ内の選択肢に限定します。
+            val list = descendants(root).firstOrNull {
+                it.className?.toString() == "android.widget.ListView" && it.isVisibleToUser
+            } ?: return@awaitNode null
+            descendants(list).firstOrNull {
+                it.className?.toString() == "android.widget.CheckedTextView" &&
+                    it.text?.toString() == label && it.isEnabled && it.isVisibleToUser
+            }
         }
         assertTrue("選択肢を選べません: $label", clickNodeOrParent(option))
     }
@@ -489,39 +504,28 @@ class CustomizationE2eTest {
 
     private fun openSettings() {
         shell("am start -W -a android.intent.action.VIEW -f 0x14000000 -n $SKK_PACKAGE/.SettingsActivity")
-        awaitAppText("設定")
+        awaitSettingsTitle(SETTINGS_INDEX_TITLE)
     }
 
-    private fun openCustomizationPage(title: String) {
-        clickAppText(title)
-        awaitAppText(title)
+    private fun openCustomizationPage(label: String, title: String = label) {
+        tapPreference(label)
+        awaitSettingsTitle(title)
     }
 
     private fun choosePreference(title: String, choice: String) {
-        clickAppText(title)
-        val option = awaitNode("選択ダイアログに項目がありません: $choice") { root ->
-            // 現在値の要約にも同じ文字列があるため、開いたダイアログのリストに限定します。
-            if (!isApp(root)) return@awaitNode null
-            val list = descendants(root).firstOrNull {
-                it.className?.toString() == "android.widget.ListView" && it.isVisibleToUser
-            } ?: return@awaitNode null
-            descendants(list).firstOrNull { node ->
-                node.text?.toString() == choice && node.isEnabled && node.isVisibleToUser
-            }
-        }
-        assertTrue("選択肢を選べません: $choice", clickNodeOrParent(option))
+        tapPreference(title)
+        chooseDialogItem(choice)
     }
 
     private fun saveCurrentPage() {
-        clickAppText("保存")
-        // 保存後にウィンドウ一覧から設定画面のタイトルを取得できない場合があります。
-        awaitAppText("設定", includeActiveWindow = true)
+        clickPageButton("settings_save", "保存")
+        awaitSettingsTitle(SETTINGS_INDEX_TITLE)
     }
 
     private fun resetPages(vararg pages: String) {
         pages.forEach { page ->
             openCustomizationPage(page)
-            clickAppText("標準に戻す")
+            clickPageButton("settings_defaults", "標準に戻す")
             awaitAppText("この画面の設定を標準値に戻します。保存するまでは反映されません。")
             clickDialogPositive("標準に戻す")
             awaitAppText("標準値を表示しています。保存すると反映します。")
@@ -561,12 +565,8 @@ class CustomizationE2eTest {
     }
 
     private fun setSwitch(text: String, enabled: Boolean) {
-        val control = awaitNode("切替項目がありません: $text") { root ->
-            root.takeIf(::isApp)?.let { findPreferenceSwitch(it, text) }
-        }
-        if (control.isChecked != enabled) {
-            assertTrue("切替項目を更新できません: $text", clickNodeOrParent(control))
-        }
+        tapPreference(text, matchesRow = { nodes -> nodes.any { it.isCheckable } },
+            shouldTap = { nodes -> nodes.first { it.isCheckable }.isChecked != enabled })
         awaitNode("切替項目の値を確認できません: $text") { root ->
             root.takeIf(::isApp)?.let { findPreferenceSwitch(it, text)?.takeIf { node ->
                 node.isChecked == enabled
@@ -586,65 +586,141 @@ class CustomizationE2eTest {
             it.isCheckable && switchLabelMatches(it, title) }
     }
 
-    private fun clickAppText(text: String) {
+    private data class PreferencePosition(val windowId: Int, val rows: List<Pair<Int, Rect>>)
+
+    private fun preferencePosition(list: AccessibilityNodeInfo): PreferencePosition {
+        // 同じタイトルが残ったまま移動する場合も、行番号と画面上の位置で判別します。
+        val rows = buildList {
+            for (index in 0 until list.childCount) {
+                val row = list.getChild(index) ?: continue
+                if (row.refresh() && row.isVisibleToUser) {
+                    add((row.collectionItemInfo?.rowIndex ?: index) to Rect().also(row::getBoundsInScreen))
+                }
+            }
+        }
+        return PreferencePosition(list.windowId, rows)
+    }
+
+    private fun tapPreference(
+        title: String,
+        matchesRow: (List<AccessibilityNodeInfo>) -> Boolean = { true },
+        shouldTap: (List<AccessibilityNodeInfo>) -> Boolean = { true },
+    ) {
+        val device = UiDevice.getInstance(instrumentation)
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-        var scrollAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        var direction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        var visibleTitles = emptyList<String>()
+        var beforeScroll: PreferencePosition? = null
+        var lastPosition: PreferencePosition? = null
+        var stableSince = 0L
+        device.waitForIdle((deadline - SystemClock.uptimeMillis()).coerceAtLeast(1L))
         while (SystemClock.uptimeMillis() < deadline) {
-            val app = automation.windows.asSequence().mapNotNull { it.root }.firstOrNull(::isApp)
-            val node = descendants(app).firstOrNull {
-                val label = it.text?.toString()
-                it.isEnabled && label == text
+            val root = automation.rootInActiveWindow
+            val list = root?.takeIf { findSettingsTitle(it, settingsPage) != null }
+                ?.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/recycler_view")
+                ?.firstOrNull { it.refresh() && it.isVisibleToUser && it.collectionInfo != null }
+            val position = list?.let(::preferencePosition)
+            val now = SystemClock.uptimeMillis()
+            if (now >= deadline) break
+            if (position != lastPosition) {
+                lastPosition = position
+                stableSince = now
             }
-            if (node != null) {
-                assertTrue("操作項目を選べません: $text", clickNodeOrParent(node))
-                return
-            }
-            descendants(app).firstOrNull { it.isScrollable }?.let { scrollable ->
-                if (!scrollable.performAction(scrollAction)) {
-                    scrollAction = if (scrollAction == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) {
-                        AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-                    } else {
-                        AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            // スクロール要求の受理直後は元の位置のままです。移動と、その後の静止を別々に待ちます。
+            if (list != null && position != null && position.rows.isNotEmpty() && position != beforeScroll &&
+                now - stableSince >= VIEWPORT_STABLE_MS) {
+                beforeScroll = null
+                val viewport = Rect().also(list::getBoundsInScreen)
+                val titles = mutableListOf<String>()
+                for (index in 0 until list.childCount) {
+                    val row = list.getChild(index) ?: continue
+                    val nodes = descendants(row)
+                    val label = nodes.firstOrNull {
+                        it.viewIdResourceName == "android:id/title" && it.refresh() && it.isVisibleToUser
+                    } ?: continue
+                    titles += label.text.toString()
+                    if (label.text?.toString() != title || !label.isEnabled || !row.isClickable ||
+                        !row.isEnabled || !matchesRow(nodes)) continue
+                    val hit = Rect().also(label::getBoundsInScreen)
+                    if (!hit.intersect(viewport) || !hit.intersect(Rect().also(row::getBoundsInScreen))) continue
+                    if (SystemClock.uptimeMillis() >= deadline) break
+                    if (shouldTap(nodes)) {
+                        assertTrue("設定項目をタップできません: $settingsPage / $title ($hit)",
+                            device.click(hit.centerX(), hit.centerY()))
                     }
-                    scrollable.performAction(scrollAction)
+                    return
+                }
+                visibleTitles = titles
+                if (list.actionList.none { it.id == direction }) {
+                    direction = if (direction == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                        AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                }
+                if (SystemClock.uptimeMillis() >= deadline) break
+                if (list.actionList.any { it.id == direction } && list.performAction(direction)) {
+                    beforeScroll = position
                 }
             }
             SystemClock.sleep(POLL_MS)
         }
-        throw AssertionError("操作項目がありません: $text\n" + automation.windows.joinToString { window ->
-            "package=${window.root?.packageName}, nodes=${descendants(window.root).map { node ->
-                "${node.viewIdResourceName}:${node.text}:${node.isScrollable}"
-            }}"
-        })
+        throw AssertionError("設定項目を表示できません: $settingsPage / $title, 表示中=$visibleTitles, 移動待ち=${beforeScroll != null}, " +
+            settingsWindowSummary())
+    }
+
+    private fun clickPageButton(id: String, text: String) {
+        val button = awaitNode("操作ボタンがありません: $text") { root ->
+            root.takeIf(::isApp)?.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/$id")
+                ?.firstOrNull { it.isVisibleToUser && it.isEnabled && it.text?.toString() == text }
+        }
+        assertTrue("操作ボタンを選べません: $text", clickNodeOrParent(button))
     }
 
     private fun clickDialogPositive(text: String) {
         val node = awaitNode("確認操作がありません: $text") { root ->
             root.takeIf(::isApp)?.findAccessibilityNodeInfosByViewId("android:id/button1")
-                ?.firstOrNull { it.text?.toString() == text && it.isEnabled }
+                ?.firstOrNull { it.text?.toString() == text && it.isEnabled && it.isVisibleToUser }
         }
         assertTrue("確認操作を選べません: $text", clickNodeOrParent(node))
     }
 
-    private fun awaitAppText(text: String, includeActiveWindow: Boolean = false) {
-        awaitNode("画面表示が更新されません: $text", includeActiveWindow) { root ->
+    private fun awaitAppText(text: String) {
+        awaitNode("画面表示が更新されません: $text") { root ->
             root.takeIf(::isApp)?.findAccessibilityNodeInfosByText(text)
-                ?.firstOrNull { it.text?.toString() == text }
+                ?.firstOrNull { it.isVisibleToUser && it.text?.toString() == text }
         }
+    }
+
+    private fun awaitSettingsTitle(title: String) {
+        awaitNode("設定画面が表示されません: $title") { root ->
+            findSettingsTitle(root, title)
+        }
+        settingsPage = title
+    }
+
+    private fun findSettingsTitle(root: AccessibilityNodeInfo, title: String): AccessibilityNodeInfo? =
+        settingsToolbar(root)?.findAccessibilityNodeInfosByText(title)
+            ?.firstOrNull { it.isVisibleToUser && it.text?.toString() == title }
+
+    private fun settingsToolbar(root: AccessibilityNodeInfo): AccessibilityNodeInfo? =
+        root.takeIf(::isApp)?.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/settings_top_bar")?.firstOrNull()
+
+    private fun settingsWindowSummary(): String {
+        fun summary(root: AccessibilityNodeInfo?): String {
+            val views = root?.takeIf(::isApp)?.let(::descendants).orEmpty().asSequence()
+                .filter { it.isVisibleToUser && (it.text != null || it.contentDescription != null) }
+                .take(30).map { "${it.viewIdResourceName}:${it.text ?: it.contentDescription}" }.toList()
+            return "id=${root?.windowId}, package=${root?.packageName}, views=$views"
+        }
+        val active = summary(automation.rootInActiveWindow)
+        val listed = automation.windows.joinToString { window ->
+            "id=${window.id}, type=${window.type}, active=${window.isActive}, focused=${window.isFocused}, " +
+                summary(window.root)
+        }
+        return "serviceFlags=${automation.serviceInfo.flags}, active=[$active], listed=[$listed]"
     }
 
     private fun enableStatusDisplay() {
         openCustomizationPage("画面キーボードとモード表示")
-        val status = awaitNode("状態表示の設定がありません") { root ->
-            root.takeIf(::isApp)?.let { findPreferenceSwitch(it, "入力モードを表示する") }
-        }
-        if (!status.isChecked) {
-            assertTrue("状態表示を有効にできません", clickNodeOrParent(status))
-        }
-        awaitNode("状態表示が有効になりません") { root ->
-            root.takeIf(::isApp)?.let { findPreferenceSwitch(it, "入力モードを表示する")
-                ?.takeIf { node -> node.isChecked } }
-        }
+        setSwitch("入力モードを表示する", true)
         saveCurrentPage()
     }
 
@@ -771,22 +847,26 @@ class CustomizationE2eTest {
 
     private fun awaitNode(
         message: String,
-        includeActiveWindow: Boolean = false,
         find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
     ): AccessibilityNodeInfo {
         val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
         while (SystemClock.uptimeMillis() < deadline) {
-            automation.windows.asSequence().mapNotNull { it.root }.firstNotNullOfOrNull(find)?.let { return it }
-            if (includeActiveWindow) {
-                automation.rootInActiveWindow?.takeIf(::isApp)?.let(find)?.let { return it }
-            }
+            settingsRoots().firstNotNullOfOrNull(find)?.let { return it }
             SystemClock.sleep(POLL_MS)
         }
-        throw AssertionError(message + "\\n" + automation.windows.joinToString { window ->
-            "package=${window.root?.packageName}, nodes=${descendants(window.root).map { node ->
-                "${node.viewIdResourceName}:${node.text}:${node.contentDescription}"
-            }.take(100)}"
-        })
+        throw AssertionError("$message\n${settingsWindowSummary()}")
+    }
+
+    private fun settingsRoots(): Sequence<AccessibilityNodeInfo> = sequence {
+        // ウィンドウ一覧に設定がまだ載っていない遷移中も、現在の画面を先に調べます。
+        val active = automation.rootInActiveWindow?.takeIf { isApp(it) && it.isVisibleToUser }
+        if (active != null) yield(active)
+        // ダイアログの背後に見える Activity を、操作後の画面として扱わないようにします。
+        automation.windows.asSequence()
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isActive || it.isFocused) }
+            .mapNotNull { it.root }
+            .filter { isApp(it) && it.isVisibleToUser && it.windowId != active?.windowId }
+            .firstOrNull()?.let { yield(it) }
     }
 
     private fun clickNodeOrParent(node: AccessibilityNodeInfo): Boolean {
@@ -821,7 +901,9 @@ class CustomizationE2eTest {
     private companion object {
         const val SKK_PACKAGE = "se.haya.skk"
         const val SKK_IME = "$SKK_PACKAGE/.SkkInputMethodService"
+        const val SETTINGS_INDEX_TITLE = "設定"
         const val UI_TIMEOUT_MS = 10_000L
+        const val VIEWPORT_STABLE_MS = 150L
         const val POLL_MS = 25L
     }
 }

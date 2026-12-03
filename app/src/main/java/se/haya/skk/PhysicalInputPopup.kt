@@ -9,9 +9,14 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.View
+import android.view.ViewParent
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.CursorAnchorInfo
 import android.widget.TextView
+import androidx.core.view.OneShotPreDrawListener
+import androidx.core.view.doOnPreDraw
 
 /** IME の予約領域と独立した子窓です。入力先のフォーカスと窓外のタッチを奪いません。 */
 internal class PhysicalInputPopup(
@@ -32,6 +37,8 @@ internal class PhysicalInputPopup(
     }
     private val handler = Handler(Looper.getMainLooper())
     private val attached = mutableMapOf<View, Rect>()
+    private var positionRefreshListener: OneShotPreDrawListener? = null
+    private var positionRefreshTask: Runnable? = null
     private val hideMode = Runnable {
         remove(mode)
         onModeHidden()
@@ -62,7 +69,10 @@ internal class PhysicalInputPopup(
         if (showContent) {
             content.show(presentation)
             content.showRegistrationMode(modeText, presentation.expandedStatus)
-            layoutContent(parent, info)
+            val refreshMenuOnMove = Build.VERSION.SDK_INT == Build.VERSION_CODES.R &&
+                presentation.menuItems.isNotEmpty() && presentation.registration == null &&
+                !presentation.expandedStatus && !content.isDetailOpen
+            layoutContent(parent, info, refreshMenuOnMove)
         } else remove(content)
         if (presentation.expandedStatus) {
             remove(mode)
@@ -86,13 +96,65 @@ internal class PhysicalInputPopup(
         }
     }
 
-    private fun layoutContent(parent: View, info: CursorAnchorInfo?) {
+    private fun layoutContent(parent: View, info: CursorAnchorInfo?, refreshMenuOnMove: Boolean = false) {
         val viewport = viewport(parent)
         val width = minOf(viewport.width(),
             (CandidateStatusView.PHYSICAL_POPUP_WIDTH_DP * parent.resources.displayMetrics.density).toInt())
         content.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(viewport.height(), View.MeasureSpec.AT_MOST))
-        attach(parent, content, place(anchor(info, viewport), viewport, width, content.measuredHeight))
+        val previous = attached[content]
+        val box = place(anchor(info, viewport), viewport, width, content.measuredHeight)
+        attach(parent, content, box)
+        if (!refreshMenuOnMove || previous != box || attached[content] != box) cancelPositionRefresh()
+        if (refreshMenuOnMove && previous != null && previous != box && attached[content] == box &&
+            previous.width() == box.width() && previous.height() == box.height()) {
+            // Android 11 では移動後に古い座標が届くことがあります。最初の描画後に同じ窓の配置を一度更新します。
+            val root = content.parent ?: return
+            afterNextContentLayout {
+                val task = Runnable {
+                    positionRefreshTask = null
+                    if (!content.isAttachedToWindow || content.parent !== root || attached[content] != box) return@Runnable
+                    windows.updateViewLayout(content, content.layoutParams)
+                    afterNextContentLayout {
+                        if (content.parent === root && attached[content] == box) {
+                            notifyContentPositionChanged(root)
+                        }
+                    }
+                }
+                positionRefreshTask = task
+                handler.post(task)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun notifyContentPositionChanged(root: ViewParent) {
+        if (!content.isAttachedToWindow || !content.isShown ||
+            !content.context.getSystemService(AccessibilityManager::class.java).isEnabled) return
+
+        // 子ビューの候補や注釈を取り込まず、移動後の窓を読み上げ側へ通知します。
+        val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply {
+            setSource(content)
+            className = content.accessibilityClassName
+            packageName = content.context.packageName
+            isEnabled = content.isEnabled
+        }
+        if (!root.requestSendAccessibilityEvent(content, event)) event.recycle()
+    }
+
+    private fun cancelPositionRefresh() {
+        positionRefreshListener?.removeListener()
+        positionRefreshListener = null
+        positionRefreshTask?.let { handler.removeCallbacks(it) }
+        positionRefreshTask = null
+    }
+
+    private fun afterNextContentLayout(action: () -> Unit) {
+        positionRefreshListener?.removeListener()
+        positionRefreshListener = content.doOnPreDraw {
+            positionRefreshListener = null
+            action()
+        }
     }
 
     private fun attach(parent: View, view: View, box: Rect) {
@@ -130,6 +192,7 @@ internal class PhysicalInputPopup(
     }
 
     private fun remove(view: View) {
+        if (view === content) cancelPositionRefresh()
         if (attached.remove(view) != null) windows.removeViewImmediate(view)
     }
 
