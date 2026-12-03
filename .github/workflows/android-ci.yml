@@ -163,6 +163,10 @@ jobs:
         timeout-minutes: 65
         run: |
           export SKK_CI_ROBOLECTRIC_DIR="$RUNNER_TEMP/skk-robolectric"
+          # Kotlin のデーモンは Gradle の上限を継承するため、従来の 2 GiB を指定します。
+          printf '%s\n' \
+            'org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8' \
+            'kotlin.daemon.jvmargs=-Xmx2g' > "$GRADLE_USER_HOME/gradle.properties"
           python3 scripts/verify-local.py --offline --prepared-debug-apks "$RUNNER_TEMP/skk-prepared-apks"
       - name: 検証記録を保存
         if: always()
