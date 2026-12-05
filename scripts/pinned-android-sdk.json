@@ -1,0 +1,43 @@
+{
+  "emulator_version": "37.3.10.0",
+  "emulator_build_id": "16970787",
+  "system_image_package": "system-images;android-30;google_apis;x86_64",
+  "system_image_revision": "16",
+  "system_image_fingerprint": "google/sdk_gphone_x86_64/generic_x86_64_arm64:11/RSR1.240422.006/12134477:userdebug/dev-keys",
+  "cmdline_tools_version": "12.0",
+  "platform_tools_version": "37.0.3",
+  "archives": [
+    {
+      "url": "https://dl.google.com/android/repository/emulator-linux_x64-16970787.zip",
+      "filename": "emulator-linux_x64-16970787.zip",
+      "size": 350068887,
+      "sha256": "a4405349d8a9c52136ab7861e5331dc40e85574bd91cb8889a298a2ff4c52e26",
+      "archive_root": "emulator",
+      "destination": "emulator"
+    },
+    {
+      "url": "https://dl.google.com/android/repository/sys-img/google_apis/x86_64-30_r16.zip",
+      "filename": "google-apis-x86_64-30-r16.zip",
+      "size": 1438186618,
+      "sha256": "daae27654be74ae83a484daea4db2c0c77b4f4ad661a645bd5f36d96ce03e4d5",
+      "archive_root": "x86_64",
+      "destination": "system-images/android-30/google_apis/x86_64"
+    },
+    {
+      "url": "https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip",
+      "filename": "platform-tools_r37.0.3-linux.zip",
+      "size": 9571024,
+      "sha256": "214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1",
+      "archive_root": "platform-tools",
+      "destination": "platform-tools"
+    },
+    {
+      "url": "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip",
+      "filename": "commandlinetools-linux-11076708_latest.zip",
+      "size": 153607504,
+      "sha256": "2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258",
+      "archive_root": "cmdline-tools",
+      "destination": "cmdline-tools/12.0"
+    }
+  ]
+}
