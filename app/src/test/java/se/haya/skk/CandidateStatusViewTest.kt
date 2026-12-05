@@ -19,6 +19,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import se.haya.skk.core.TouchCandidatePageMeasurement
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26, 35])
@@ -224,10 +225,63 @@ class CandidateStatusViewTest {
     fun `ページ件数は実際の候補幅から計算する`() {
         val view = CandidateStatusView(RuntimeEnvironment.getApplication())
         layout(view, 640)
-        val short = view.pageCapacity(List(7) { "候補" }, 0)
-        val long = view.pageCapacity(List(7) { "非常に長い候補".repeat(400) }, 0)
+        val short = view.measureTouchPage(List(7) { "候補" }, 0).count
+        val long = view.measureTouchPage(List(7) { "非常に長い候補".repeat(400) }, 0).count
         assertTrue(short > long)
         assertEquals(2, long)
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(sdk = [35], qualifiers = "w760dp-h800dp")
+    fun `短い画面候補は一段に7件を超えて並び8件目もタップできる`() {
+        val view = CandidateStatusView(RuntimeEnvironment.getApplication()).apply { reserveTouchViewport = true }
+        val items = ('A'..'L').mapIndexed { index, letter ->
+            CandidateMenuItem(' ', letter.toString(), target = CandidateTapTarget(1, 1, index, Any(), 0))
+        }
+        layout(view, 760)
+        assertEquals(items.size, view.measureTouchPage(items.map { it.text }, 0).count)
+
+        view.show(CandidateStatusPresentation("", menuItems = items, showPageControls = true))
+        layout(view, 760)
+        val tiles = descendants(view).filter { tile -> items.any { it.text == tile.contentDescription } }
+        assertEquals(items.map { it.text }, tiles.map { it.contentDescription })
+        assertEquals(1, tiles.map { it.parent }.distinct().size)
+        var tapped: CandidateTapTarget? = null
+        view.setOnCandidateTapListener { tapped = it }
+        assertTrue(tiles[7].performClick())
+        assertSame(items[7].target, tapped)
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(sdk = [35], qualifiers = "w320dp-h800dp")
+    fun `長い下段が収まらない列でも上段の候補を順位順に表示する`() {
+        val view = CandidateStatusView(RuntimeEnvironment.getApplication()).apply { reserveTouchViewport = true }
+        val long = "長".repeat(LongCandidateBodyView.CHUNK_SIZE + 1)
+        val texts = listOf("A", "B", "C", long)
+        val items = texts.map { CandidateMenuItem(' ', it) }
+        layout(view, 320)
+        assertEquals(TouchCandidatePageMeasurement(3, false), view.measureTouchPage(texts, 0))
+        assertEquals(TouchCandidatePageMeasurement(1, true), view.measureTouchPage(texts, 3))
+        assertEquals(TouchCandidatePageMeasurement(2, false), view.measureTouchPage(listOf(long, "A"), 0))
+
+        view.show(CandidateStatusPresentation("", menuItems = items, showPageControls = true))
+        layout(view, 320)
+        val tileA = descendants(view).single { it.contentDescription == "A" }
+        val tileB = descendants(view).single { it.contentDescription == "B" }
+        val tileC = descendants(view).single { it.contentDescription == "C" }
+        assertSame(tileA.parent, tileC.parent)
+        assertEquals(tileA.left, tileB.left)
+        val blank = (tileB.parent as android.view.ViewGroup).getChildAt(1)
+        assertEquals(tileC.left, blank.left)
+        assertEquals(tileC.width, blank.width)
+        assertTrue(descendants(view).none { it is LongCandidateBodyView })
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(sdk = [35], qualifiers = "w320dp-h800dp")
+    fun `ページ操作を表示しないときはその分の幅を候補に使える`() {
+        val view = CandidateStatusView(RuntimeEnvironment.getApplication()).apply { reserveTouchViewport = true }
+        val texts = listOf("AAAAAAAAAA", "BBBBBBBBBB", "CCCCCCCCCC")
+        layout(view, 320)
+        assertEquals(2, view.measureTouchPage(texts, 0, pageControls = true).count)
+        assertEquals(3, view.measureTouchPage(texts, 0, pageControls = false).count)
     }
 
     @Test
@@ -568,7 +622,7 @@ class CandidateStatusViewTest {
         layout(view, 760)
         assertEquals(wideHeight, view.measuredHeight)
         assertEquals(1, tiles().map { it.parent }.distinct().size)
-        assertEquals(1, view.pageCapacity(long, 0))
+        assertEquals(1, view.measureTouchPage(long, 0).count)
         tiles().forEach { it.performClick() }
         assertEquals(listOf(0, 1, 2, 3), selected)
         val pageButtons = descendants(view).filterIsInstance<Button>().filter { it.text in listOf("◀", "▶") }
@@ -576,7 +630,7 @@ class CandidateStatusViewTest {
 
         layout(view, 390)
         assertTrue(view.measuredHeight > wideHeight)
-        assertEquals(2, view.pageCapacity(long, 0))
+        assertEquals(2, view.measureTouchPage(long, 0).count)
         assertSame(tiles()[0].parent, tiles()[2].parent)
         assertSame(tiles()[1].parent, tiles()[3].parent)
         assertEquals(tiles()[0].left, tiles()[1].left)
@@ -592,7 +646,7 @@ class CandidateStatusViewTest {
         fun capacity(context: android.content.Context): Int {
             val view = CandidateStatusView(context).apply { reserveTouchViewport = true }
             layout(view, 760)
-            return view.pageCapacity(texts, 0)
+            return view.measureTouchPage(texts, 0).count
         }
         assertEquals(1, capacity(normal))
         assertEquals(2, capacity(large))

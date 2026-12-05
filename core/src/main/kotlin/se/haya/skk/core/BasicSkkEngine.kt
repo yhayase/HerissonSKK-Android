@@ -189,6 +189,9 @@ data class LabeledCandidate(
     val index: Int,
 )
 
+/** 表示できる件数と、既知の候補すべてに加えて最小幅の候補を収められるかを表します。 */
+data class TouchCandidatePageMeasurement(val count: Int, val canFitMore: Boolean)
+
 /** 入力先 composition と候補 UI を一度に更新する完全なスナップショットです。 */
 data class BasicSkkView(
     val composing: String?,
@@ -239,7 +242,8 @@ class BasicSkkEngine(
     private val candidateDisplayConfig: CandidateDisplayConfig = CandidateDisplayConfig(),
     private val candidatePageSizeProvider: () -> Int = { candidateDisplayConfig.fixedPageSize },
     private val candidatePageCapacityProvider: ((List<DictionaryCandidate>, Int) -> Int)? = null,
-    private val touchCandidatePageCapacityProvider: ((List<DictionaryCandidate>, Int, Boolean) -> Int)? = null,
+    private val touchCandidatePageCapacityProvider:
+        ((List<DictionaryCandidate>, Int, Boolean, Boolean) -> TouchCandidatePageMeasurement)? = null,
 ) {
     constructor(dictionary: BasicSkkDictionary) : this(dictionary, RegistrationPolicy())
 
@@ -283,6 +287,7 @@ class BasicSkkEngine(
     private var prediction: PredictionView? = null
     private var predictionDemand = PredictionDemand()
     private var predictionDemandEpoch = 0L
+    private var readingPrediction = false
 
     /** 辞書更新時に、以前の順位と追加取得要求を破棄します。 */
     fun resetPredictionDemand() {
@@ -344,7 +349,8 @@ class BasicSkkEngine(
             clearPreferredEditColumn()
         }
         if (action == BasicSkkAction.RefreshPrediction) {
-            refreshPrediction(force = true)
+            if (readingPrediction) return result(Outcome(false))
+            refreshPrediction()
             return result(Outcome(true))
         }
         if (deletion != null) {
@@ -357,8 +363,11 @@ class BasicSkkEngine(
         }
         completionCycle?.let { return dispatchCompletionCycle(action, it) }
         when (action) {
-            BasicSkkAction.CompleteForward -> return result(startManualCompletion(forward = true))
-            BasicSkkAction.CompleteBackward -> return result(startManualCompletion(forward = false))
+            BasicSkkAction.CompleteForward, BasicSkkAction.CompleteBackward -> {
+                val outcome = startManualCompletion(forward = action == BasicSkkAction.CompleteForward)
+                refreshPrediction()
+                return result(outcome)
+            }
             BasicSkkAction.AcceptDynamicCompletion -> return result(acceptDynamicCompletion())
             else -> Unit
         }
@@ -465,7 +474,7 @@ class BasicSkkEngine(
         return result.copy(view = view())
     }
 
-    private fun refreshPrediction(force: Boolean = false) {
+    private fun refreshPrediction() {
         if (!touchPredictionEnabled || deletion != null || registrations.lastOrNull()?.savingToken != null ||
             phase != InputPhase.READING && phase != InputPhase.ABBREV ||
             okuriBoundary != null || okuriConsonant != null || okuriText().isNotEmpty() ||
@@ -509,49 +518,122 @@ class BasicSkkEngine(
             alternativePrefixes = prefixes.drop(1),
             limit = PREDICTION_BATCH_SIZE,
         )
-        val key = PredictionDemandKey(query, mode, readingStartMode, phase, predictionDemandEpoch)
+        val key = PredictionDemandKey(query, fallback, mode, readingStartMode, phase, predictionDemandEpoch)
         if (predictionDemand.key != key) {
-            predictionDemand = PredictionDemand(key = key)
+            predictionDemand = PredictionDemand(key = key, awaitingResult = true)
             prediction = null
-        } else if (!force && prediction != null && prediction?.failure != PredictionSearchFailure.PENDING) return
-        val previous = prediction
-        when (val found = dictionary.predict(query.copy(limit = predictionDemand.limit))) {
-            is PredictionSearchResult.Ready -> {
-                prediction = PredictionView(
-                    items = found.items.take(predictionDemand.limit).map(::renderPredictionItem),
-                    hasMore = found.hasMore && predictionDemand.limit < PredictionQuery.MAX_RESULTS,
-                )
-                val requested = predictionDemand.requestedStart
-                if (requested != null && requested < prediction!!.items.size) {
-                    predictionDemand = predictionDemand.copy(
-                        starts = predictionDemand.starts.take(predictionDemand.position + 1) + requested,
-                        position = predictionDemand.position + 1,
-                    )
+        }
+        fetchPrediction()
+    }
+
+    private fun fetchPrediction() {
+        if (!predictionDemand.awaitingResult || readingPrediction) return
+        val key = checkNotNull(predictionDemand.key)
+        readingPrediction = true
+        try {
+            while (predictionDemand.awaitingResult) {
+                val limit = predictionDemand.limit
+                val previous = prediction
+                when (val found = dictionary.predict(key.query.copy(limit = limit))) {
+                    is PredictionSearchResult.Ready -> {
+                        if (found.items.size < (previous?.items?.size ?: 0)) {
+                            failPredictionRequest(PredictionSearchFailure.UNAVAILABLE)
+                            break
+                        }
+                        finishPredictionBatch(PredictionView(
+                            items = found.items.take(limit).map(::renderPredictionItem),
+                            hasMore = found.hasMore && limit < PredictionQuery.MAX_RESULTS,
+                            loadingMore = previous?.loadingMore == true,
+                        ))
+                    }
+                    PredictionSearchResult.ConfirmedEmpty -> {
+                        if (previous == null || previous.items.isEmpty()) {
+                            finishPredictionBatch(PredictionView(fallbackText = key.fallbackText))
+                        } else failPredictionRequest(PredictionSearchFailure.UNAVAILABLE)
+                    }
+                    is PredictionSearchResult.Indeterminate -> {
+                        if (found.failure == PredictionSearchFailure.PENDING) {
+                            if (previous == null || previous.items.isEmpty()) {
+                                prediction = PredictionView(failure = found.failure)
+                            }
+                            break
+                        }
+                        failPredictionRequest(found.failure)
+                    }
                 }
-                predictionDemand = predictionDemand.copy(requestedStart = null)
             }
-            PredictionSearchResult.ConfirmedEmpty -> {
-                predictionDemand = predictionDemand.copy(requestedStart = null)
-                prediction = PredictionView(fallbackText = fallback)
-            }
-            is PredictionSearchResult.Indeterminate -> {
-                val extending = predictionDemand.requestedStart != null && !previous?.items.isNullOrEmpty()
-                val pending = found.failure == PredictionSearchFailure.PENDING
-                prediction = if (extending) previous!!.copy(
-                    failure = found.failure, loadingMore = pending, hasMore = pending && previous.hasMore,
-                ) else PredictionView(failure = found.failure)
-                if (!pending) predictionDemand = predictionDemand.copy(requestedStart = null)
-            }
+        } finally {
+            readingPrediction = false
         }
         updatePredictionPage()
+    }
+
+    private fun finishPredictionBatch(current: PredictionView) {
+        prediction = current
+        val remeasureFirstPage = predictionDemand.position == 0 && predictionDemand.requestedStart == null
+        predictionDemand = predictionDemand.copy(
+            awaitingResult = false,
+            capacities = if (remeasureFirstPage) emptyMap() else predictionDemand.capacities,
+        )
+        resolveRequestedPredictionPage()
+    }
+
+    private fun failPredictionRequest(failure: PredictionSearchFailure) {
+        predictionDemand = predictionDemand.copy(awaitingResult = false, requestedStart = null)
+        prediction = (prediction ?: PredictionView()).copy(failure = failure, hasMore = false, loadingMore = false)
+    }
+
+    /** 公開した先頭ページに候補を追加できる場合だけ、次の取得範囲を要求します。 */
+    fun canExtendPredictionFirstPage(): Boolean {
+        val current = prediction ?: return false
+        return current.pageStart == 0 && current.pageSize == current.items.size && current.hasMore &&
+            !predictionDemand.awaitingResult && current.items.isNotEmpty() &&
+            measurePredictionPage(current, 0).canFitMore
+    }
+
+    /** 最初の取得結果を表示した後に呼び出します。 */
+    fun extendPredictionFirstPage(): BasicSkkView {
+        if (canExtendPredictionFirstPage()) {
+            advancePredictionLimit()
+            fetchPrediction()
+        }
+        return view()
+    }
+
+    private fun advancePredictionLimit() {
+        predictionDemand = predictionDemand.copy(
+            limit = (predictionDemand.limit + PREDICTION_BATCH_SIZE).coerceAtMost(PredictionQuery.MAX_RESULTS),
+            awaitingResult = true,
+        )
+    }
+
+    private fun resolveRequestedPredictionPage() {
+        val requested = predictionDemand.requestedStart ?: return
+        val current = checkNotNull(prediction)
+        if (predictionPageNeedsMore(current, requested)) {
+            advancePredictionLimit()
+            return
+        }
+        if (requested < current.items.size) goToPredictionPage(requested)
+        predictionDemand = predictionDemand.copy(requestedStart = null)
+        prediction = current.copy(loadingMore = false)
+    }
+
+    private fun predictionPageNeedsMore(current: PredictionView, start: Int): Boolean =
+        current.hasMore && (start >= current.items.size || measurePredictionPage(current, start).canFitMore)
+
+    private fun goToPredictionPage(start: Int) {
+        predictionDemand = predictionDemand.copy(
+            starts = predictionDemand.starts.take(predictionDemand.position + 1) + start,
+            position = predictionDemand.position + 1,
+        )
     }
 
     private fun updatePredictionPage() {
         val current = prediction ?: return
         val start = predictionDemand.starts[predictionDemand.position]
         val size = if (current.items.isEmpty()) 0 else predictionDemand.capacities[start] ?: run {
-            val displayed = current.items.map { it.candidate.copy(text = it.committedText) }
-            val capacity = measurePredictionPageCapacity(displayed, start)
+            val capacity = measurePredictionPage(current, start).count
             predictionDemand = predictionDemand.copy(capacities = predictionDemand.capacities + (start to capacity))
             capacity
         }
@@ -563,37 +645,46 @@ class BasicSkkEngine(
         if (updated != current) prediction = updated
     }
 
-    private fun measurePredictionPageCapacity(displayed: List<DictionaryCandidate>, start: Int): Int =
-        (measureTouchPageCapacity(displayed, start)
-            ?: candidatePageSizeProvider()).coerceIn(1, candidateDisplayConfig.labels.length)
-            .coerceAtMost((displayed.size - start).coerceAtLeast(1))
+    private fun measurePredictionPage(current: PredictionView, start: Int): TouchCandidatePageMeasurement {
+        val displayed = object : AbstractList<DictionaryCandidate>() {
+            override val size: Int get() = current.items.size
+            override fun get(index: Int): DictionaryCandidate = current.items[index].let {
+                it.candidate.copy(text = it.committedText)
+            }
+        }
+        val remaining = displayed.size - start
+        fun measure(pageControls: Boolean): TouchCandidatePageMeasurement {
+            val measured = measureTouchPageCapacity(displayed, start, pageControls) ?: run {
+                val capacity = candidatePageSizeProvider().coerceAtLeast(1)
+                TouchCandidatePageMeasurement(capacity, capacity > remaining)
+            }
+            val count = measured.count.coerceIn(1, remaining)
+            return TouchCandidatePageMeasurement(count, count == remaining && measured.canFitMore)
+        }
+        if (start == 0 && !current.hasMore) {
+            val withoutControls = measure(pageControls = false)
+            if (withoutControls.count == remaining) return withoutControls
+        }
+        return measure(pageControls = true)
+    }
 
     private fun movePredictionPage(forward: Boolean): Outcome {
         val current = prediction ?: return Outcome(true)
         if (!forward) {
-            if (predictionDemand.position > 0) {
-                // 追加取得中は表示位置を固定し、完了時の移動先を一意にします。
-                if (current.loadingMore) return Outcome(true)
-                predictionDemand = predictionDemand.copy(position = predictionDemand.position - 1)
-            }
+            if (current.canPreviousPage) predictionDemand = predictionDemand.copy(position = predictionDemand.position - 1)
         } else {
             if (!current.canNextPage) return Outcome(true)
             val next = current.pageStart + current.pageSize
-            if (next >= current.items.size) {
-                predictionDemand = predictionDemand.copy(
-                    limit = (predictionDemand.limit + PREDICTION_BATCH_SIZE).coerceAtMost(PredictionQuery.MAX_RESULTS),
-                    requestedStart = next,
-                )
+            if (predictionPageNeedsMore(current, next)) {
+                predictionDemand = predictionDemand.copy(requestedStart = next)
+                if (!predictionDemand.awaitingResult) advancePredictionLimit()
                 prediction = current.copy(
                     failure = PredictionSearchFailure.PENDING, loadingMore = true,
                     canNextPage = false, canPreviousPage = false,
                 )
                 return Outcome(true)
             }
-            predictionDemand = predictionDemand.copy(
-                starts = predictionDemand.starts.take(predictionDemand.position + 1) + next,
-                position = predictionDemand.position + 1,
-            )
+            goToPredictionPage(next)
         }
         updatePredictionPage()
         return Outcome(true)
@@ -657,37 +748,39 @@ class BasicSkkEngine(
     }
 
     private fun dispatchCompletionCycle(action: BasicSkkAction, cycle: CompletionCycle): BasicSkkResult {
-        return when (action) {
+        val outcome = when (action) {
             BasicSkkAction.CompleteForward -> {
                 if (cycle.index == cycle.values.lastIndex) {
-                    result(Outcome(true, notice = "これより後の補完候補はありません"))
+                    Outcome(true, notice = "これより後の補完候補はありません")
                 } else {
                     cycle.index++
                     applyCompletion(cycle.values[cycle.index])
-                    result(Outcome(true))
+                    Outcome(true)
                 }
             }
             BasicSkkAction.CompleteBackward -> {
                 if (cycle.index == 0) {
-                    result(Outcome(true, notice = "これより前の補完候補はありません"))
+                    Outcome(true, notice = "これより前の補完候補はありません")
                 } else {
                     cycle.index--
                     applyCompletion(cycle.values[cycle.index])
-                    result(Outcome(true))
+                    Outcome(true)
                 }
             }
             BasicSkkAction.Cancel -> {
                 completionCycle = null
                 restoreReadingForCompletion(cycle.original)
                 dynamicCompletion = null
-                result(Outcome(true))
+                Outcome(true)
             }
             else -> {
                 completionCycle = null
                 clearPreferredEditColumn()
-                dispatch(action)
+                return dispatch(action)
             }
         }
+        refreshPrediction()
+        return result(outcome)
     }
 
     private fun applyCompletion(value: String) {
@@ -2069,9 +2162,8 @@ class BasicSkkEngine(
         touchPagePosition = starts.lastIndex
 
         val current = prediction ?: return
-        val displayed = current.items.map { it.candidate.copy(text = it.committedText) }
         val (predictionStarts, predictionCapacities) = measurePagesBefore(current.pageStart) { start ->
-            measurePredictionPageCapacity(displayed, start)
+            measurePredictionPage(current, start).count
         }
         predictionDemand = predictionDemand.copy(starts = predictionStarts,
             position = predictionStarts.lastIndex, capacities = predictionCapacities)
@@ -2102,15 +2194,24 @@ class BasicSkkEngine(
             override fun get(index: Int): DictionaryCandidate =
                 candidates[index].let { it.copy(text = it.text + suffix) }
         }
-        val size = if (touch) measureTouchPageCapacity(displayedCandidates, start)
+        val size = if (touch) measureTouchPageCapacity(displayedCandidates, start)?.count
             else candidatePageCapacityProvider?.invoke(displayedCandidates, start)
-        return (size ?: frozenCandidatePageSize)
-            .coerceIn(1, candidateDisplayConfig.labels.length)
+        val limit = if (touch) (candidates.size - start).coerceAtLeast(1)
+            else candidateDisplayConfig.labels.length
+        return (size ?: frozenCandidatePageSize).coerceIn(1, limit)
     }
 
-    private fun measureTouchPageCapacity(displayed: List<DictionaryCandidate>, start: Int): Int? =
-        touchCandidatePageCapacityProvider?.invoke(displayed, start, registrations.isNotEmpty())
-            ?: candidatePageCapacityProvider?.invoke(displayed, start)
+    private fun measureTouchPageCapacity(
+        displayed: List<DictionaryCandidate>,
+        start: Int,
+        pageControls: Boolean = true,
+    ): TouchCandidatePageMeasurement? =
+        touchCandidatePageCapacityProvider?.invoke(displayed, start, registrations.isNotEmpty(), pageControls)
+            ?: candidatePageCapacityProvider?.invoke(displayed, start)?.let { size ->
+                val remaining = (displayed.size - start).coerceAtLeast(0)
+                val capacity = size.coerceAtLeast(1)
+                TouchCandidatePageMeasurement(minOf(capacity, remaining), capacity > remaining)
+            }
 
     private fun physicalPageCapacity(start: Int): Int = physicalPageCapacities.getOrPut(start) {
         measureCandidatePageCapacity(start)
@@ -2331,7 +2432,7 @@ class BasicSkkEngine(
             } else emptyList()
             val pageStart = touchPageStart().coerceIn(candidates.indices)
             val pageItems = candidates.drop(pageStart).take(touchPageCapacity(pageStart)).mapIndexed { offset, value ->
-                LabeledCandidate(candidateDisplayConfig.labels[offset], value,
+                LabeledCandidate(' ', value,
                     value.text + renderedCandidateSuffix(), pageStart + offset)
             }
             CandidateView(
@@ -2539,6 +2640,7 @@ class BasicSkkEngine(
 
     private data class PredictionDemandKey(
         val query: PredictionQuery,
+        val fallbackText: String,
         val mode: InputMode,
         val readingStartMode: InputMode,
         val phase: InputPhase,
@@ -2552,6 +2654,7 @@ class BasicSkkEngine(
         val capacities: Map<Int, Int> = emptyMap(),
         val position: Int = 0,
         val requestedStart: Int? = null,
+        val awaitingResult: Boolean = false,
     )
 
     private data class EngineSnapshot(

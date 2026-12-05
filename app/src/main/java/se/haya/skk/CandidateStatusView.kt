@@ -27,6 +27,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import se.haya.skk.core.TouchCandidatePageMeasurement
 import se.haya.skk.input.KeyboardColors
 import com.ibm.icu.text.BreakIterator
 import com.ibm.icu.util.ULocale
@@ -445,11 +446,17 @@ internal class CandidateStatusView @JvmOverloads constructor(
     }
 
     /** 候補本文に実際に必要な幅で先頭から連続した範囲を取ります。長い一件は折り返します。 */
-    fun pageCapacity(texts: List<String>, start: Int, pageControls: Boolean = true, adaptiveRows: Boolean = true): Int =
+    fun measureTouchPage(
+        texts: List<String>, start: Int, pageControls: Boolean = true, adaptiveRows: Boolean = true,
+    ): TouchCandidatePageMeasurement =
         touchColumns(texts, start, pageControls, if (adaptiveRows) touchViewport().rows else 2,
-            limitToPage = true).sumOf { it.count }.coerceAtLeast(1)
+            limitToPage = true).measurement
 
     private data class TouchColumn(val width: Int, val count: Int)
+    private data class TouchPacking(
+        val columns: List<TouchColumn>,
+        val measurement: TouchCandidatePageMeasurement,
+    )
     private data class TouchViewport(val availableWidth: Int, val textSize: Float, val rows: Int)
 
     /** ページ操作欄を除いた幅と候補の文字サイズで段数を決めます。 */
@@ -465,28 +472,42 @@ internal class CandidateStatusView @JvmOverloads constructor(
     /** 二段のときは上下の候補で幅を共有し、列の境界を揃えます。 */
     private fun touchColumns(
         texts: List<String>, start: Int, pageControls: Boolean, rows: Int, limitToPage: Boolean,
-    ): List<TouchColumn> {
+    ): TouchPacking {
         val paint = candidatePaint()
         val padding = touchCandidatePadding(paint) * 2
         val available = (touchContentWidth() -
             if (pageControls) dp(PAGE_CONTROL_WIDTH_DP) * 2 else 0).coerceAtLeast(1)
+        fun candidateWidth(text: String): Int =
+            if (text.length > LongCandidateBodyView.CHUNK_SIZE) available else
+                (ceil(paint.measureText(text)).toInt() + padding).coerceIn(1, available)
+
+        val divider = dp(1).coerceAtLeast(1)
         val columns = mutableListOf<TouchColumn>()
         var occupied = 0
         var index = start
         while (index < texts.size) {
-            val count = minOf(rows, texts.size - index)
-            val width = (index until index + count).maxOf {
-                val text = texts[it]
-                if (text.length > LongCandidateBodyView.CHUNK_SIZE) available else
-                    ceil(paint.measureText(text)).toInt() + padding
-            }.coerceIn(1, available)
-            val separator = if (columns.isEmpty()) 0 else dp(1).coerceAtLeast(1)
-            if (limitToPage && columns.isNotEmpty() && occupied + separator + width > available) break
+            val separator = if (columns.isEmpty()) 0 else divider
+            val remaining = available - occupied - separator
+            var width = candidateWidth(texts[index])
+            if (limitToPage && width > remaining) break
+            var count = 1
+            if (rows == 2 && index + 1 < texts.size) {
+                val pairedWidth = maxOf(width, candidateWidth(texts[index + 1]))
+                // 下段を加えると収まらない列でも、先に並ぶ上段の候補を表示します。
+                if (!limitToPage || pairedWidth <= remaining) {
+                    width = pairedWidth
+                    count = 2
+                }
+            }
             columns += TouchColumn(width, count)
             occupied += separator + width
             index += count
         }
-        return columns
+        val vacantLowerSlot = rows == 2 && columns.lastOrNull()?.count == 1
+        val minimumTileWidth = padding.coerceIn(1, available)
+        val nextColumnWidth = minimumTileWidth + if (columns.isEmpty()) 0 else divider
+        val canFitMore = index == texts.size && (vacantLowerSlot || occupied + nextColumnWidth <= available)
+        return TouchPacking(columns, TouchCandidatePageMeasurement(index - start, canFitMore))
     }
 
     /** 物理候補を実際のポップアップ幅で折り返し、表示高に収まる先頭からの件数を返します。 */
@@ -609,7 +630,7 @@ internal class CandidateStatusView @JvmOverloads constructor(
     private fun renderMenu(presentation: CandidateStatusPresentation, viewport: TouchViewport) {
         val packing = if (physicalPresentation) emptyList() else
             touchColumns(presentation.menuItems.map { it.text }, 0, presentation.showPageControls,
-                viewport.rows, limitToPage = reserveTouchViewport && !modalPresentation)
+                viewport.rows, limitToPage = reserveTouchViewport && !modalPresentation).columns
         if (renderedMenuItems != presentation.menuItems || renderedMenuPacking != packing ||
             renderedMenuRows != viewport.rows || renderedMenuTextSize != viewport.textSize) {
             renderedMenuItems = presentation.menuItems.toList()

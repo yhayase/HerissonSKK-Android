@@ -139,8 +139,8 @@ class RedesignedCandidateViewTest {
         val rowCount = 2
         // 長い候補と同じ列の残りの段は使えますが、次の列は同じページに入りません。
         val candidates = listOf("長い本文".repeat(100)) + List(rowCount) { "次$it" }
-        assertEquals(rowCount, view.pageCapacity(candidates, 0))
-        assertTrue(view.pageCapacity(listOf("a", "b", "c"), 0) >= 2)
+        assertEquals(rowCount, view.measureTouchPage(candidates, 0).count)
+        assertTrue(view.measureTouchPage(listOf("a", "b", "c"), 0).count >= 2)
     }
 
     @Test @Config(qualifiers = "w640dp-h800dp")

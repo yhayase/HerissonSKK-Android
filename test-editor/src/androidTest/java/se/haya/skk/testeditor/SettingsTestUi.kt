@@ -9,7 +9,25 @@ import androidx.test.uiautomator.UiScrollable
 import androidx.test.uiautomator.UiSelector
 
 /** 公開設定画面から文字キーを有効にし、保存の完了を待ちます。 */
-internal fun enableTouchKeysThroughSettings(instrumentation: Instrumentation) {
+internal fun enableTouchKeysThroughSettings(instrumentation: Instrumentation) =
+    updateTouchKeyVisibility(instrumentation, hide = false)
+
+/** 文字キーを一時的に有効にし、試験後に変更前の表示設定へ戻します。 */
+internal fun withTouchKeysThroughSettings(instrumentation: Instrumentation, block: () -> Unit) {
+    var restore = false
+    try {
+        updateTouchKeyVisibility(instrumentation, hide = false) { restore = true }
+        block()
+    } finally {
+        if (restore) updateTouchKeyVisibility(instrumentation, hide = true)
+    }
+}
+
+private fun updateTouchKeyVisibility(
+    instrumentation: Instrumentation,
+    hide: Boolean,
+    beforeChange: () -> Unit = {},
+) {
     val device = UiDevice.getInstance(instrumentation)
     val automation = instrumentation.uiAutomation
     val serviceInfo = automation.serviceInfo
@@ -48,9 +66,10 @@ internal fun enableTouchKeysThroughSettings(instrumentation: Instrumentation) {
         }
     }
     await("文字キーの設定を読み込めません") { switch()?.isEnabled == true }
-    if (switch()?.isChecked == true) {
+    if (switch()?.isChecked != hide) {
+        beforeChange()
         check(device.findObject(UiSelector().text(label)).click())
-        await("文字キー非表示の下書きを変更できません") { switch()?.isChecked == false }
+        await("文字キー非表示の下書きを変更できません") { switch()?.isChecked == hide }
     }
     check(device.findObject(UiSelector().text("保存").className("android.widget.Button")).click())
     await("文字キー設定の保存が完了しません") {

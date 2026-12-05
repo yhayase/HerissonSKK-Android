@@ -305,6 +305,7 @@ class CandidateDisplayE2eTest {
     }
 
     @Test fun keyboardOnlyCustomizationNavigationSaveDiscardAndReset() {
+        enableStatusDisplay()
         openCandidateSettings(::focusAndPressEnter)
 
         // 既存の有効なカスタム割当てが候補ラベルと競合しないよう、退避済み設定から
@@ -328,9 +329,38 @@ class CandidateDisplayE2eTest {
 
         openCandidateSettings(::focusAndPressEnter)
         assertEquals("破棄した値が保存されてしまいました", replacement, selectedCandidateLabels())
+        assertPhysicalSelection(replacement)
+        openCandidateSettings(::focusAndPressEnter)
         resetCustomization(::focusAndPressEnter)
         openCandidateSettings(::focusAndPressEnter)
         assertEquals("標準候補ラベルへ戻りません", "asdfjkl", selectedCandidateLabels())
+        assertPhysicalSelection("asdfjkl")
+    }
+
+    private fun assertPhysicalSelection(labels: String) {
+        val intent = android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
+            .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
+        ActivityScenario.launch<InputTestActivity>(intent).use { scenario ->
+            val editor = scenario.editorStartingWith("複数行 A")
+            scenario.onActivity { editor.requestFocus() }
+            awaitImeReady(editor)
+            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+            type("Tesuto   ")
+            val rows = awaitMenuPage("物理候補の一覧が表示されません").rows
+            assertTrue("物理候補が7件を超えました", rows.size <= 7)
+            assertEquals(labels.take(rows.size), rows.joinToString("") { it.label })
+            // 2件以上あれば末尾を選び、先頭の確定や入力そのものと区別します。
+            val selected = rows.last()
+            type(selected.label)
+            awaitCondition("選択キーで候補を確定できません: ${selected.label}") {
+                var committed = false
+                instrumentation.runOnMainSync {
+                    committed = editor.text.toString() == selected.word &&
+                        BaseInputConnection.getComposingSpanStart(editor.text) < 0
+                }
+                committed && !hasViewId("candidate_status_container")
+            }
+        }
     }
 
     private fun configurePhysicalCandidateDefaults() {
@@ -512,6 +542,7 @@ class CandidateDisplayE2eTest {
     private fun clickSettingsRow(title: String, target: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?) {
         val label = UiSelector().packageName(SKK_PACKAGE).text(title)
         if (activeSettingsRoot()?.let(target)?.isVisibleToUser != true) {
+            UiDevice.getInstance(instrumentation)
             val list = UiScrollable(UiSelector().packageName(SKK_PACKAGE).scrollable(true))
             assertTrue("設定一覧に項目がありません: $title", list.scrollIntoView(label))
         }

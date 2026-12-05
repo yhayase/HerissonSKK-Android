@@ -54,6 +54,7 @@ import se.haya.skk.core.CandidateDeletionFailure
 import se.haya.skk.core.CandidateView
 import se.haya.skk.core.LabeledCandidate
 import se.haya.skk.core.RegistrationView
+import se.haya.skk.core.TouchCandidatePageMeasurement
 import se.haya.skk.core.dictionary.SkkDictionaryCandidate
 import se.haya.skk.dictionary.DictionaryInputWriteContext
 import java.util.concurrent.Executors
@@ -349,12 +350,13 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                     reservedHeaderHeightPx = presenter.physicalHeaderHeight(renderedPresentation, width),
                 ) ?: 1
             },
-            touchCandidatePageCapacityProvider = { candidates, start, registering ->
+            touchCandidatePageCapacityProvider = { candidates, start, registering, pageControls ->
                 val texts = object : AbstractList<String>() {
                     override val size: Int get() = candidates.size
                     override fun get(index: Int): String = candidates[index].text
                 }
-                candidateStatusView?.pageCapacity(texts, start, adaptiveRows = !registering) ?: 1
+                candidateStatusView?.measureTouchPage(texts, start, pageControls, adaptiveRows = !registering)
+                    ?: TouchCandidatePageMeasurement(1, false)
             },
             candidatePageSizeProvider = {
                 custom.candidateDisplay.pageSize(
