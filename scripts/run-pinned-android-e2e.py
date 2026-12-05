@@ -56,7 +56,7 @@ def claim_report(report, port):
 
 def check_versions(emulator, adb, pins, report, env):
     for command, filename, pattern, expected in (
-        ([emulator, "-version"], "emulator-version.txt",
+        ([emulator, "-no-window", "-noaudio", "-version"], "emulator-version.txt",
          r"Android emulator version (\S+) \(build_id (\d+)\)",
          (pins["emulator_version"], str(pins["emulator_build_id"]))),
         ([adb, "version"], "adb-version.txt", r"^Version (\d+\.\d+\.\d+)(?:-\S+)?$",

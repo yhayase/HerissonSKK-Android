@@ -102,7 +102,13 @@ class PinnedAndroidE2eTest(unittest.TestCase):
             prepared_sdk(sdk)
             report = root / "report"
             report.mkdir()
-            executable(sdk / "emulator/emulator", f"echo '{EMULATOR_VERSION}'")
+            executable(sdk / "emulator/emulator", f"""
+test "$#" -eq 3
+test "$1" = "-no-window"
+test "$2" = "-noaudio"
+test "$3" = "-version"
+echo '{EMULATOR_VERSION}'
+""")
             executable(sdk / "platform-tools/adb", "echo 'Version 37.0.2-old'")
             fallback = root / "path"
             executable(fallback / "adb", "echo 'Version 37.0.3-correct'")
@@ -110,6 +116,7 @@ class PinnedAndroidE2eTest(unittest.TestCase):
             with patch.dict(os.environ, PATH=str(fallback)):
                 with self.assertRaisesRegex(RuntimeError, "adb-version.txt"):
                     runner.run(sdk, report, 5554, MANIFEST)
+            self.assertEqual((report / "emulator-version.txt").read_text(), EMULATOR_VERSION + "\n")
             self.assertEqual((report / "adb-version.txt").read_text(), "Version 37.0.2-old\n")
             self.assertFalse((report / "avdmanager.log").exists())
 
@@ -121,7 +128,7 @@ class PinnedAndroidE2eTest(unittest.TestCase):
             report = root / "report"
             report.mkdir()
             executable(sdk / "emulator/emulator", f"""
-if [ "$1" = "-version" ]; then echo '{EMULATOR_VERSION}'; exit; fi
+if [ "$*" = "-no-window -noaudio -version" ]; then echo '{EMULATOR_VERSION}'; exit; fi
 echo "$$"
 echo "$ANDROID_AVD_HOME"
 grep -Fx 'hw.keyboard=yes' "$ANDROID_AVD_HOME/pr-ci.avd/config.ini"
