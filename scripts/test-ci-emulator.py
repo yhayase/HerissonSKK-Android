@@ -18,6 +18,7 @@ CUSTOMIZATION_CLASSES = (
     "TenKeyInputTest", "PhysicalPopupLifecycleTest", "SettingsLayoutTest",
     "KeyboardVisibilityTest", "RegistrationModalTest",
 )
+SAF_SETTINGS_TIMEOUT = "java.lang.AssertionError: 辞書管理の保存後に設定画面へ戻りません"
 
 
 def suites():
@@ -39,8 +40,12 @@ def run_suite(report, name, command, timeout):
     record = report / f"{name}.json"
     record.write_text(json.dumps(status, indent=2) + "\n")
     print(f"開始: {name}", flush=True)
+    instrumentation_log = report / f"{name}.instrumentation.txt"
+    if name == "saf-dictionary":
+        # 試験開始前に失敗した場合に、前回の失敗を今回のものとして扱わないようにします。
+        instrumentation_log.unlink(missing_ok=True)
     env = dict(os.environ, PYTHONUNBUFFERED="1",
-               SKK_CI_INSTRUMENTATION_LOG=str(report / f"{name}.instrumentation.txt"))
+               SKK_CI_INSTRUMENTATION_LOG=str(instrumentation_log))
     with (report / f"{name}.log").open("wb") as log:
         with subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                               start_new_session=True, env=env) as process:
@@ -55,6 +60,24 @@ def run_suite(report, name, command, timeout):
     status["seconds"] = round(time.monotonic() - started, 2)
     record.write_text(json.dumps(status, indent=2) + "\n")
     print(f"{name}: {status['status']} ({status['seconds']} 秒)", flush=True)
+    if code and name == "saf-dictionary":
+        try:
+            lines = instrumentation_log.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            lines = []
+        timeout_lines = {
+            SAF_SETTINGS_TIMEOUT,
+            f"INSTRUMENTATION_STATUS: stack={SAF_SETTINGS_TIMEOUT}",
+            f"Caused by: {SAF_SETTINGS_TIMEOUT}",
+            f"Suppressed: {SAF_SETTINGS_TIMEOUT}",
+        }
+        if any(line.lstrip(" \t") in timeout_lines for line in lines):
+            print(
+                "辞書管理の保存後、設定画面に戻るまでの待機がタイムアウトしました。\n"
+                "修正内容 https://github.com/yhayase/HerissonSKK-Android/pull/20\n"
+                "関連する報告 https://github.com/yhayase/HerissonSKK-Android/issues/19",
+                flush=True,
+            )
     return status["exit_code"]
 
 
