@@ -308,7 +308,7 @@ class SafDictionaryE2eTest {
                     }
                     replacePersonal(fileName(backup))
                     applyDictionaryChanges()
-                    openDictionarySettings()
+                    openDictionarySettingsFromMain()
                     exportPersonal(fileName(restored))
                     assertArrayEquals("個人辞書を開始時の内容へ戻せません", checkNotNull(backupBytes), readFile(restored))
                 }.exceptionOrNull()
@@ -495,6 +495,10 @@ class SafDictionaryE2eTest {
 
     private fun openDictionarySettings() {
         openMainSettings()
+        openDictionarySettingsFromMain()
+    }
+
+    private fun openDictionarySettingsFromMain() {
         clickAppPreference("辞書の管理")
         awaitNode("辞書管理の読込が完了しません") { root ->
             root.takeIf { it.packageName?.toString() == SKK_PACKAGE }?.takeIf {
@@ -603,8 +607,48 @@ class SafDictionaryE2eTest {
     }
 
     private fun applyDictionaryChanges() {
-        clickText("保存")
-        awaitTextVisible("設定")
+        clickAppViewId("$SKK_PACKAGE:id/settings_save", "辞書管理の保存ボタンがありません")
+        awaitMainSettingsAfterDictionarySave()
+    }
+
+    private fun awaitMainSettingsAfterDictionarySave() {
+        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
+        while (SystemClock.uptimeMillis() < deadline) {
+            val active = automation.rootInActiveWindow
+            if (hasMainSettingsTitle(active)) return
+
+            // 一覧では、ダイアログの背後にある設定画面を除くため、手前の操作対象だけを調べます。
+            val listed = automation.windows.firstOrNull {
+                it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isActive || it.isFocused)
+            }?.root
+            if (listed?.windowId != active?.windowId && hasMainSettingsTitle(listed)) return
+            SystemClock.sleep(POLL_MS)
+        }
+        throw AssertionError("辞書管理の保存後に設定画面へ戻りません\n${settingsWindowSummary()}")
+    }
+
+    private fun hasMainSettingsTitle(root: AccessibilityNodeInfo?): Boolean =
+        root?.takeIf { it.isVisibleToUser && it.packageName?.toString() == SKK_PACKAGE }
+            ?.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/settings_top_bar")
+            ?.any { toolbar ->
+                toolbar.isVisibleToUser && toolbar.findAccessibilityNodeInfosByText("設定").any {
+                    it.isVisibleToUser && it.text?.toString() == "設定"
+                }
+            } == true
+
+    private fun settingsWindowSummary(): String {
+        fun summary(root: AccessibilityNodeInfo?): String {
+            val views = descendants(root).asSequence()
+                .filter { it.isVisibleToUser && (it.text != null || it.contentDescription != null) }
+                .take(16).map { "${it.viewIdResourceName}:${it.text ?: it.contentDescription}" }.toList()
+            return "id=${root?.windowId}, package=${root?.packageName}, views=$views"
+        }
+        val active = summary(automation.rootInActiveWindow)
+        val listed = automation.windows.joinToString { window ->
+            "id=${window.id}, type=${window.type}, active=${window.isActive}, focused=${window.isFocused}, " +
+                summary(window.root)
+        }
+        return "rootInActiveWindow=[$active], windows=[$listed]"
     }
 
     /** 一意な由来・読み・候補がそろう行だけを復元します。存在しなければ何も変更しません。 */
