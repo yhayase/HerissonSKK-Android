@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--sdk-root", type=Path, required=True)
     parser.add_argument("--report-dir", type=Path, required=True)
     parser.add_argument("--runs", type=int, default=2)
+    parser.add_argument("--suite", action="append", choices=PILOTS)
     parser.add_argument("--port", type=int, default=5554)
     parser.add_argument("--prepare-kvm", action="store_true")
     args = parser.parse_args()
@@ -36,7 +37,8 @@ def main():
     if old_hash != new_hash:
         raise RuntimeError(f"同じアプリ APK が必要です（旧 {old_hash}、新 {new_hash}）")
     (args.report_dir / "app-apk-sha256.txt").write_text(new_hash + "\n")
-    for name in ("run-pinned-android-e2e.py", "test-ci-emulator.py"):
+    # 新旧のテストで同じ起動処理とパッケージ登録待機を使います。
+    for name in ("run-pinned-android-e2e.py", "test-ci-emulator.py", "test-saf-dictionary-emulator.py"):
         shutil.copyfile(candidate / "scripts" / name, baseline / "scripts" / name)
     launcher = baseline / "scripts/test-ci-emulator.py"
     launcher.write_text(launcher.read_text().replace(
@@ -45,7 +47,7 @@ def main():
     ))
     records = []
     for attempt in range(1, args.runs + 1):
-        for suite in PILOTS:
+        for suite in args.suite or PILOTS:
             variants = (("before", baseline), ("after", candidate))
             for label, root in variants if attempt % 2 else reversed(variants):
                 report = args.report_dir / f"{suite}-{attempt}-{label}"

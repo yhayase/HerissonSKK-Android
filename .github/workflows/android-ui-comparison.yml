@@ -39,7 +39,7 @@ jobs:
         run: |
           python3 scripts/prepare-pinned-android-sdk.py --sdk-root "$RUNNER_TEMP/skk-emulator-sdk"
           python3 scripts/compare-synchronization.py --baseline before --candidate . \
-            --sdk-root "$RUNNER_TEMP/skk-emulator-sdk" --report-dir "$RUNNER_TEMP/e2e-comparison" --runs 2 --prepare-kvm
+            --sdk-root "$RUNNER_TEMP/skk-emulator-sdk" --report-dir "$RUNNER_TEMP/e2e-comparison" --runs 2 --prepare-kvm --suite saf-dictionary
       - name: 比較結果を保存
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
