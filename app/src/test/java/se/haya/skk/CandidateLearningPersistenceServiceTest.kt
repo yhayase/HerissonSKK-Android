@@ -27,25 +27,82 @@ import org.robolectric.util.ReflectionHelpers
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26, 35])
 class CandidateLearningPersistenceServiceTest {
-    @Test fun `二本を確定すると同じ入力欄と辞書再起動後の入力欄で先頭になる`() = withService { service, manager, name ->
-        val first = start(service)
-        selectSecondAndCommit(first)
-        first.handle(BasicSkkAction.Text("Nihon "))
-        assertEquals("二本", first.view.candidate?.selected?.text)
-        service.onFinishInput()
-        manager.close()
-
-        // DB を開き直し、メモリー内の辞書や入力セッションに依存せず順位が残ることを確認します。
-        val reopened = manager(name)
-        try {
-            assertEquals(listOf("二本", "日本"), reopened.lookup(DictionaryQuery("にほん")).map { it.text })
-            ReflectionHelpers.setField(service, "dictionaries", reopened)
-            val restarted = start(service)
-            restarted.handle(BasicSkkAction.Text("Nihon "))
-            assertEquals("二本", restarted.view.candidate?.selected?.text)
+    @Test fun `二本を確定すると同じ入力欄と辞書再起動後の入力欄で先頭になり書出しに注釈を残す`() =
+        withService(personal = "にほん /日本;第一注釈/二本;第二注釈/") { service, manager, name ->
+            val first = start(service)
+            selectSecondAndCommit(first)
+            first.handle(BasicSkkAction.Text("Nihon "))
+            assertEquals("二本", first.view.candidate?.selected?.text)
             service.onFinishInput()
-        } finally {
-            reopened.close()
+
+            val noLearning = start(service, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING)
+            noLearning.handle(BasicSkkAction.Text("Nihon "))
+            assertEquals("二本", noLearning.view.candidate?.selected?.text)
+            noLearning.handle(BasicSkkAction.Text(" "))
+            assertEquals("日本", noLearning.view.candidate?.selected?.text)
+            noLearning.handle(BasicSkkAction.Enter)
+            val committed = checkNotNull(connection(service).editable)
+            assertEquals("日本", committed.toString())
+            assertEquals(-1, BaseInputConnection.getComposingSpanStart(committed))
+            assertEquals(-1, BaseInputConnection.getComposingSpanEnd(committed))
+            assertEquals(committed.length, Selection.getSelectionStart(committed))
+            assertEquals(committed.length, Selection.getSelectionEnd(committed))
+            service.onFinishInput()
+            manager.close()
+
+            // DB を開き直し、メモリー内の辞書や入力セッションに依存せず順位が残ることを確認します。
+            SQLiteDictionaryRepository(RuntimeEnvironment.getApplication(), name).use { repository ->
+                assertEquals(
+                    "にほん /二本;第二注釈/日本;第一注釈/",
+                    repository.exportPersonal().decodeToString().lineSequence().single { it.startsWith("にほん ") },
+                )
+            }
+            val reopened = manager(name)
+            try {
+                assertEquals(listOf("二本", "日本"), reopened.lookup(DictionaryQuery("にほん")).map { it.text })
+                ReflectionHelpers.setField(service, "dictionaries", reopened)
+                val restarted = start(service)
+                restarted.handle(BasicSkkAction.Text("Nihon "))
+                assertEquals("二本", restarted.view.candidate?.selected?.text)
+                service.onFinishInput()
+            } finally {
+                reopened.close()
+            }
+        }
+
+    @Test fun `数値候補を確定しても元の見出しと再検索テンプレートと注釈を書き出す`() {
+        val fixture = """
+            na# /第#0;数値注釈/
+            ne# /地域:#4;外側注釈/
+            314 /北区;内側注釈/
+        """.trimIndent()
+        withService(systems = emptyList(), personal = fixture) { service, manager, name ->
+            val session = start(service)
+            session.setTouchCandidatePresentation(false)
+            val editable = checkNotNull(connection(service).editable)
+            var expectedText = ""
+            for ((reading, result) in listOf("na12" to "第12", "ne314" to "地域:北区")) {
+                session.handle(BasicSkkAction.StartAbbrev)
+                session.handle(BasicSkkAction.Text("$reading "))
+                expectedText += result
+                assertEquals(expectedText, editable.toString())
+                assertTrue(BaseInputConnection.getComposingSpanStart(editable) >= 0)
+                session.handle(BasicSkkAction.Enter)
+                assertNull(session.notice)
+                assertEquals(expectedText, editable.toString())
+                assertEquals(-1, BaseInputConnection.getComposingSpanStart(editable))
+                assertEquals(-1, BaseInputConnection.getComposingSpanEnd(editable))
+                assertEquals(editable.length, Selection.getSelectionStart(editable))
+                assertEquals(editable.length, Selection.getSelectionEnd(editable))
+            }
+            service.onFinishInput()
+            manager.close()
+            SQLiteDictionaryRepository(RuntimeEnvironment.getApplication(), name).use { repository ->
+                assertEquals(3L, repository.listSources().single().generation)
+                val exported = repository.exportPersonal().decodeToString().lineSequence()
+                    .filter { it.isNotBlank() && !it.startsWith(";;") }.toSet()
+                assertEquals(fixture.lineSequence().toSet(), exported)
+            }
         }
     }
 
@@ -120,15 +177,27 @@ class CandidateLearningPersistenceServiceTest {
         return ReflectionHelpers.getField(service, "session")
     }
 
+    private fun connection(service: SkkInputMethodService): BaseInputConnection =
+        ReflectionHelpers.getField(service, "mInputConnection")
+
     private fun manager(name: String, systems: List<SkkDictionarySource> = listOf(BuiltinDictionary.source)): DictionaryManager {
         val direct = Executor { it.run() }
         return DictionaryManager(SQLiteDictionaryRepository(RuntimeEnvironment.getApplication(), name),
             direct, direct, fallbackSystems = systems, deferReads = false).also { it.loadAsync() }
     }
 
-    private fun withService(systems: List<SkkDictionarySource> = listOf(BuiltinDictionary.source), test: (SkkInputMethodService, DictionaryManager, String) -> Unit) {
+    private fun withService(
+        systems: List<SkkDictionarySource> = listOf(BuiltinDictionary.source),
+        personal: String? = null,
+        test: (SkkInputMethodService, DictionaryManager, String) -> Unit,
+    ) {
         val context = RuntimeEnvironment.getApplication()
         val name = "learning-persistence-${System.nanoTime()}.db"
+        if (personal != null) {
+            SQLiteDictionaryRepository(context, name).use {
+                it.replacePersonal(SkkDictionaryCodec.parseText(personal), 0)
+            }
+        }
         val manager = manager(name, systems)
         val path = File(context.cacheDir, "$name.json")
         val direct = Executor { it.run() }

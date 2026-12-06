@@ -2,6 +2,7 @@ package se.haya.skk.testeditor
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.UiAutomation
+import android.content.Intent
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
@@ -31,6 +32,7 @@ import androidx.test.uiautomator.Until
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.UUID
+import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -53,268 +55,238 @@ class SafDictionaryE2eTest {
         }
     }
 
-    @Test fun replacePersonalThroughSafPublishesToImeAndExportsThenRestoresBackup() {
-        val id = "skk-saf-e2e-${UUID.randomUUID()}"
-        // text/plain の CREATE_DOCUMENT が拡張子を補わない名前を使い、shell 側の検証名と一致させます。
-        val backup = "$DOWNLOADS/$id-backup.utf8.txt"
-        val fixture = "$DOWNLOADS/$id-fixture.utf8.txt"
-        val learned = "$DOWNLOADS/$id-learned.utf8.txt"
-        val exported = "$DOWNLOADS/$id-exported.utf8.txt"
-        val restored = "$DOWNLOADS/$id-restored.utf8.txt"
-        val systemFixture = "$DOWNLOADS/$id-system.utf8.txt"
-        val recovery = "$DOWNLOADS/$id-recovery.json"
-        val systemSourceName = fileName(systemFixture)
-        val uniqueReadingSuffix = id.filter(Char::isLetterOrDigit).takeLast(12).map { character ->
-            if (character.isDigit()) 'g' + (character - '0') else character
-        }.joinToString("")
-        val registrationReading = "zr$uniqueReadingSuffix"
-        val deletionReading = "zz$uniqueReadingSuffix"
-        val deletionCandidate = "削除検証候補" + id.takeLast(8)
-        val fixtureBytes = """
-            てすと /統合候補;E2E注釈/
-            に /二/
-            にほん /日本;第一注釈/二本;第二注釈/
-            na# /第#0;数値注釈/
-            ne# /地域:#4;外側注釈/
-            314 /北区;内側注釈/
-        """.trimIndent().plus("\n").toByteArray(StandardCharsets.UTF_8)
-        var backupBytes: ByteArray? = null
-        var recoveryWritten = false
-        var systemImported = false
-        var suppressionCreated = false
-        var suppressionRestored = false
-        var systemRemoved = false
-        var originalDynamicCompletion: Boolean? = null
-        var dynamicSettingTouched = false
-        var dynamicSettingRestored = false
-        var bodyFailure: Throwable? = null
-
-        try {
-            writeFile(fixture, fixtureBytes)
-            writeFile(systemFixture, "$deletionReading /$deletionCandidate/\n".toByteArray(StandardCharsets.UTF_8))
-            openLearningSettings()
-            originalDynamicCompletion = dynamicCompletionEnabled()
-            openDictionarySettings()
-
-            exportPersonal(fileName(backup))
-            backupBytes = readFile(backup)
-            assertTrue("バックアップを書き出せません", backupBytes.isNotEmpty())
-            writeFile(recovery, recoveryJson(
-                id, backup, fixture, learned, exported, restored,
-                systemFixture, systemSourceName, deletionReading, deletionCandidate,
-                checkNotNull(originalDynamicCompletion),
-            ).toByteArray(StandardCharsets.UTF_8))
-            recoveryWritten = true
-
-            openLearningSettings()
-            // 操作後の表示確認に失敗しても元の設定へ戻すため、クリック前に復元対象として記録します。
-            dynamicSettingTouched = true
-            setDynamicCompletion(true)
-            openDictionarySettings()
-            replacePersonal(fileName(fixture))
-            // この呼出し中に永続化して後続の UI 検証だけが失敗しても、finally で必ず探索します。
-            systemImported = true
-            addSystemDictionary(systemSourceName)
+    @Test fun replacePersonalThroughSafPublishesToImeAndExportsThenRestoresBackup() =
+        withDictionaryRecovery(enableDynamicCompletion = true) { files ->
+            val personalReading = "zp${files.readingSuffix}"
+            val personalCandidate = "統合候補${files.readingSuffix}"
+            val fixtureBytes = """
+                ;; -*- coding: utf-8 -*-
+                ;; okuri-ari entries.
+                ;; okuri-nasi entries.
+                $personalReading /$personalCandidate;E2E注釈/
+                に /二/
+                にほん /日本;第一注釈/二本;第二注釈/
+            """.trimIndent().plus("\n").toByteArray(StandardCharsets.UTF_8)
+            writeFile(files.fixture, fixtureBytes)
+            replacePersonal(fileName(files.fixture))
+            importSystemFixture(files)
             applyDictionaryChanges()
 
-            val noLearningIntent = android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
-                .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
-            ActivityScenario.launch<InputTestActivity>(noLearningIntent).use { scenario ->
-                val editor = scenario.editorStartingWith("複数行 A")
-                awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
-                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-                type("Ni")
-                awaitTextVisible("補完候補: に【ほん】")
-                key(KeyEvent.KEYCODE_SPACE)
-                awaitCommittedText(editor, "二") { confirmCandidate() }
-            }
-
-            // 新しい入力欄は設定を読み直し、Right で受諾した場合だけ補完後の読みを変換します。
-            ActivityScenario.launch<InputTestActivity>(noLearningIntent).use { scenario ->
-                val editor = scenario.editorStartingWith("複数行 A")
-                awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
-                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+            withPhysicalEditor { editor ->
                 type("Ni")
                 awaitTextVisible("補完候補: に【ほん】")
                 key(KeyEvent.KEYCODE_DPAD_RIGHT)
                 key(KeyEvent.KEYCODE_SPACE)
                 awaitCommittedText(editor, "日本") { confirmCandidate() }
+                awaitText(editor, "日本$personalCandidate") { type("/$personalReading ") }
+                awaitCommittedText(editor, "日本$personalCandidate") { confirmCandidate() }
+                awaitText(editor, "日本$personalCandidate${files.systemCandidate}") {
+                    type("/${files.systemReading} ")
+                }
+                awaitCommittedText(editor, "日本$personalCandidate${files.systemCandidate}") { confirmCandidate() }
             }
 
-            ActivityScenario.launch(InputTestActivity::class.java).use { scenario ->
-                val editor = scenario.editorStartingWith("複数行 A")
-                awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
-                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-                type("Tesuto ")
-                awaitCommittedText(editor, "統合候補") { confirmCandidate() }
-            }
+            openDictionarySettings()
+            exportPersonal(fileName(files.exported))
+            assertArrayEquals("置換した個人辞書と SAF 出力が一致しません", fixtureBytes, readFile(files.exported))
+        }
 
-            // 同じ入力欄の setText に伴う選択通知が遅れて次の打鍵へ混ざらないよう、新しい入力欄で検証します。
-            ActivityScenario.launch(InputTestActivity::class.java).use { scenario ->
-                val editor = scenario.editorStartingWith("複数行 A")
-                awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
-                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-                type("Nihon")
-                key(KeyEvent.KEYCODE_SPACE)
-                key(KeyEvent.KEYCODE_SPACE)
-                awaitCommittedText(editor, "二本") { confirmCandidate() }
-                // 保存完了待ちや別セッションを挟まず、直後の変換でも選択結果を優先します。
-                awaitText(editor, "二本二本") { type("Nihon ") }
-                awaitCommittedText(editor, "二本二本") { confirmCandidate() }
-            }
+    @Test fun physicalInputRegistersPersonalWordAndRestoresSuppressedSystemCandidate() =
+        withDictionaryRecovery { files ->
+            val registrationReading = "zr${files.readingSuffix}"
+            importSystemFixture(files)
+            applyDictionaryChanges()
 
-            ActivityScenario.launch(InputTestActivity::class.java).use { scenario ->
-                val registrationEditor = scenario.editorStartingWith("複数行 B")
-                awaitIme(registrationEditor) { scenario.onActivity { registrationEditor.requestFocus() } }
-                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-                // 自動導入された一般辞書と衝突しない英字見出しで、単語登録への遷移を検証します。
+            withPhysicalEditor(suppressLearning = false) { editor ->
+                // 一般辞書と衝突しない英字見出しから単語登録へ進みます。
                 type("/$registrationReading ")
+                awaitTextVisible("単語登録")
                 type("tango")
-                // 単語登録の本文確定は登録状態の Enter として検証します。
-                awaitText(registrationEditor, "たんご") { key(KeyEvent.KEYCODE_ENTER) }
+                awaitCommittedText(editor, "たんご") { key(KeyEvent.KEYCODE_ENTER) }
             }
 
-            ActivityScenario.launch(InputTestActivity::class.java).use { scenario ->
-                val editor = scenario.editorStartingWith("複数行 A")
-                awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
-                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-                awaitText(editor, deletionCandidate) { type("/$deletionReading ") }
+            val prompt = "削除確認: ${files.systemReading} → ${files.systemCandidate}"
+            withPhysicalEditor(suppressLearning = false) { editor ->
+                awaitText(editor, files.systemCandidate) { type("/${files.systemReading} ") }
 
                 key(KeyEvent.KEYCODE_X, KeyEvent.META_SHIFT_ON)
-                awaitTextVisible("削除確認: $deletionReading → $deletionCandidate")
-                awaitText(editor, deletionCandidate) { type("n") }
-                awaitTextNotVisible("削除確認: $deletionReading → $deletionCandidate")
+                awaitTextVisible(prompt)
+                awaitText(editor, files.systemCandidate) { type("n") }
+                awaitTextNotVisible(prompt)
 
                 key(KeyEvent.KEYCODE_X, KeyEvent.META_SHIFT_ON)
-                awaitTextVisible("削除確認: $deletionReading → $deletionCandidate")
-                // y の保存完了直後に表示検証が失敗しても、復元対象を見失わないよう先に記録します。
-                suppressionCreated = true
-                awaitText(editor, deletionReading) { type("y") }
+                awaitTextVisible(prompt)
+                // y の後続確認に失敗しても、復元時に対象の非表示指定を探します。
+                files.suppressionMayExist = true
+                awaitText(editor, files.systemReading) { type("y") }
                 awaitTextNotVisible("単語登録")
             }
 
             openDictionarySettings()
+            restoreSuppression(files)
+
+            withPhysicalEditor { editor ->
+                awaitText(editor, files.systemCandidate) { type("/${files.systemReading} ") }
+                awaitCommittedText(editor, files.systemCandidate) { confirmCandidate() }
+            }
+
+            openDictionarySettings()
+            exportPersonal(fileName(files.exported))
+            val exported = readFile(files.exported).toString(StandardCharsets.UTF_8)
             assertTrue(
-                "削除したシステム候補の非表示指定が一覧にありません",
-                restoreSuppressionIfPresent(systemSourceName, deletionReading, deletionCandidate),
+                "物理キー登録が個人辞書へ保存されません",
+                exported.lineSequence().any { it == "$registrationReading /たんご/" },
             )
-            suppressionRestored = true
-            awaitTextVisible("非表示の指定を解除しました")
+            assertTrue(
+                "システム候補の削除確認で個人辞書へ登録または学習しました",
+                exported.lineSequence().none {
+                    it.startsWith("${files.systemReading} ") || it.contains(files.systemCandidate)
+                },
+            )
+        }
 
-            val deletionVerificationIntent = android.content.Intent(
-                instrumentation.targetContext, InputTestActivity::class.java,
-            ).putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
-            ActivityScenario.launch<InputTestActivity>(deletionVerificationIntent).use { scenario ->
-                val editor = scenario.editorStartingWith("複数行 A")
-                awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
-                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-                awaitText(editor, deletionCandidate) { type("/$deletionReading ") }
-                awaitCommittedText(editor, deletionCandidate) { confirmCandidate() }
-            }
+    private fun withPhysicalEditor(suppressLearning: Boolean = true, action: (EditText) -> Unit) {
+        val intent = Intent(instrumentation.targetContext, InputTestActivity::class.java)
+            .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, suppressLearning)
+        ActivityScenario.launch<InputTestActivity>(intent).use { scenario ->
+            val editor = scenario.editorStartingWith("複数行 A")
+            awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
+            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+            action(editor)
+        }
+    }
 
+    private fun importSystemFixture(files: DictionaryFiles) {
+        writeFile(
+            files.systemFixture,
+            "${files.systemReading} /${files.systemCandidate}/\n".toByteArray(StandardCharsets.UTF_8),
+        )
+        // 保存後の画面確認だけが失敗した場合も、復元時に対象の辞書を探します。
+        files.systemImportStarted = true
+        addSystemDictionary(files.systemSourceName)
+    }
+
+    private fun withDictionaryRecovery(
+        enableDynamicCompletion: Boolean = false,
+        action: (DictionaryFiles) -> Unit,
+    ) {
+        val files = DictionaryFiles()
+        val originalDynamicCompletion = if (enableDynamicCompletion) {
+            openLearningSettings()
+            dynamicCompletionEnabled()
+        } else null
+
+        val backupBytes = try {
             openDictionarySettings()
-            exportPersonal(fileName(learned))
-            val learnedText = readFile(learned).toString(StandardCharsets.UTF_8)
-            assertTrue("選択候補が先頭へ学習されません", learnedText.contains("にほん /二本;第二注釈/日本;第一注釈/"))
+            exportPersonal(fileName(files.backup))
+            readFile(files.backup).also { assertTrue("バックアップを書き出せません", it.isNotEmpty()) }
+        } catch (failure: Throwable) {
+            removeFiles(files.backup)
+            throw failure
+        }
+        writeFile(files.recovery, files.recoveryJson(originalDynamicCompletion).toByteArray(StandardCharsets.UTF_8))
 
-            ActivityScenario.launch(InputTestActivity::class.java).use { scenario ->
-                val editor = scenario.editorStartingWith("複数行 A")
-                awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
-                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-                type("Nihon ")
-                awaitCommittedText(editor, "二本") { confirmCandidate() }
+        var bodyFailure: Throwable? = null
+        try {
+            if (enableDynamicCompletion) {
+                openLearningSettings()
+                setDynamicCompletion(true)
+                openDictionarySettingsFromMain()
             }
-
-            ActivityScenario.launch<InputTestActivity>(noLearningIntent).use { scenario ->
-                val editor = scenario.editorStartingWith("複数行 A")
-                awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
-                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-                type("Nihon")
-                awaitText(editor, "二本") { key(KeyEvent.KEYCODE_SPACE) }
-                awaitText(editor, "日本") { key(KeyEvent.KEYCODE_SPACE) }
-                awaitCommittedText(editor, "日本") { confirmCandidate() }
-            }
-
-            ActivityScenario.launch(InputTestActivity::class.java).use { scenario ->
-                val editor = scenario.editorStartingWith("複数行 A")
-                val numericCases = listOf("na12" to "第12", "ne314" to "地域:北区")
-                awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
-                var expectedText = ""
-                // 変換候補の表示でも本文が一致するため、確定とカーソル位置を確認してから次を入力します。
-                for ((reading, expected) in numericCases) {
-                    key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-                    type("/$reading ")
-                    expectedText += expected
-                    awaitCommittedText(editor, expectedText) { confirmCandidate() }
-                }
-            }
-
-            openDictionarySettings()
-            exportPersonal(fileName(exported))
-            val exportedText = readFile(exported).toString(StandardCharsets.UTF_8)
-            assertTrue("SAF 書き出しに見出し語がありません", exportedText.contains("てすと /統合候補;E2E注釈/"))
-            assertTrue("物理キー登録が個人辞書へ保存されません",
-                exportedText.contains("$registrationReading /たんご/"))
-            assertTrue("学習候補または注釈が SAF 書き出しで失われました", exportedText.contains("にほん /二本;第二注釈/日本;第一注釈/"))
-            assertTrue("数値学習で元テンプレートが失われました", exportedText.contains("na# /第#0;数値注釈/"))
-            assertTrue("数値の展開済み本文を別見出しへ学習しました", !exportedText.lineSequence().any { it.startsWith("na12 ") })
-            assertTrue("再検索で外側テンプレートの注釈が失われました", exportedText.contains("ne# /地域:#4;外側注釈/"))
-            assertTrue("システム候補の削除確認で個人辞書へ登録または学習しました",
-                exportedText.lineSequence().none { it.startsWith("$deletionReading ") || it.contains(deletionCandidate) })
+            action(files)
         } catch (failure: Throwable) {
             bodyFailure = failure
             throw failure
         } finally {
-            if (recoveryWritten) {
-                val dictionaryRestoreFailure = runCatching {
-                    openDictionarySettings()
-                    if (!suppressionRestored) {
-                        val restoredSuppression = restoreSuppressionIfPresent(
-                            systemSourceName, deletionReading, deletionCandidate,
-                        )
-                        if (suppressionCreated && !restoredSuppression) {
-                            throw AssertionError("作成した非表示指定を復元できません")
-                        }
-                        suppressionRestored = true
-                    }
-                    if (!systemRemoved) {
-                        val removedSystem = removeSystemIfPresent(systemSourceName)
-                        if (systemImported && !removedSystem) {
-                            throw AssertionError("追加した試験辞書を削除できません")
-                        }
-                        systemRemoved = true
-                    }
-                    replacePersonal(fileName(backup))
-                    applyDictionaryChanges()
-                    openDictionarySettingsFromMain()
-                    exportPersonal(fileName(restored))
-                    assertArrayEquals("復元後の SAF 出力が開始時の個人辞書と一致しません: $restored\n${settingsWindowSummary()}", checkNotNull(backupBytes), readFile(restored))
-                }.exceptionOrNull()
-                val settingRestoreFailure = runCatching {
-                    if (dynamicSettingTouched) {
-                        openLearningSettings()
-                        setDynamicCompletion(checkNotNull(originalDynamicCompletion))
-                        dynamicSettingRestored = true
-                    }
-                }.exceptionOrNull()
-                val restoreFailures = listOfNotNull(dictionaryRestoreFailure, settingRestoreFailure)
-                if (restoreFailures.isEmpty()) {
-                    removeFiles(backup, fixture, learned, exported, restored, systemFixture, recovery)
-                } else {
-                    val recoveryError = AssertionError(
-                        "辞書状態の復元に失敗しました。復旧情報を残しました: $recovery " +
-                            "(systemImported=$systemImported, suppressionCreated=$suppressionCreated, " +
-                            "suppressionRestored=$suppressionRestored, systemRemoved=$systemRemoved, " +
-                            "dynamicSettingRestored=$dynamicSettingRestored)",
-                        restoreFailures.first(),
-                    )
-                    restoreFailures.drop(1).forEach(recoveryError::addSuppressed)
-                    if (bodyFailure == null) throw recoveryError else bodyFailure!!.addSuppressed(recoveryError)
-                }
+            val restoreFailures = restoreOriginalDictionaries(files, backupBytes, originalDynamicCompletion)
+            if (restoreFailures.isEmpty()) {
+                removeFiles(files.backup, files.fixture, files.exported, files.restored, files.systemFixture, files.recovery)
             } else {
-                removeFiles(backup, fixture, learned, exported, restored, systemFixture, recovery)
+                val recoveryError = AssertionError(
+                    "辞書状態の復元に失敗しました。復旧情報を残しました: ${files.recovery}",
+                    restoreFailures.first(),
+                )
+                restoreFailures.drop(1).forEach(recoveryError::addSuppressed)
+                if (bodyFailure == null) throw recoveryError else bodyFailure.addSuppressed(recoveryError)
             }
         }
+    }
+
+    private fun restoreOriginalDictionaries(
+        files: DictionaryFiles,
+        backupBytes: ByteArray,
+        originalDynamicCompletion: Boolean?,
+    ): List<Throwable> {
+        val suppressionFailure = runCatching {
+            if (files.suppressionMayExist) {
+                openDictionarySettings()
+                restoreSuppression(files)
+            }
+        }.exceptionOrNull()
+
+        // 非表示指定を解除できなければ、手動復旧に必要な由来を残します。
+        val canRemoveSystem = files.systemImportStarted && !files.suppressionMayExist
+        val systemRemovalFailure = runCatching {
+            if (canRemoveSystem) {
+                openDictionarySettings()
+                check(removeSystemIfPresent(files.systemSourceName)) { "追加した試験辞書を削除できません" }
+            }
+        }.exceptionOrNull()
+
+        val dictionaryRestoreFailure = runCatching {
+            // 辞書の削除に失敗しても、開始時の個人辞書は可能な限り復元します。
+            if (!canRemoveSystem || systemRemovalFailure != null) openDictionarySettings()
+            replacePersonal(fileName(files.backup))
+            applyDictionaryChanges()
+            openDictionarySettingsFromMain()
+            exportPersonal(fileName(files.restored))
+            assertArrayEquals(
+                "復元後の SAF 出力が開始時の個人辞書と一致しません: ${files.restored}\n${settingsWindowSummary()}",
+                backupBytes,
+                readFile(files.restored),
+            )
+        }.exceptionOrNull()
+
+        val settingRestoreFailure = runCatching {
+            if (originalDynamicCompletion != null) {
+                openLearningSettings()
+                setDynamicCompletion(originalDynamicCompletion)
+            }
+        }.exceptionOrNull()
+        return listOfNotNull(suppressionFailure, systemRemovalFailure, dictionaryRestoreFailure, settingRestoreFailure)
+    }
+
+    private class DictionaryFiles {
+        val id = "skk-saf-e2e-${UUID.randomUUID()}"
+        private val prefix = "$DOWNLOADS/$id"
+        // text/plain の CREATE_DOCUMENT が拡張子を補わない名前を使います。
+        val backup = "$prefix-backup.utf8.txt"
+        val fixture = "$prefix-fixture.utf8.txt"
+        val exported = "$prefix-exported.utf8.txt"
+        val restored = "$prefix-restored.utf8.txt"
+        val systemFixture = "$prefix-system.utf8.txt"
+        val recovery = "$prefix-recovery.json"
+        val systemSourceName = "$id-system.utf8.txt"
+        val readingSuffix = id.takeLast(12).map { character ->
+            if (character.isDigit()) 'g' + (character - '0') else character
+        }.joinToString("")
+        val systemReading = "zz$readingSuffix"
+        val systemCandidate = "試験システム候補${id.takeLast(8)}"
+        var systemImportStarted = false
+        var suppressionMayExist = false
+
+        fun recoveryJson(originalDynamicCompletion: Boolean?) =
+            JSONObject().put("test", id)
+                .put("backup", backup)
+                .put("fixture", fixture)
+                .put("exported", exported)
+                .put("restored", restored)
+                .put("systemFixture", systemFixture)
+                .put("systemSourceName", systemSourceName)
+                .put("deletionReading", systemReading)
+                .put("deletionCandidate", systemCandidate)
+                .put("originalDynamicCompletion", originalDynamicCompletion ?: JSONObject.NULL)
+                .toString() + "\n"
     }
 
     @Test fun touchCandidatesFillTheViewportAndPagePastTheFirstPredictionBatch() =
@@ -629,10 +601,14 @@ class SafDictionaryE2eTest {
         return "rootInActiveWindow=[$active], windows=[$listed]"
     }
 
-    /** 一意な由来・読み・候補がそろう行だけを復元します。存在しなければ何も変更しません。 */
-    private fun restoreSuppressionIfPresent(sourceName: String, reading: String, candidate: String): Boolean {
+    /** 一意な由来・読み・候補がそろう行の解除を確認します。 */
+    private fun restoreSuppression(files: DictionaryFiles) {
+        val sourceName = files.systemSourceName
+        val reading = files.systemReading
+        val candidate = files.systemCandidate
         val detail = "$sourceName　読み: $reading　送り: なし"
-        val row = findPreferenceWithScroll(candidate, detail) ?: return false
+        val row = findPreferenceWithScroll(candidate, detail)
+            ?: throw AssertionError("削除したシステム候補の非表示指定が一覧にありません: $detail　候補: $candidate")
         assertTrue("対象の非表示候補を選べません", clickNodeOrParent(row))
         awaitTextVisible("候補を再表示する")
         awaitTextVisible(sourceName)
@@ -640,7 +616,7 @@ class SafDictionaryE2eTest {
         awaitTextVisible("候補: $candidate")
         clickAppDialogPositive("再表示する")
         awaitTextVisible("非表示の指定を解除しました")
-        return true
+        files.suppressionMayExist = false
     }
 
     /** 一意なファイル名の追加辞書行だけを削除します。存在しなければ何も変更しません。 */
@@ -944,20 +920,6 @@ class SafDictionaryE2eTest {
         check(status == "0") { "シェル操作に失敗しました(status=$status): $command\n${raw.take(markerIndex)}" }
         return raw.substring(0, markerIndex)
     }
-
-    private fun recoveryJson(
-        id: String,
-        backup: String,
-        fixture: String,
-        learned: String,
-        exported: String,
-        restored: String,
-        systemFixture: String,
-        systemSourceName: String,
-        deletionReading: String,
-        deletionCandidate: String,
-        originalDynamicCompletion: Boolean,
-    ) = """{"test":"$id","backup":"$backup","fixture":"$fixture","learned":"$learned","exported":"$exported","restored":"$restored","systemFixture":"$systemFixture","systemSourceName":"$systemSourceName","deletionReading":"$deletionReading","deletionCandidate":"$deletionCandidate","originalDynamicCompletion":$originalDynamicCompletion}""" + "\n"
 
     private fun fileName(path: String): String = path.substringAfterLast('/')
 

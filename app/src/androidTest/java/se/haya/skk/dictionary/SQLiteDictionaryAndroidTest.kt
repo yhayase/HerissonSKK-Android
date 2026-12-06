@@ -207,6 +207,34 @@ class SQLiteDictionaryAndroidTest {
         }
     }
 
+    @Test fun systemCandidateSuppressionAndRestoreLeavePersonalExportUnchanged() {
+        val name = fixtureName()
+        val original = SQLiteDictionaryRepository(context, name).use { repository ->
+            repository.replacePersonal(document("べつ /個人候補;注釈/"), 0)
+            repository.importSystem("system", "辞書", document("けす /システム候補/"))
+            val before = repository.exportPersonal()
+            val origin = StoredCandidateOriginRef(
+                "system", 1, CandidateOriginKind.STORED_SYSTEM, "けす", "システム候補", null,
+            )
+            repository.deleteCandidate(DeleteCandidateRequest(1, listOf(origin)), emptyMap())
+            assertTrue(lookup(repository, "けす").isEmpty())
+            assertArrayEquals(before, repository.exportPersonal())
+            before
+        }
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            val hidden = repository.listCandidateSuppressions()
+            assertEquals(1, hidden.suppressions.size)
+            assertTrue(lookup(repository, "けす").isEmpty())
+            assertArrayEquals(original, repository.exportPersonal())
+            repository.restoreCandidateSuppression(
+                CandidateSuppressionKey("system", "けす", "システム候補", null), hidden.personalGeneration,
+            )
+            assertEquals(listOf("システム候補"), lookup(repository, "けす"))
+            assertTrue(repository.listCandidateSuppressions().suppressions.isEmpty())
+            assertArrayEquals(original, repository.exportPersonal())
+        }
+    }
+
     @Test fun injectedPublicationFailureIsDistinctAndRollsBack() {
         val name = fixtureName()
         var fail = false
