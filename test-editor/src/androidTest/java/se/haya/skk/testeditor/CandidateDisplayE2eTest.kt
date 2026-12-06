@@ -100,7 +100,7 @@ class CandidateDisplayE2eTest {
                         selected.length, BaseInputConnection.getComposingSpanStart(editor.text))
                 }
                 assertTrue("物理候補がないときに戻る操作が入力先へ届きません",
-                    awaitEditorState(editor, UI_TIMEOUT_MS, action = { check(device.pressBack()) }) {
+                    awaitEditorState(editor, UI_TIMEOUT_MS, action = { key(KeyEvent.KEYCODE_BACK) }) {
                         !editor.hasFocus() || !editor.hasWindowFocus()
                     })
             } else {
