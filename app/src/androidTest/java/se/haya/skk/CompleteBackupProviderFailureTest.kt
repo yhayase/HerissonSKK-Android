@@ -5,10 +5,16 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.util.Base64
 import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
+import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.IdlingRegistry
+import androidx.test.espresso.assertion.ViewAssertions.matches
+import androidx.test.espresso.idling.CountingIdlingResource
+import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
+import androidx.test.espresso.matcher.ViewMatchers.withText
+import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.ByteArrayOutputStream
@@ -23,6 +29,7 @@ import se.haya.skk.core.dictionary.SkkDictionaryCodec
 import se.haya.skk.dictionary.DictionaryManager
 import se.haya.skk.dictionary.DictionaryManagerStatus
 import se.haya.skk.dictionary.SQLiteDictionaryRepository
+import org.hamcrest.Matchers.containsString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -42,8 +49,14 @@ class CompleteBackupProviderFailureTest {
         val repository = SQLiteDictionaryRepository(context, databaseName)
         val serial = Executors.newSingleThreadExecutor()
         val main = Handler(Looper.getMainLooper())
-        val manager = DictionaryManager(repository, serial, Executor { check(main.post(it)) },
-            ownedExecutor = serial)
+        val work = CountingIdlingResource("障害 provider を使った復元の検証")
+        IdlingRegistry.getInstance().register(work)
+        val manager = DictionaryManager(
+            repository,
+            work.track(serial),
+            work.track(Executor { check(main.post(it)) }),
+            ownedExecutor = serial,
+        )
         var scenario: ActivityScenario<CompleteDictionaryBackupActivity>? = null
         try {
             repository.replacePersonal(SkkDictionaryCodec.parseText("かな /既存候補;注釈/\n"))
@@ -75,7 +88,9 @@ class CompleteBackupProviderFailureTest {
                 result.invoke(activity, 702, Activity.RESULT_OK, Intent().setData(uri))
             }
 
-            awaitStatus(launched, "バックアップの読み書きに失敗しました。")
+            onView(withId(R.id.settings_status))
+                .check(matches(withText(containsString("バックアップの読み書きに失敗しました。"))))
+                .check(matches(isDisplayed()))
             assertEquals("対象 Activity が障害 provider を一度だけ開いていません",
                 opensBefore + 1, providerOpenCount(uri))
             assertEquals("別の試験用 URI が開かれました", fixtureId,
@@ -95,6 +110,7 @@ class CompleteBackupProviderFailureTest {
                     if (failure == null) failure = error else failure!!.addSuppressed(error)
                 }
             }
+            IdlingRegistry.getInstance().unregister(work)
             cleanup { scenario?.close() }
             CompleteDictionaryBackupActivity.managerFactoryForTest = null
             cleanup { manager.close() }
@@ -113,17 +129,6 @@ class CompleteBackupProviderFailureTest {
         manager.loadAsync { status = it; complete.countDown() }
         assertTrue("辞書の読込が完了しません", complete.await(10, TimeUnit.SECONDS))
         assertTrue("辞書の読込に失敗しました", status is DictionaryManagerStatus.Ready)
-    }
-
-    private fun awaitStatus(scenario: ActivityScenario<CompleteDictionaryBackupActivity>, expected: String) {
-        val deadline = SystemClock.uptimeMillis() + 10_000
-        var observed = ""
-        while (SystemClock.uptimeMillis() < deadline) {
-            scenario.onActivity { observed = status(it) }
-            if (observed.contains(expected)) return
-            SystemClock.sleep(50)
-        }
-        throw AssertionError("復元失敗状態を確認できません: $observed")
     }
 
     private fun status(activity: Activity): String =

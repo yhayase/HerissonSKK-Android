@@ -6,21 +6,34 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
-import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.EditText
+import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
+import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.IdlingRegistry
+import androidx.test.espresso.action.ViewActions.click
+import androidx.test.espresso.assertion.ViewAssertions.matches
+import androidx.test.espresso.idling.CountingIdlingResource
+import androidx.test.espresso.matcher.RootMatchers.isDialog
+import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
+import androidx.test.espresso.matcher.ViewMatchers.withId
+import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
+import androidx.test.uiautomator.Condition
+import androidx.test.uiautomator.Direction
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.regex.Pattern
 import se.haya.skk.core.DictionaryQuery
 import se.haya.skk.core.dictionary.SkkDictionaryCodec
 import se.haya.skk.dictionary.CandidateOriginKind
@@ -60,10 +73,12 @@ class CompleteBackupSafE2eTest {
         val repository = SQLiteDictionaryRepository(context, databaseName)
         val serial = Executors.newSingleThreadExecutor()
         val mainHandler = Handler(Looper.getMainLooper())
+        val work = CountingIdlingResource("バックアップの辞書処理")
+        IdlingRegistry.getInstance().register(work)
         val manager = DictionaryManager(
             repository = repository,
-            serialExecutor = serial,
-            callbackExecutor = java.util.concurrent.Executor { mainHandler.post(it) },
+            serialExecutor = work.track(serial),
+            callbackExecutor = work.track(Executor { check(mainHandler.post(it)) }),
             ownedExecutor = serial,
         )
         var scenario: ActivityScenario<CompleteDictionaryBackupActivity>? = null
@@ -73,14 +88,14 @@ class CompleteBackupSafE2eTest {
             loadManager(manager)
             CompleteDictionaryBackupActivity.managerFactoryForTest = { manager }
             scenario = ActivityScenario.launch(CompleteDictionaryBackupActivity::class.java)
-            awaitAppText("保存または復元を選択してください。")
+            assertAppStatus("保存または復元を選択してください。")
 
-            clickText("完全辞書バックアップを保存")
+            clickAppText("完全辞書バックアップを保存")
             selectDownloads()
             setFileName(fileName(backupPath))
             clickDocumentsViewId("android:id/button1", "DocumentsUI の保存ボタンがありません")
             awaitDocumentsUiClosed()
-            awaitAppText("完全辞書バックアップを保存しました。")
+            assertAppStatus("完全辞書バックアップを保存しました。")
             assertTrue("完全バックアップが作成されません", readFile(backupPath).isNotEmpty())
 
             mutateAfterExport(repository)
@@ -88,30 +103,30 @@ class CompleteBackupSafE2eTest {
             assertEquals(listOf("変更後"), manager.readBlocking { manager.lookup(DictionaryQuery("かな")) }.map { it.text })
 
             restoreFrom(fileName(backupPath), confirm = true)
-            awaitAppText("辞書全体を復元し、入力へ反映しました。")
+            assertAppStatus("辞書全体を復元し、入力へ反映しました。")
             assertRestoredState(manager)
 
             val restoredRevision = repository.dictionaryRevision()
             val restoredCandidates = manager.readBlocking { manager.lookup(DictionaryQuery("かな")) }.map { it.text }
 
-            clickText("完全辞書バックアップから復元")
+            clickAppText("完全辞書バックアップから復元")
             awaitDocumentsNode("DocumentsUI が開きません") { it }
-            device.pressBack()
+            assertTrue("DocumentsUI の戻る操作を送信できません", device.pressBack())
             awaitDocumentsUiClosed()
-            awaitAppText("ファイルの選択を取り消しました。辞書は変更していません。")
+            assertAppStatus("ファイルの選択を取り消しました。辞書は変更していません。")
             assertEquals(restoredRevision, repository.dictionaryRevision())
 
             restoreFrom(fileName(backupPath), confirm = false)
-            awaitAppText("復元を取り消しました。辞書は変更していません。")
+            assertAppStatus("復元を取り消しました。辞書は変更していません。")
             assertEquals(restoredRevision, repository.dictionaryRevision())
             assertEquals(restoredCandidates, manager.readBlocking { manager.lookup(DictionaryQuery("かな")) }.map { it.text })
 
             writeFile(malformedPath, "{\"type\":\"header\"}\n".toByteArray(StandardCharsets.UTF_8))
-            clickText("完全辞書バックアップから復元")
+            clickAppText("完全辞書バックアップから復元")
             selectDownloads()
             openFile(fileName(malformedPath))
             awaitDocumentsUiClosed()
-            awaitAppText("バックアップの形式または内容が不正です。 辞書は変更していません。")
+            assertAppStatus("バックアップの形式または内容が不正です。 辞書は変更していません。")
             assertEquals(restoredRevision, repository.dictionaryRevision())
             assertEquals(restoredCandidates, manager.readBlocking { manager.lookup(DictionaryQuery("かな")) }.map { it.text })
         } finally {
@@ -121,6 +136,7 @@ class CompleteBackupSafE2eTest {
                     if (cleanupFailure == null) cleanupFailure = failure else cleanupFailure!!.addSuppressed(failure)
                 }
             }
+            IdlingRegistry.getInstance().unregister(work)
             cleanup { scenario?.close() }
             CompleteDictionaryBackupActivity.managerFactoryForTest = null
             cleanup { manager.close() }
@@ -225,26 +241,20 @@ class CompleteBackupSafE2eTest {
     }
 
     private fun restoreFrom(fileName: String, confirm: Boolean) {
-        clickText("完全辞書バックアップから復元")
+        clickAppText("完全辞書バックアップから復元")
         selectDownloads()
         openFile(fileName)
         awaitDocumentsUiClosed()
-        awaitAppText("現在の辞書全体を置き換えます")
-        if (confirm) {
-            clickText("辞書全体を置き換える")
-        } else {
-            clickAppDialogButton("android:id/button2", "確認画面のキャンセルボタンがありません")
-        }
+        onView(withText("現在の辞書全体を置き換えます")).inRoot(isDialog()).check(matches(isDisplayed()))
+        val action = if (confirm) withText("辞書全体を置き換える") else withId(android.R.id.button2)
+        onView(action).inRoot(isDialog()).perform(click())
     }
 
     private fun selectDownloads() {
         val initial = awaitDocumentsNode("DocumentsUI が開きません") { it }
         if (isDownloadsDirectory(initial)) return
-        assertTrue(
-            "DocumentsUI のストレージ一覧を開けません",
-            clickNow("ストレージを表示", "Show roots", "ナビゲーション ドロワーを開く"),
-        )
-        clickAnyText("ダウンロード", "Downloads")
+        clickDocumentsLabel("ストレージを表示", "Show roots", "ナビゲーション ドロワーを開く")
+        clickDocumentsLabel("ダウンロード", "Downloads")
         awaitDocumentsNode("Downloads へ移動できません") { root -> root.takeIf(::isDownloadsDirectory) }
     }
 
@@ -271,19 +281,23 @@ class CompleteBackupSafE2eTest {
     }
 
     private fun openFile(fileName: String) {
-        sequenceOf("List view", "リスト表示")
-            .mapNotNull { device.findObject(By.desc(it)) }
-            .firstOrNull()
-            ?.let { it.click(); device.waitForIdle() }
-        val file = device.wait(Until.findObject(By.res("android", "title").text(fileName)), UI_TIMEOUT_MS)
+        val picker = awaitDocumentsNode("DocumentsUI が開きません") { it }.packageName.toString()
+        device.findObject(By.pkg(picker).desc(Pattern.compile("List view|リスト表示")))?.click()
+        val selector = By.pkg(picker).res("android", "title").text(fileName)
+        val list = device.wait(Until.findObject(By.res(picker, "dir_list")), UI_TIMEOUT_MS)
+            ?: throw AssertionError("Downloads のファイル一覧がありません")
+        val file = list.findObject(selector)
+            ?: list.scrollUntil(Direction.UP, Until.findObject(selector))
+            ?: list.scrollUntil(Direction.DOWN, Until.findObject(selector))
             ?: throw AssertionError("Downloads にファイルが表示されません: $fileName")
         file.click()
-        device.waitForIdle()
-        findNodeNow { root ->
-            sequenceOf("開く", "Open", "OPEN")
-                .flatMap { root.findAccessibilityNodeInfosByText(it).asSequence() }
-                .firstOrNull { it.isEnabled && it.text?.toString() in setOf("開く", "Open", "OPEN") }
-        }?.let { assertTrue("ファイルを開けません", it.performAction(AccessibilityNodeInfo.ACTION_CLICK)) }
+        // ファイル行を選んだ時点で確定する端末と、「開く」が表示される端末があります。
+        val open = By.pkg(picker).text(Pattern.compile("開く|Open|OPEN")).enabled(true)
+        assertTrue("ファイル選択後の画面を識別できません: $fileName",
+            device.wait(Condition<UiDevice, Boolean> {
+                automation.windows.none { isDocumentsUi(it.root) } || device.hasObject(open)
+            }, UI_TIMEOUT_MS))
+        device.findObject(open)?.click()
     }
 
     private fun isDownloadsDirectory(root: AccessibilityNodeInfo): Boolean {
@@ -299,37 +313,26 @@ class CompleteBackupSafE2eTest {
         }
     }
 
-    private fun clickText(text: String) = clickAnyText(text)
-
-    private fun clickAnyText(vararg labels: String) {
-        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-        while (SystemClock.uptimeMillis() < deadline) {
-            automation.windows.asSequence().mapNotNull { it.root }.forEach { root ->
-                labels.asSequence().flatMap { root.findAccessibilityNodeInfosByText(it).asSequence() }
-                    .filter { it.isEnabled && (it.text?.toString() in labels || it.contentDescription?.toString() in labels) }
-                    .forEach { if (clickNodeOrParent(it)) return }
-            }
-            SystemClock.sleep(POLL_MS)
-        }
-        throw AssertionError("操作できません: ${labels.joinToString()}")
+    private fun clickAppText(text: String) {
+        onView(withText(text)).perform(click())
     }
 
-    private fun clickNow(vararg labels: String): Boolean {
-        automation.windows.asSequence().mapNotNull { it.root }.forEach { root ->
+    private fun assertAppStatus(text: String) {
+        val status = withId(R.id.settings_status)
+        // 保存先へのストリーム書き込みは Activity の別 executor で実行されます。
+        awaitSettingsDraw(status, text) { (it as TextView).text.toString() == text }
+        onView(status).check(matches(withText(text))).check(matches(isDisplayed()))
+    }
+
+    private fun clickDocumentsLabel(vararg labels: String) {
+        val message = "DocumentsUI の操作対象がありません: ${labels.joinToString()}"
+        val target = awaitDocumentsNode(message) { root ->
             labels.asSequence().flatMap { root.findAccessibilityNodeInfosByText(it).asSequence() }
-                .filter { it.isEnabled && (it.text?.toString() in labels || it.contentDescription?.toString() in labels) }
-                .forEach { if (clickNodeOrParent(it)) return true }
+                .filter { it.isVisibleToUser && (it.text?.toString() in labels || it.contentDescription?.toString() in labels) }
+                .mapNotNull { node -> generateSequence(node) { it.parent }.firstOrNull { it.isEnabled && it.isClickable } }
+                .firstOrNull()
         }
-        return false
-    }
-
-    private fun clickNodeOrParent(node: AccessibilityNodeInfo): Boolean {
-        var current: AccessibilityNodeInfo? = node
-        while (current != null) {
-            if (current.isEnabled && current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-            current = current.parent
-        }
-        return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        assertTrue(message, target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
     }
 
     private fun clickDocumentsViewId(id: String, message: String) {
@@ -339,58 +342,26 @@ class CompleteBackupSafE2eTest {
         assertTrue(message, node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
     }
 
-    private fun clickAppDialogButton(id: String, message: String) {
-        val node = awaitNode(message) { root ->
-            root.takeIf { it.packageName?.toString() == SKK_PACKAGE }
-                ?.findAccessibilityNodeInfosByViewId(id)
-                ?.firstOrNull { it.isEnabled && it.isClickable }
-        }
-        assertTrue(message, node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-    }
-
-    private fun awaitAppText(text: String) {
-        awaitNode("表示が更新されません: $text") { root ->
-            root.takeIf { it.packageName?.toString() == SKK_PACKAGE }
-                ?.findAccessibilityNodeInfosByText(text)
-                ?.firstOrNull { it.text?.toString()?.contains(text) == true }
-        }
-    }
-
     private fun awaitDocumentsUiClosed() {
-        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (automation.windows.none { isDocumentsUi(it.root) }) return
-            SystemClock.sleep(POLL_MS)
-        }
-        throw AssertionError("DocumentsUI が結果を返しません")
+        assertTrue("DocumentsUI が結果を返しません", device.wait(
+            Condition<UiDevice, Boolean> { automation.windows.none { isDocumentsUi(it.root) } }, UI_TIMEOUT_MS,
+        ))
     }
 
     private fun awaitDocumentsNode(
         message: String,
         find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
-    ): AccessibilityNodeInfo = awaitNode(message) { root -> root.takeIf(::isDocumentsUi)?.let(find) }
+    ): AccessibilityNodeInfo = device.wait(Condition<UiDevice, AccessibilityNodeInfo?> {
+        automation.windows.asSequence().mapNotNull { it.root }
+            .filter(::isDocumentsUi).mapNotNull(find).firstOrNull()
+    }, UI_TIMEOUT_MS) ?: throw AssertionError(message + "\n" + automation.windows.joinToString { window ->
+        "package=${window.root?.packageName}, nodes=${descendants(window.root).map { node ->
+            "${node.viewIdResourceName}:${node.text}:editable=${node.isEditable}"
+        }.take(16)}"
+    })
 
     private fun isDocumentsUi(root: AccessibilityNodeInfo?): Boolean =
         root?.packageName?.toString() in DOCUMENTS_UI_PACKAGES
-
-    private fun awaitNode(
-        message: String,
-        find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
-    ): AccessibilityNodeInfo {
-        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-        while (SystemClock.uptimeMillis() < deadline) {
-            automation.windows.asSequence().mapNotNull { it.root }.mapNotNull(find).firstOrNull()?.let { return it }
-            SystemClock.sleep(POLL_MS)
-        }
-        throw AssertionError(message + "\n" + automation.windows.joinToString { window ->
-            "package=${window.root?.packageName}, nodes=${descendants(window.root).map { node ->
-                "${node.viewIdResourceName}:${node.text}:editable=${node.isEditable}"
-            }.take(16)}"
-        })
-    }
-
-    private fun findNodeNow(find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?): AccessibilityNodeInfo? =
-        automation.windows.asSequence().mapNotNull { it.root }.mapNotNull(find).firstOrNull()
 
     private fun writeFile(path: String, bytes: ByteArray) {
         shell("printf %s ${Base64.getEncoder().encodeToString(bytes)} | base64 -d > $path")
@@ -428,11 +399,9 @@ class CompleteBackupSafE2eTest {
     }
 
     private companion object {
-        const val SKK_PACKAGE = "se.haya.skk"
         val DOCUMENTS_UI_PACKAGES = setOf("com.google.android.documentsui", "com.android.documentsui")
         const val DOWNLOADS = "/sdcard/Download"
         const val UI_TIMEOUT_MS = 20_000L
-        const val POLL_MS = 40L
         const val CALLBACK_TIMEOUT_SECONDS = 20L
     }
 }
