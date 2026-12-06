@@ -40,7 +40,7 @@ class TenKeyInputTest {
         try {
             configureOperation(holdMillis = 100)
             withEditor { editor, _ ->
-                gesture("か", emptyList(), hold = true, holdMillis = 150)
+                gesture("か", emptyList(), hold = true, holdMillis = 150, settleMotion = false)
                 awaitText(editor, "か")
                 composition(editor, true)
             }
@@ -465,8 +465,12 @@ class TenKeyInputTest {
                 1 -> gesture("あ", emptyList(), hold = true)
                 else -> gesture("か", listOf(0 to -1))
             }
-            awaitText(editor, if (operation == 2) "候補1く" else "候補1あ")
-            composition(editor, operation == 1)
+            if (operation == 1) {
+                awaitComposedText(editor, "候補1あ", start = "候補1".length)
+            } else {
+                awaitText(editor, if (operation == 2) "候補1く" else "候補1あ")
+                composition(editor, false)
+            }
             awaitUi("注釈窓が閉じません") {
                 automation.windows.mapNotNull { it.root }.none { root ->
                     root.findAccessibilityNodeInfosByText("注釈1").any { it.isVisibleToUser }
@@ -850,7 +854,8 @@ class TenKeyInputTest {
     }
 
     private fun gesture(label: String, path: List<Pair<Int, Int>>, hold: Boolean = false, cancel: Boolean = false,
-        stepMillis: Long = 0, holdMillis: Long = 450, captureHeld: String? = null) {
+        stepMillis: Long = 0, holdMillis: Long = 450, captureHeld: String? = null,
+        settleMotion: Boolean = true) {
         if (captureHeld != null || label == "QWERTYへ切替" || label == "10キーへ切替") device.waitForIdle()
         val box = touchBounds(label)
         val context = instrumentation.targetContext
@@ -875,8 +880,8 @@ class TenKeyInputTest {
                 inject(MotionEvent.ACTION_MOVE)
             }
             if (hold) {
-                // フレームワークの移動予測を静止サンプルで収束させてからホールドを測ります。
-                if (path.isNotEmpty()) repeat(3) {
+                // 通常のホールドでは移動予測を収束させる静止サンプルを送ります。接触時間そのものを指定する場合は省きます。
+                if (settleMotion) repeat(3) {
                     SystemClock.sleep(32)
                     inject(MotionEvent.ACTION_MOVE)
                 }
@@ -901,7 +906,7 @@ class TenKeyInputTest {
         return value
     }
     private fun awaitText(editor: EditText, expected: String) = awaitEditorText(editor, expected, UI_TIMEOUT_MS)
-    private fun awaitComposedText(editor: EditText, expected: String) {
+    private fun awaitComposedText(editor: EditText, expected: String, start: Int = 0) {
         var actual = Triple("", -1, -1)
         var selection = -1 to -1
         val reached = awaitEditorState(editor, UI_TIMEOUT_MS) {
@@ -910,11 +915,11 @@ class TenKeyInputTest {
             selection = editor.selectionStart to editor.selectionEnd
             actual = Triple(editable.toString(), BaseInputConnection.getComposingSpanStart(editable),
                 BaseInputConnection.getComposingSpanEnd(editable))
-            actual == Triple(expected, 0, expected.length)
+            actual == Triple(expected, start, expected.length)
         }
         assertTrue("本文と未確定範囲が一致しません: 本文一致=${actual.first == expected} " +
             "文字数=${actual.first.length}/${expected.length} 選択範囲=${selection.first}:${selection.second} " +
-            "未確定範囲=[${actual.second},${actual.third}) 期待=[0,${expected.length})", reached)
+            "未確定範囲=[${actual.second},${actual.third}) 期待=[$start,${expected.length})", reached)
     }
     private fun composition(editor: EditText, expected: Boolean) = assertTrue("未確定範囲が一致しません: $expected",
         awaitEditorState(editor, UI_TIMEOUT_MS) {
