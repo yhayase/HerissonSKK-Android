@@ -43,8 +43,10 @@ class InputTestActivity : Activity() {
     var editorActionCount = 0
         private set
     val receivedKeys = mutableListOf<KeyEvent>()
+    var onKeyReceived: ((KeyEvent) -> Unit)? = null
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         receivedKeys.add(KeyEvent(event))
+        onKeyReceived?.invoke(event)
         return super.dispatchKeyEvent(event)
     }
 

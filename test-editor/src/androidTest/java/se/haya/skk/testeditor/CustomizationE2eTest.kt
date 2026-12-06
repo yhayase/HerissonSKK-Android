@@ -19,9 +19,16 @@ import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.Condition
+import androidx.test.uiautomator.Direction
+import androidx.test.uiautomator.Until
+import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.UiDevice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -45,8 +52,7 @@ class CustomizationE2eTest {
 
         enableStatusDisplay()
         withInitialEditor("abc", 1) { editor ->
-            key(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON)
-            awaitEditorSelection(editor, "abc", 0, 3)
+            awaitEditorSelection(editor, "abc", 0, 3) { key(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON) }
         }
         openSettings()
         openCustomizationPage("ローマ字の打ち方")
@@ -189,22 +195,18 @@ class CustomizationE2eTest {
                     .putExtra(InputTestActivity.EXTRA_INITIAL_SELECTION, if (composing) 0 else 2),
             ).use { scenario ->
                 val editor = scenario.editorStartingWith("複数行 A")
-                scenario.onActivity { editor.requestFocus() }
-                awaitImeReady(editor)
+                awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
                 key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
                 if (composing) {
-                    type("Ka")
-                    awaitText(editor, "か")
+                    awaitText(editor, "か") { type("Ka") }
                 }
                 if (composing) {
                     key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON)
                     type("ta")
-                    key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-                    awaitText(editor, if (internal) "たか" else "かた")
+                    awaitText(editor, if (internal) "たか" else "かた") { key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON) }
                 } else {
                     // 無効時の Android 標準 C-a は全選択、有効時は Emacs の行頭移動です。
-                    key(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON)
-                    awaitEditorSelection(editor, "abc", 0, if (external) 0 else 3)
+                    awaitEditorSelection(editor, "abc", 0, if (external) 0 else 3) { key(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON) }
                 }
             }
         }
@@ -216,50 +218,40 @@ class CustomizationE2eTest {
                 .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true),
         ).use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
-            scenario.onActivity { editor.requestFocus() }
-            awaitImeReady(editor)
+            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("ka.")
-            awaitText(editor, expected)
+            awaitText(editor, expected) { type("ka.") }
         }
     }
 
     private fun assertStandardSymbolsMarkersAndQuote() {
         withInitialEditor("", 0) { editor ->
-            type("zhzjzkzlz.z/fafifefo")
-            awaitText(editor, "←↓↑→…・ふぁふぃふぇふぉ")
+            awaitText(editor, "←↓↑→…・ふぁふぃふぇふぉ") { type("zhzjzkzlz.z/fafifefo") }
         }
         withInitialEditor("", 0) { editor ->
-            type("Nihon")
-            awaitText(editor, "▽にほn")
+            awaitText(editor, "▽にほn") { type("Nihon") }
+            awaitText(editor, "▼日本") { key(KeyEvent.KEYCODE_SPACE) }
+            awaitText(editor, "▼二本") { key(KeyEvent.KEYCODE_SPACE) }
+            awaitText(editor, "▽にほn") { key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON) }
             key(KeyEvent.KEYCODE_SPACE)
-            awaitText(editor, "▼日本")
-            key(KeyEvent.KEYCODE_SPACE)
-            awaitText(editor, "▼二本")
-            key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON)
-            awaitText(editor, "▽にほn")
-            key(KeyEvent.KEYCODE_SPACE)
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            awaitText(editor, "日本")
-            type("Ka")
-            awaitText(editor, "日本▽か")
-            key(KeyEvent.KEYCODE_Q, KeyEvent.META_CTRL_ON)
-            awaitText(editor, "日本か")
-            key(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON)
-            awaitText(editor, "日本か")
+            awaitText(editor, "日本") { key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON) }
+            awaitText(editor, "日本▽か") { type("Ka") }
+            awaitText(editor, "日本か") { key(KeyEvent.KEYCODE_Q, KeyEvent.META_CTRL_ON) }
+            awaitText(editor, "日本か") { key(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON) }
         }
         ActivityScenario.launch<InputTestActivity>(
             android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
                 .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true),
         ).use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
-            scenario.onActivity { editor.requestFocus() }
-            awaitImeReady(editor)
-            scenario.onActivity { it.receivedKeys.clear() }
-            repeatKey(KeyEvent.KEYCODE_Q, KeyEvent.META_CTRL_ON)
-            repeatKey(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON)
+            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
+            awaitForwardedKeyUp(scenario, KeyEvent.KEYCODE_N) {
+                repeatKey(KeyEvent.KEYCODE_Q, KeyEvent.META_CTRL_ON)
+                repeatKey(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON)
+            }
             scenario.onActivity { activity ->
-                assertTrue(activity.receivedKeys.none { it.keyCode == KeyEvent.KEYCODE_Q })
+                assertTrue("引用開始の C-q が入力先へ届きました: ${activity.receivedKeys}",
+                    activity.receivedKeys.none { it.keyCode == KeyEvent.KEYCODE_Q })
                 val quoted = activity.receivedKeys.filter { it.keyCode == KeyEvent.KEYCODE_N }
                 assertEquals(listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP), quoted.map { it.action })
                 assertTrue(quoted.all { it.isCtrlPressed })
@@ -273,27 +265,22 @@ class CustomizationE2eTest {
         for (hint in listOf("検索", "送信")) {
             ActivityScenario.launch<InputTestActivity>(InputTestActivity::class.java).use { scenario ->
                 val editor = scenario.editorStartingWith(hint)
-                scenario.onActivity { editor.requestFocus() }
-                awaitImeReady(editor)
+                awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
                 type("l")
-                type("abc")
-                awaitText(editor, "abc")
-                key(KeyEvent.KEYCODE_ENTER)
-                val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-                var count = 0
-                while (SystemClock.uptimeMillis() < deadline && count < 1) {
-                    scenario.onActivity { count = it.editorActionCount }
-                    SystemClock.sleep(POLL_MS)
+                awaitText(editor, "abc") { type("abc") }
+                lateinit var counter: TextView
+                scenario.onActivity { activity ->
+                    counter = descendants(activity.window.decorView).filterIsInstance<TextView>().first {
+                        it.text == activity.getString(R.string.test_action_count, 0)
+                    }
                 }
-                assertEquals(1, count)
-                scenario.onActivity { it.receivedKeys.clear() }
-                key(KeyEvent.KEYCODE_M, KeyEvent.META_CTRL_ON)
-                val secondDeadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-                while (SystemClock.uptimeMillis() < secondDeadline && count < 2) {
-                    scenario.onActivity { count = it.editorActionCount }
-                    SystemClock.sleep(POLL_MS)
+                awaitEditorText(counter, instrumentation.targetContext.getString(R.string.test_action_count, 1),
+                    UI_TIMEOUT_MS) { key(KeyEvent.KEYCODE_ENTER) }
+                awaitForwardedKeyUp(scenario, KeyEvent.KEYCODE_ENTER) {
+                    awaitEditorText(counter, instrumentation.targetContext.getString(R.string.test_action_count, 2),
+                        UI_TIMEOUT_MS) { key(KeyEvent.KEYCODE_M, KeyEvent.META_CTRL_ON) }
                 }
-                assertEquals(2, count)
+                scenario.onActivity { assertEquals(2, it.editorActionCount) }
                 awaitText(editor, "abc")
                 scenario.onActivity { activity ->
                     val enter = activity.receivedKeys.filter { it.keyCode == KeyEvent.KEYCODE_ENTER }
@@ -304,178 +291,120 @@ class CustomizationE2eTest {
             }
         }
         withInitialEditor("abc\ndef", 1) { editor ->
-            key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "a\ndef", 1)
-            key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "adef", 1)
-            key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "a", 1)
-            key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "a", 1)
-            key(KeyEvent.KEYCODE_Y, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\ndef", 7)
-            key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\ndef", 6)
-            key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\nde", 6)
-            key(KeyEvent.KEYCODE_Y, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\ndef", 7)
+            awaitEditorState(editor, "a\ndef", 1) { key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "adef", 1) { key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "a", 1) { key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "a", 1) { key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc\ndef", 7) { key(KeyEvent.KEYCODE_Y, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc\ndef", 6) { key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc\nde", 6) { key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc\ndef", 7) { key(KeyEvent.KEYCODE_Y, KeyEvent.META_CTRL_ON) }
         }
         for (backspace in listOf(KeyEvent.KEYCODE_DEL to 0, KeyEvent.KEYCODE_H to KeyEvent.META_CTRL_ON)) {
             withInitialEditor("", 0) { editor ->
                 type("Nihon")
-                key(KeyEvent.KEYCODE_SPACE)
-                awaitText(editor, "▼日本")
-                key(backspace.first, backspace.second)
-                awaitText(editor, "日")
+                awaitText(editor, "▼日本") { key(KeyEvent.KEYCODE_SPACE) }
+                awaitText(editor, "日") { key(backspace.first, backspace.second) }
             }
         }
         withInitialEditor("", 0) { editor ->
             type("K")
-            key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON)
-            awaitText(editor, "▽")
-            key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON)
-            awaitText(editor, "")
+            awaitText(editor, "▽") { key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON) }
+            awaitText(editor, "") { key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON) }
         }
     }
 
     private fun assertAzikAndEmacsEditing() {
         withInitialEditor("", 0) { editor ->
             key(KeyEvent.KEYCODE_Q, KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON)
-            type("kana")
-            awaitText(editor, "ｶﾅ")
+            awaitText(editor, "ｶﾅ") { type("kana") }
         }
         withInitialEditor("", 0) { editor ->
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("qklx[xxa")
-            awaitText(editor, "んこん[ぁ")
+            awaitText(editor, "んこん[ぁ") { type("qklx[xxa") }
             key(KeyEvent.KEYCODE_RIGHT_BRACKET)
-            type("q")
-            awaitText(editor, "んこん[ぁン")
+            awaitText(editor, "んこん[ぁン") { type("q") }
         }
 
         val grapheme = "A👩‍💻B\r\nxy\r\nZ"
         withInitialEditor(grapheme, 6) { editor ->
-            key(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, grapheme, 0)
-            key(KeyEvent.KEYCODE_F, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, grapheme, 1)
-            key(KeyEvent.KEYCODE_F, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, grapheme, 6)
-            key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, grapheme, 1)
-            key(KeyEvent.KEYCODE_F, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, grapheme, 6)
-            key(KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "A👩‍💻\r\nxy\r\nZ", 6)
+            awaitEditorState(editor, grapheme, 0) { key(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, grapheme, 1) { key(KeyEvent.KEYCODE_F, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, grapheme, 6) { key(KeyEvent.KEYCODE_F, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, grapheme, 1) { key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, grapheme, 6) { key(KeyEvent.KEYCODE_F, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "A👩‍💻\r\nxy\r\nZ", 6) { key(KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON) }
         }
 
         withInitialEditor(grapheme, 1) { editor ->
-            key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "A\r\nxy\r\nZ", 1)
+            awaitEditorState(editor, "A\r\nxy\r\nZ", 1) { key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON) }
         }
 
         // 最終行も削除でき、削除した文字列をクリップボード経由で戻せます。
         withInitialEditor("head\nA👩‍💻B", 6) { editor ->
-            key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "head\nA", 6)
-            key(KeyEvent.KEYCODE_Y, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "head\nA👩‍💻B", 12)
+            awaitEditorState(editor, "head\nA", 6) { key(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "head\nA👩‍💻B", 12) { key(KeyEvent.KEYCODE_Y, KeyEvent.META_CTRL_ON) }
         }
         // 入力先のUndo単位に従います。削除と貼り付けが結合されない独立欄で確認します。
         withInitialEditor("head\nA", 6) { editor ->
-            key(KeyEvent.KEYCODE_Y, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "head\nA👩‍💻B", 12)
-            key(KeyEvent.KEYCODE_SLASH, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "head\nA", 6)
+            awaitEditorState(editor, "head\nA👩‍💻B", 12) { key(KeyEvent.KEYCODE_Y, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "head\nA", 6) { key(KeyEvent.KEYCODE_SLASH, KeyEvent.META_CTRL_ON) }
         }
 
         // 複数行の列保持と、別ケースで最終行への往復を確認します。
         val lines = "a👩‍💻b\r\nxy\r\nZabc\r\ntail"
         withInitialEditor(lines, 6) { editor ->
-            key(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, lines, 11)
-            key(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, lines, 15)
-            key(KeyEvent.KEYCODE_P, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, lines, 11)
+            awaitEditorState(editor, lines, 11) { key(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, lines, 15) { key(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, lines, 11) { key(KeyEvent.KEYCODE_P, KeyEvent.META_CTRL_ON) }
         }
 
         withInitialEditor("abcd", 4) { editor ->
-            key(KeyEvent.KEYCODE_F, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abcd", 4)
-            key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abcd", 3)
-            repeatKey(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abcd", 1)
-            repeatKey(KeyEvent.KEYCODE_F, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abcd", 3)
+            awaitEditorState(editor, "abcd", 4) { key(KeyEvent.KEYCODE_F, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abcd", 3) { key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abcd", 1) { repeatKey(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abcd", 3) { repeatKey(KeyEvent.KEYCODE_F, KeyEvent.META_CTRL_ON) }
         }
 
         withInitialEditor("abc", 3) { editor ->
-            key(KeyEvent.KEYCODE_M, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\n", 4)
-            key(KeyEvent.KEYCODE_P, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\n", 0)
-            key(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\n", 4)
-            key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc", 3)
-            key(KeyEvent.KEYCODE_M, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\n", 4)
-            key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\n", 3)
-            key(KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc", 3)
+            awaitEditorState(editor, "abc\n", 4) { key(KeyEvent.KEYCODE_M, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc\n", 0) { key(KeyEvent.KEYCODE_P, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc\n", 4) { key(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc", 3) { key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc\n", 4) { key(KeyEvent.KEYCODE_M, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc\n", 3) { key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc", 3) { key(KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON) }
         }
 
         withInitialEditor("abc\nxyz", 7) { editor ->
-            key(KeyEvent.KEYCODE_P, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\nxyz", 3)
-            key(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\nxyz", 7)
-            key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\nxy", 6)
-            key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\nxy", 5)
-            key(KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\nx", 5)
+            awaitEditorState(editor, "abc\nxyz", 3) { key(KeyEvent.KEYCODE_P, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc\nxyz", 7) { key(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc\nxy", 6) { key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc\nxy", 5) { key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc\nx", 5) { key(KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON) }
         }
         withInitialEditor("A👩‍💻", 6) { editor ->
-            key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "A", 1)
-            key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "", 0)
-            key(KeyEvent.KEYCODE_M, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "\n", 1)
+            awaitEditorState(editor, "A", 1) { key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "", 0) { key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "\n", 1) { key(KeyEvent.KEYCODE_M, KeyEvent.META_CTRL_ON) }
         }
 
         for (mode in listOf("no_snapshot", "extracted_only", "unknown_offset")) {
             withInitialEditor("abc\nxyz", 7, mode) { editor ->
-                key(KeyEvent.KEYCODE_P, KeyEvent.META_CTRL_ON)
-                awaitEditorState(editor, "abc\nxyz", 3)
-                key(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON)
-                awaitEditorState(editor, "abc\nxyz", 7)
-                key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON)
-                awaitEditorState(editor, "abc\nxy", 6)
-                key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON)
-                awaitEditorState(editor, "abc\nxy", 5)
-                key(KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON)
-                awaitEditorState(editor, "abc\nx", 5)
-                key(KeyEvent.KEYCODE_M, KeyEvent.META_CTRL_ON)
-                awaitEditorState(editor, "abc\nx\n", 6)
-                key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON)
-                awaitEditorState(editor, "abc\nx\n", 5)
+                awaitEditorState(editor, "abc\nxyz", 3) { key(KeyEvent.KEYCODE_P, KeyEvent.META_CTRL_ON) }
+                awaitEditorState(editor, "abc\nxyz", 7) { key(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON) }
+                awaitEditorState(editor, "abc\nxy", 6) { key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON) }
+                awaitEditorState(editor, "abc\nxy", 5) { key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON) }
+                awaitEditorState(editor, "abc\nx", 5) { key(KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON) }
+                awaitEditorState(editor, "abc\nx\n", 6) { key(KeyEvent.KEYCODE_M, KeyEvent.META_CTRL_ON) }
+                awaitEditorState(editor, "abc\nx\n", 5) { key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON) }
             }
         }
         // C-m は commitText の改行フィルターを経由せず、Enter と同じ経路を使います。
         withInitialEditor("abc", 3, "filtered_newline") { editor ->
-            key(KeyEvent.KEYCODE_M, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\n", 4)
-            key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc\n", 3)
-            key(KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON)
-            awaitEditorState(editor, "abc", 3)
+            awaitEditorState(editor, "abc\n", 4) { key(KeyEvent.KEYCODE_M, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc\n", 3) { key(KeyEvent.KEYCODE_B, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "abc", 3) { key(KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON) }
         }
 
         withInitialEditor("abc\ndef", 2) { editor ->
@@ -496,8 +425,7 @@ class CustomizationE2eTest {
                 .putExtra(InputTestActivity.EXTRA_CONNECTION_MODE, connectionMode),
         ).use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
-            scenario.onActivity { editor.requestFocus() }
-            awaitImeReady(editor)
+            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
             block(editor)
         }
     }
@@ -586,84 +514,34 @@ class CustomizationE2eTest {
             it.isCheckable && switchLabelMatches(it, title) }
     }
 
-    private data class PreferencePosition(val windowId: Int, val rows: List<Pair<Int, Rect>>)
-
-    private fun preferencePosition(list: AccessibilityNodeInfo): PreferencePosition {
-        // 同じタイトルが残ったまま移動する場合も、行番号と画面上の位置で判別します。
-        val rows = buildList {
-            for (index in 0 until list.childCount) {
-                val row = list.getChild(index) ?: continue
-                if (row.refresh() && row.isVisibleToUser) {
-                    add((row.collectionItemInfo?.rowIndex ?: index) to Rect().also(row::getBoundsInScreen))
-                }
-            }
-        }
-        return PreferencePosition(list.windowId, rows)
-    }
-
     private fun tapPreference(
         title: String,
         matchesRow: (List<AccessibilityNodeInfo>) -> Boolean = { true },
         shouldTap: (List<AccessibilityNodeInfo>) -> Boolean = { true },
     ) {
         val device = UiDevice.getInstance(instrumentation)
-        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-        var direction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-        var visibleTitles = emptyList<String>()
-        var beforeScroll: PreferencePosition? = null
-        var lastPosition: PreferencePosition? = null
-        var stableSince = 0L
-        device.waitForIdle((deadline - SystemClock.uptimeMillis()).coerceAtLeast(1L))
-        while (SystemClock.uptimeMillis() < deadline) {
-            val root = automation.rootInActiveWindow
-            val list = root?.takeIf { findSettingsTitle(it, settingsPage) != null }
-                ?.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/recycler_view")
-                ?.firstOrNull { it.refresh() && it.isVisibleToUser && it.collectionInfo != null }
-            val position = list?.let(::preferencePosition)
-            val now = SystemClock.uptimeMillis()
-            if (now >= deadline) break
-            if (position != lastPosition) {
-                lastPosition = position
-                stableSince = now
-            }
-            // スクロール要求の受理直後は元の位置のままです。移動と、その後の静止を別々に待ちます。
-            if (list != null && position != null && position.rows.isNotEmpty() && position != beforeScroll &&
-                now - stableSince >= VIEWPORT_STABLE_MS) {
-                beforeScroll = null
-                val viewport = Rect().also(list::getBoundsInScreen)
-                val titles = mutableListOf<String>()
-                for (index in 0 until list.childCount) {
-                    val row = list.getChild(index) ?: continue
-                    val nodes = descendants(row)
-                    val label = nodes.firstOrNull {
-                        it.viewIdResourceName == "android:id/title" && it.refresh() && it.isVisibleToUser
-                    } ?: continue
-                    titles += label.text.toString()
-                    if (label.text?.toString() != title || !label.isEnabled || !row.isClickable ||
-                        !row.isEnabled || !matchesRow(nodes)) continue
-                    val hit = Rect().also(label::getBoundsInScreen)
-                    if (!hit.intersect(viewport) || !hit.intersect(Rect().also(row::getBoundsInScreen))) continue
-                    if (SystemClock.uptimeMillis() >= deadline) break
-                    if (shouldTap(nodes)) {
-                        assertTrue("設定項目をタップできません: $settingsPage / $title ($hit)",
-                            device.click(hit.centerX(), hit.centerY()))
-                    }
-                    return
-                }
-                visibleTitles = titles
-                if (list.actionList.none { it.id == direction }) {
-                    direction = if (direction == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-                        AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                }
-                if (SystemClock.uptimeMillis() >= deadline) break
-                if (list.actionList.any { it.id == direction } && list.performAction(direction)) {
-                    beforeScroll = position
+        awaitSettingsTitle(settingsPage)
+        val list = device.wait(Until.findObject(By.res(SKK_PACKAGE, "recycler_view")), UI_TIMEOUT_MS)
+            ?: error("設定一覧がありません: $settingsPage")
+        fun rowIn(view: UiObject2): AccessibilityNodeInfo? {
+            val viewport = view.accessibilityNodeInfo ?: return null
+            return (0 until viewport.childCount).mapNotNull(viewport::getChild).firstOrNull { row ->
+                val nodes = descendants(row)
+                row.isVisibleToUser && row.isEnabled && row.isClickable && matchesRow(nodes) && nodes.any {
+                    it.viewIdResourceName == "android:id/title" && it.text?.toString() == title &&
+                        it.isEnabled && it.isVisibleToUser
                 }
             }
-            SystemClock.sleep(POLL_MS)
         }
-        throw AssertionError("設定項目を表示できません: $settingsPage / $title, 表示中=$visibleTitles, 移動待ち=${beforeScroll != null}, " +
-            settingsWindowSummary())
+        val condition = Condition<UiObject2, AccessibilityNodeInfo?> { rowIn(it) }
+        val row = list.findInVerticalList(Direction.DOWN, ::rowIn) ?: list.findInVerticalList(Direction.UP, ::rowIn)
+            ?: list.wait(condition, UI_TIMEOUT_MS)
+            ?: throw AssertionError("設定項目を表示できません: $settingsPage / $title\n${settingsWindowSummary()}")
+        if (shouldTap(descendants(row))) {
+            val hit = Rect().also(row::getBoundsInScreen)
+            check(hit.intersect(list.visibleBounds)) { "設定項目が表示範囲外です: $title" }
+            assertTrue("設定項目をタップできません: $title", device.click(hit.centerX(), hit.centerY()))
+        }
     }
 
     private fun clickPageButton(id: String, text: String) {
@@ -724,34 +602,18 @@ class CustomizationE2eTest {
         saveCurrentPage()
     }
 
-    private fun awaitImeReady(editor: EditText) {
-        instrumentation.waitForIdleSync()
-        val device = UiDevice.getInstance(instrumentation)
-        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (selectedIme() == SKK_IME && isServedEditor(editor)) {
-                device.waitForIdle()
-                if (selectedIme() == SKK_IME && isServedEditor(editor)) return
-            }
-            SystemClock.sleep(POLL_MS)
-        }
-        throw AssertionError("SKK と入力欄の接続が準備できません。selected=${selectedIme()}, " +
-            "served=${isServedEditor(editor)}")
+    private fun awaitImeReady(editor: EditText, focus: () -> Unit = {}) {
+        assertEquals(SKK_IME, selectedIme())
+        check(awaitEditorState(editor, UI_TIMEOUT_MS, action = focus) {
+            editor.hasFocus() && editor.hasWindowFocus() && editor.isAttachedToWindow &&
+                editor.context.getSystemService(InputMethodManager::class.java).isActive(editor) &&
+                (editor as InputTestActivity.ImeConnectionProbe).imeConnectionReady
+        }) { "入力欄の接続が準備できません: ${editor.hint}" }
     }
 
     private fun selectedIme(): String = android.os.ParcelFileDescriptor.AutoCloseInputStream(
         automation.executeShellCommand("settings get secure default_input_method"),
     ).bufferedReader().use { it.readText().trim() }
-
-    private fun isServedEditor(editor: EditText): Boolean {
-        var served = false
-        instrumentation.runOnMainSync {
-            // カーソル位置の通知は表示に応じて要求されるため、入力接続は IMM で確認します。
-            served = editor.hasFocus() && editor.hasWindowFocus() && editor.isAttachedToWindow &&
-                editor.context.getSystemService(InputMethodManager::class.java).isActive(editor)
-        }
-        return served
-    }
 
     private fun ActivityScenario<InputTestActivity>.editorStartingWith(hint: String): EditText {
         lateinit var editor: EditText
@@ -797,6 +659,22 @@ class CustomizationE2eTest {
         }
     }
 
+    private fun awaitForwardedKeyUp(scenario: ActivityScenario<InputTestActivity>, code: Int, action: () -> Unit) {
+        val delivered = CountDownLatch(1)
+        try {
+            scenario.onActivity { activity ->
+                activity.receivedKeys.clear()
+                activity.onKeyReceived = { event ->
+                    if (event.keyCode == code && event.action == KeyEvent.ACTION_UP) delivered.countDown()
+                }
+            }
+            action()
+            assertTrue("入力先にキーの解放が届きません: $code", delivered.await(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+        } finally {
+            scenario.onActivity { it.onKeyReceived = null }
+        }
+    }
+
     private fun repeatKey(code: Int, meta: Int) {
         val downTime = SystemClock.uptimeMillis()
         instrumentation.sendKeySync(KeyEvent(downTime, downTime, KeyEvent.ACTION_DOWN, code, 0, meta,
@@ -808,53 +686,27 @@ class CustomizationE2eTest {
         instrumentation.waitForIdleSync()
     }
 
-    private fun awaitText(view: TextView, expected: String) {
-        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-        while (SystemClock.uptimeMillis() < deadline && text(view) != expected) SystemClock.sleep(POLL_MS)
-        assertEquals("設定した入力規則または句読点が反映されません", expected, text(view))
-    }
+    private fun awaitText(view: TextView, expected: String, action: () -> Unit = {}) =
+        awaitEditorText(view, expected, UI_TIMEOUT_MS, action)
 
-    private fun awaitEditorState(editor: EditText, expected: String, selection: Int) {
-        awaitEditorSelection(editor, expected, selection, selection)
-    }
+    private fun awaitEditorState(editor: EditText, expected: String, selection: Int, action: () -> Unit = {}) =
+        awaitEditorSelection(editor, expected, selection, selection, action)
 
-    private fun awaitEditorSelection(editor: EditText, expected: String, start: Int, end: Int) {
-        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-        while (SystemClock.uptimeMillis() < deadline) {
-            var actualText = ""
-            var actualStart = -1
-            var actualEnd = -1
-            instrumentation.runOnMainSync {
-                actualText = editor.text.toString()
-                actualStart = editor.selectionStart
-                actualEnd = editor.selectionEnd
-            }
-            if (actualText == expected && actualStart == start && actualEnd == end) return
-            SystemClock.sleep(POLL_MS)
-        }
+    private fun awaitEditorSelection(editor: EditText, expected: String, start: Int, end: Int, action: () -> Unit = {}) {
         var actual = ""
-        instrumentation.runOnMainSync {
+        check(awaitEditorState(editor, UI_TIMEOUT_MS, action = action) {
             actual = "${editor.text} [${editor.selectionStart}, ${editor.selectionEnd}]"
-        }
-        throw AssertionError("編集結果が一致しません: expected=$expected [$start, $end], actual=$actual")
-    }
-
-    private fun text(view: TextView): String {
-        var value = ""
-        instrumentation.runOnMainSync { value = view.text.toString() }
-        return value
+            editor.text.toString() == expected && editor.selectionStart == start && editor.selectionEnd == end
+        }) { "編集結果が一致しません: 期待=$expected [$start, $end], 実際=$actual" }
     }
 
     private fun awaitNode(
         message: String,
         find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
     ): AccessibilityNodeInfo {
-        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-        while (SystemClock.uptimeMillis() < deadline) {
-            settingsRoots().firstNotNullOfOrNull(find)?.let { return it }
-            SystemClock.sleep(POLL_MS)
-        }
-        throw AssertionError("$message\n${settingsWindowSummary()}")
+        return UiDevice.getInstance(instrumentation).wait(Condition<UiDevice, AccessibilityNodeInfo?> {
+            settingsRoots().firstNotNullOfOrNull(find)
+        }, UI_TIMEOUT_MS) ?: throw AssertionError("$message\n${settingsWindowSummary()}")
     }
 
     private fun settingsRoots(): Sequence<AccessibilityNodeInfo> = sequence {
@@ -870,12 +722,8 @@ class CustomizationE2eTest {
     }
 
     private fun clickNodeOrParent(node: AccessibilityNodeInfo): Boolean {
-        var current: AccessibilityNodeInfo? = node
-        while (current != null) {
-            if (current.isEnabled && current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-            current = current.parent
-        }
-        return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        val button = generateSequence(node) { it.parent }.firstOrNull { it.isEnabled && it.isClickable }
+        return button?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
     }
 
     private fun isApp(root: AccessibilityNodeInfo): Boolean = root.packageName?.toString() == SKK_PACKAGE
@@ -903,7 +751,5 @@ class CustomizationE2eTest {
         const val SKK_IME = "$SKK_PACKAGE/.SkkInputMethodService"
         const val SETTINGS_INDEX_TITLE = "設定"
         const val UI_TIMEOUT_MS = 10_000L
-        const val VIEWPORT_STABLE_MS = 150L
-        const val POLL_MS = 25L
     }
 }
