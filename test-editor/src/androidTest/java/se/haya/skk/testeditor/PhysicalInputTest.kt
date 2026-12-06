@@ -359,10 +359,14 @@ class PhysicalInputTest {
 
     private fun awaitIme(editor: EditText, focus: () -> Unit) {
         val selected = selectedIme()
+        // 座標通知の受付は入力先の切替時に失敗し得るため、Android の入力接続を確認します。
         val ready = awaitEditorState(editor, UI_TIMEOUT_MS, action = focus) {
-            isServedEditor(editor) && (editor as InputTestActivity.ImeConnectionProbe).imeConnectionReady
+            isServedEditor(editor)
         }
-        if (selected == SKK_IME && ready) return
+        if (selected == SKK_IME && ready) {
+            device.waitForIdle()
+            return
+        }
         val diagnostic = android.os.ParcelFileDescriptor.AutoCloseInputStream(
             automation.executeShellCommand("dumpsys input_method")
         ).bufferedReader().use { reader ->
@@ -385,8 +389,11 @@ class PhysicalInputTest {
             automation.executeShellCommand("settings get secure default_input_method")
         ).bufferedReader().use { it.readText().trim() }
 
-    private fun isServedEditor(editor: EditText): Boolean = editor.hasFocus() && editor.isAttachedToWindow &&
-        editor.context.getSystemService(InputMethodManager::class.java).isActive(editor)
+    private fun isServedEditor(editor: EditText): Boolean {
+        if (!editor.hasFocus() || !editor.hasWindowFocus() || !editor.isAttachedToWindow) return false
+        val manager = editor.context.getSystemService(InputMethodManager::class.java)
+        return manager.isActive(editor) && manager.isAcceptingText
+    }
 
     private fun statusViewIsVisible(): Boolean =
         automation.windows.any { window ->
