@@ -43,6 +43,32 @@ class SafImeSetupTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     saf_runner.select_test_ime(mock.Mock(side_effect=responses), ime)
 
+    def test_registration_timeout_uses_adb_deadline_and_restores_ime_without_instrumentation(self):
+        ime = "se.haya.skk/.SkkInputMethodService"
+        previous = "com.example/.DefaultIme"
+        wait_command = ["adb", "-s", "emulator-5584", "shell", "am", "wait-for-broadcast-idle"]
+
+        def run(command, *, timeout, **_):
+            if command == wait_command:
+                raise subprocess.TimeoutExpired(command, timeout)
+            if command[3:] == ["shell", "settings", "get", "secure", "default_input_method"]:
+                return subprocess.CompletedProcess(command, 0, previous + "\n")
+            return subprocess.CompletedProcess(command, 0, "")
+
+        with mock.patch("sys.argv", ["test-saf-dictionary-emulator.py", "--serial", "emulator-5584"]), \
+                mock.patch.object(saf_runner.subprocess, "run", side_effect=run) as adb, \
+                mock.patch.object(saf_runner, "run_instrumentation") as instrument, redirect_stdout(StringIO()):
+            with self.assertRaises(subprocess.TimeoutExpired) as failure:
+                saf_runner.main()
+
+        self.assertEqual(wait_command, failure.exception.cmd)
+        self.assertEqual(30, failure.exception.timeout)
+        instrument.assert_not_called()
+        self.assertEqual([call.args[0][3:] for call in adb.call_args_list[-2:]], [
+            ["shell", "ime", "set", previous],
+            ["shell", "ime", "disable", ime],
+        ])
+
 
 def report(codes, count, final=True):
     lines = [f"INSTRUMENTATION_STATUS_CODE: {code}" for code in codes]

@@ -179,12 +179,17 @@ class SafDictionaryE2eTest {
         val backupBytes = try {
             openDictionarySettings()
             exportPersonal(fileName(files.backup))
-            readFile(files.backup).also { assertTrue("バックアップを書き出せません", it.isNotEmpty()) }
+            val bytes = readFile(files.backup)
+            assertTrue("バックアップを書き出せません", bytes.isNotEmpty())
+            writeFile(files.recovery, files.recoveryJson(originalDynamicCompletion).toByteArray(StandardCharsets.UTF_8))
+            bytes
         } catch (failure: Throwable) {
-            removeFiles(files.backup)
+            // 設定や辞書を変更する前なので、この試験が作成した退避ファイルだけを片づけます。
+            for (path in listOf(files.backup, files.recovery)) {
+                runCatching { removeFiles(path) }.exceptionOrNull()?.let(failure::addSuppressed)
+            }
             throw failure
         }
-        writeFile(files.recovery, files.recoveryJson(originalDynamicCompletion).toByteArray(StandardCharsets.UTF_8))
 
         var bodyFailure: Throwable? = null
         try {

@@ -50,7 +50,7 @@ def main():
     def adb(*arguments, timeout=300):
         return subprocess.run(["adb", "-s", args.serial, *arguments], check=True,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=300).stdout
+                              timeout=timeout).stdout
 
     ime = "se.haya.skk/.SkkInputMethodService"
     previous = adb("shell", "settings", "get", "secure", "default_input_method").strip()
