@@ -605,10 +605,11 @@ class CustomizationE2eTest {
     private fun awaitImeReady(editor: EditText, focus: () -> Unit = {}) {
         assertEquals(SKK_IME, selectedIme())
         check(awaitEditorState(editor, UI_TIMEOUT_MS, action = focus) {
+            val manager = editor.context.getSystemService(InputMethodManager::class.java)
             editor.hasFocus() && editor.hasWindowFocus() && editor.isAttachedToWindow &&
-                editor.context.getSystemService(InputMethodManager::class.java).isActive(editor) &&
-                (editor as InputTestActivity.ImeConnectionProbe).imeConnectionReady
+                manager.isActive(editor) && manager.isAcceptingText
         }) { "入力欄の接続が準備できません: ${editor.hint}" }
+        UiDevice.getInstance(instrumentation).waitForIdle()
     }
 
     private fun selectedIme(): String = android.os.ParcelFileDescriptor.AutoCloseInputStream(

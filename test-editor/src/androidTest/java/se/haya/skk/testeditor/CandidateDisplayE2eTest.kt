@@ -604,10 +604,11 @@ class CandidateDisplayE2eTest {
 
     private fun awaitImeReady(editor: EditText, focus: () -> Unit) {
         check(awaitEditorState(editor, UI_TIMEOUT_MS, action = focus) {
-            editor.hasFocus() && editor.isAttachedToWindow &&
-                editor.context.getSystemService(InputMethodManager::class.java).isActive(editor) &&
-                (editor as InputTestActivity.ImeConnectionProbe).imeConnectionReady
+            val manager = editor.context.getSystemService(InputMethodManager::class.java)
+            editor.hasFocus() && editor.hasWindowFocus() && editor.isAttachedToWindow &&
+                manager.isActive(editor) && manager.isAcceptingText
         }) { "入力欄の接続が準備できません" }
+        device.waitForIdle()
     }
 
     private fun ActivityScenario<InputTestActivity>.editorStartingWith(hint: String): EditText {

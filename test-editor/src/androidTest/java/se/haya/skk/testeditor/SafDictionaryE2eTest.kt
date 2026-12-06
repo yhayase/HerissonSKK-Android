@@ -230,8 +230,8 @@ class SafDictionaryE2eTest {
                 awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
                 key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
                 type("Nihon")
-                key(KeyEvent.KEYCODE_SPACE)
-                key(KeyEvent.KEYCODE_SPACE)
+                awaitText(editor, "二本") { key(KeyEvent.KEYCODE_SPACE) }
+                awaitText(editor, "日本") { key(KeyEvent.KEYCODE_SPACE) }
                 awaitCommittedText(editor, "日本") { confirmCandidate() }
             }
 
@@ -404,7 +404,7 @@ class SafDictionaryE2eTest {
             .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
         ActivityScenario.launch<InputTestActivity>(intent).use { scenario ->
             val editor = scenario.editorStartingWith("送信")
-            awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
+            awaitIme(editor, physical = false) { scenario.onActivity { editor.requestFocus() } }
             scenario.onActivity {
                 editor.context.getSystemService(InputMethodManager::class.java)
                     .showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
@@ -864,13 +864,15 @@ class SafDictionaryE2eTest {
         }, UI_TIMEOUT_MS) ?: throw AssertionError("$message\n${settingsWindowSummary()}")
     }
 
-    private fun awaitIme(editor: EditText, focus: () -> Unit) {
+    private fun awaitIme(editor: EditText, physical: Boolean = true, focus: () -> Unit) {
         assertEquals("選択された入力方法", SKK_IME, shell("settings get secure default_input_method").trim())
         // タッチ配列ではカーソル座標の監視が不要なため、対象欄の入力接続を確認します。
         check(awaitEditorState(editor, UI_TIMEOUT_MS, action = focus) {
-            editor.hasFocus() && editor.isAttachedToWindow &&
-                editor.context.getSystemService(InputMethodManager::class.java).isActive(editor)
+            val manager = editor.context.getSystemService(InputMethodManager::class.java)
+            editor.hasFocus() && editor.isAttachedToWindow && manager.isActive(editor) &&
+                (!physical || (editor.hasWindowFocus() && manager.isAcceptingText))
         }) { "SKK と入力欄の接続が準備できません\n${settingsWindowSummary()}" }
+        if (physical) device.waitForIdle()
     }
 
     private fun ActivityScenario<InputTestActivity>.editorStartingWith(hint: String): EditText {
