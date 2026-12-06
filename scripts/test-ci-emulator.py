@@ -21,14 +21,15 @@ SAF_SETTINGS_TIMEOUT = re.compile(
 CUSTOMIZATION_CLASSES = (
     "CustomizationE2eTest", "CandidateDisplayE2eTest", "TouchInputTest",
     "TenKeyInputTest", "PhysicalPopupLifecycleTest", "SettingsLayoutTest",
-    "KeyboardVisibilityTest", "RegistrationModalTest",
+    "KeyboardVisibilityTest", "RegistrationModalTest", "CustomizationSettingsUiTest",
 )
+APP_TESTS = ("SettingsLayoutTest", "CustomizationSettingsUiTest")
 
 
 def suites():
     yield "physical-unicode", "test-emulator.py", []
     for name in CUSTOMIZATION_CLASSES:
-        package = "se.haya.skk" if name == "SettingsLayoutTest" else "se.haya.skk.testeditor"
+        package = "se.haya.skk" if name in APP_TESTS else "se.haya.skk.testeditor"
         yield name, "test-customization-emulator.py", ["--test-class", f"{package}.{name}"]
     yield "saf-dictionary", "test-saf-dictionary-emulator.py", []
     yield "narrow-display", "test-display-emulator.py", ["--font-scale", "1.3"]

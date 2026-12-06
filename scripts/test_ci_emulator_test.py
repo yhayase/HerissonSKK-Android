@@ -20,6 +20,14 @@ spec.loader.exec_module(runner)
 
 
 class CiSuiteTest(unittest.TestCase):
+    def test_customization_settings_runs_in_the_app_instrumentation_suite(self):
+        suites = {name: (script, args) for name, script, args in runner.suites()}
+        self.assertEqual(suites["CustomizationSettingsUiTest"], ("test-customization-emulator.py",
+                         ["--test-class", "se.haya.skk.CustomizationSettingsUiTest"]))
+        self.assertEqual(suites["CandidateDisplayE2eTest"], ("test-customization-emulator.py",
+                         ["--test-class", "se.haya.skk.testeditor.CandidateDisplayE2eTest"]))
+        self.assertEqual(suites["narrow-display"], ("test-display-emulator.py", ["--font-scale", "1.3"]))
+
     def test_report_dir_keeps_api_and_suite_records_together(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

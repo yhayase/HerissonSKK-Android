@@ -20,13 +20,16 @@ from emulator_instrumentation import run_instrumentation
 
 PACKAGE = "se.haya.skk"
 IME = f"{PACKAGE}/.SkkInputMethodService"
+CUSTOMIZATION_E2E_TEST = "se.haya.skk.testeditor.CustomizationE2eTest"
+CANDIDATE_DISPLAY_TEST = "se.haya.skk.testeditor.CandidateDisplayE2eTest"
+CUSTOMIZATION_SETTINGS_UI_TEST = f"{PACKAGE}.CustomizationSettingsUiTest"
 SETTINGS_LAYOUT_TEST = f"{PACKAGE}.SettingsLayoutTest"
 LEGACY_SETTINGS_LAYOUT_TEST = "se.haya.skk.testeditor.SettingsLayoutTest"
 # 辞書本体と SQLite の補助ファイルを一組で退避します。
 DICTIONARY_PATHS = tuple("databases/skk-dictionaries.db" + suffix
                          for suffix in ("", "-journal", "-wal", "-shm"))
 # テストが触れ得る状態だけを、アプリ所有の固定パスとして扱います。
-STATE_PATHS = (
+INPUT_SETTINGS_PATHS = (
     "files/customization-settings.json",
     "files/customization-settings.json.bak",
     "files/customization-settings.json.new",
@@ -34,7 +37,8 @@ STATE_PATHS = (
     "shared_prefs/settings.xml.bak",
     "shared_prefs/app-emacs-editing.xml",
     "shared_prefs/app-emacs-editing.xml.bak",
-) + DICTIONARY_PATHS
+)
+STATE_PATHS = INPUT_SETTINGS_PATHS + DICTIONARY_PATHS
 MISSING_EXIT = 44
 PATH_PROBE = (
     'if [ -f "$1" ]; then exit 0; fi; '
@@ -53,9 +57,9 @@ def load_completion_parser(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True, help="専用エミュレーターの adb シリアル")
-    parser.add_argument("--test-class", default="se.haya.skk.testeditor.CustomizationE2eTest",
-                        choices=("se.haya.skk.testeditor.CustomizationE2eTest",
-                                 "se.haya.skk.testeditor.CandidateDisplayE2eTest",
+    parser.add_argument("--test-class", default=CUSTOMIZATION_E2E_TEST,
+                        choices=(CUSTOMIZATION_E2E_TEST, CANDIDATE_DISPLAY_TEST,
+                                 CUSTOMIZATION_SETTINGS_UI_TEST,
                                  "se.haya.skk.testeditor.TouchInputTest",
                                  "se.haya.skk.testeditor.TenKeyInputTest",
                                  "se.haya.skk.testeditor.PhysicalPopupLifecycleTest",
@@ -66,8 +70,9 @@ def main():
     args = parser.parse_args()
     if args.test_method and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.test_method):
         parser.error("試験メソッドには単一のメソッド名を指定してください")
-    settings_layout = args.test_class in (SETTINGS_LAYOUT_TEST, LEGACY_SETTINGS_LAYOUT_TEST)
-    test_class = SETTINGS_LAYOUT_TEST if settings_layout else args.test_class
+    test_class = SETTINGS_LAYOUT_TEST if args.test_class == LEGACY_SETTINGS_LAYOUT_TEST else args.test_class
+    app_local_fixture = test_class == CUSTOMIZATION_SETTINGS_UI_TEST
+    app_test = app_local_fixture or test_class == SETTINGS_LAYOUT_TEST
     test_target = test_class + ("#" + args.test_method if args.test_method else "")
     if not re.fullmatch(r"emulator-[0-9]+", args.serial):
         parser.error("設定ファイルを一時変更するため、専用エミュレーターを指定してください")
@@ -85,50 +90,58 @@ def main():
             raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
         return result
 
-    module = "app" if settings_layout else "test-editor"
+    module = "app" if app_test else "test-editor"
     report_root = root / module / "build/reports/customization-e2e"
     history = report_root / args.serial / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     backup_dir = history / "pre-mutation-state"
-    backup_dir.mkdir(parents=True, exist_ok=False)
-    # APK の更新や IME 切替より先に、復旧に必要な選択状態を記録します。
-    previous = adb("shell", "settings", "get", "secure", "default_input_method").strip()
-    enabled_imes = adb("shell", "ime", "list", "-s").splitlines()
-    enabled = IME in enabled_imes
-    fallback = previous if previous and previous != "null" and previous != IME else next(
-        (value for value in enabled_imes if value != IME), None)
-    if fallback is None:
-        raise RuntimeError("設定を退避するには、試験対象以外の有効な IME が必要です")
-    write_json(history / "recovery-plan.json", {
-        "package": PACKAGE,
-        "paths": list(STATE_PATHS),
-        "previous_input_method": previous,
-        "ime_was_enabled": enabled,
-        "fallback_input_method": fallback,
-    })
+    history.mkdir(parents=True, exist_ok=False)
+    if not app_local_fixture:
+        backup_dir.mkdir()
+        # APK の更新や IME 切替より先に、復旧に必要な選択状態を記録します。
+        previous = adb("shell", "settings", "get", "secure", "default_input_method").strip()
+        enabled_imes = adb("shell", "ime", "list", "-s").splitlines()
+        enabled = IME in enabled_imes
+        fallback = previous if previous and previous != "null" and previous != IME else next(
+            (value for value in enabled_imes if value != IME), None)
+        if fallback is None:
+            raise RuntimeError("設定を退避するには、試験対象以外の有効な IME が必要です")
+        write_json(history / "recovery-plan.json", {
+            "package": PACKAGE,
+            "paths": list(STATE_PATHS),
+            "previous_input_method": previous,
+            "ime_was_enabled": enabled,
+            "fallback_input_method": fallback,
+        })
 
     apks = ["app/build/outputs/apk/debug/app-debug.apk"]
-    if not settings_layout:
+    if not app_test:
         apks.append("test-editor/build/outputs/apk/debug/test-editor-debug.apk")
     apks.append(f"{module}/build/outputs/apk/androidTest/debug/{module}-debug-androidTest.apk")
-    package = PACKAGE if settings_layout else "se.haya.skk.testeditor"
+    package = PACKAGE if app_test else "se.haya.skk.testeditor"
     backup = None
     primary_failure = None
     ime_state_touched = False
 
     try:
-        ime_state_touched = True
-        quiesce_ime(adb, fallback)
+        if not app_local_fixture:
+            ime_state_touched = True
+            quiesce_ime(adb, fallback)
         for apk in apks:
             print(adb("install", "-r", str(root / apk)), end="")
-        # 読出し前にプロセスを停止し、JSON と AtomicFile の補助ファイルの組を固定します。
-        adb("shell", "am", "force-stop", PACKAGE)
-        backup = capture_state(adb_bytes, backup_dir)
-        write_json(backup_dir / "manifest.json", backup)
-        # 候補順位と使用履歴を端末に残った辞書に依存させません。
-        reset_dictionary(adb_bytes)
+        if not app_local_fixture:
+            # 読出し前にプロセスを停止し、JSON と AtomicFile の補助ファイルの組を固定します。
+            adb("shell", "am", "force-stop", PACKAGE)
+            backup = capture_state(adb_bytes, backup_dir)
+            write_json(backup_dir / "manifest.json", backup)
+            # 候補順位と使用履歴を端末に残った辞書に依存させません。
+            reset_dictionary(adb_bytes)
+            if test_class in (CUSTOMIZATION_E2E_TEST, CANDIDATE_DISPLAY_TEST):
+                # 既定の候補表示・編集キーを、各設定画面で変更せずに用意します。
+                for path in INPUT_SETTINGS_PATHS:
+                    remote(adb_bytes, "run-as", PACKAGE, "rm", "-f", "--", path)
 
-        print(adb("shell", "ime", "enable", IME), end="")
-        print(adb("shell", "ime", "set", IME), end="")
+            print(adb("shell", "ime", "enable", IME), end="")
+            print(adb("shell", "ime", "set", IME), end="")
         # 同じ API 30 の物理入力 E2E が GitHub Actions でローカルの約 2.4 倍かかったため、長時間のクラス全体試験には余裕を持たせます。
         hosted = os.environ.get("GITHUB_ACTIONS") == "true"
         timeout = 300
@@ -152,8 +165,9 @@ def main():
             "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
             "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)),
             "apk_sha256": {apk: hashlib.sha256((root / apk).read_bytes()).hexdigest() for apk in apks},
-            "backup_manifest": str(backup_dir / "manifest.json"),
         }
+        if backup is not None:
+            metadata["backup_manifest"] = str(backup_dir / "manifest.json")
         write_json(history / "metadata.json", metadata)
         print(result)
         if not succeeded(result):

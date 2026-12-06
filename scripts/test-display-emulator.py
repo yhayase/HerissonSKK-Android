@@ -113,19 +113,28 @@ def main():
         adb("settings", "put", "system", "font_scale", args.font_scale)
         if parse_size(adb("wm", "size"))[1] != (width, height) or float(adb("settings", "get", "system", "font_scale")) != float(args.font_scale):
             raise RuntimeError("試験用の画面設定を確認できません")
-        completed = subprocess.run([sys.executable, str(root / "scripts/test-customization-emulator.py"),
-                                    "--serial", args.serial, "--test-class",
-                                    "se.haya.skk.testeditor.CandidateDisplayE2eTest"],
-                                   cwd=root, text=True, stdout=subprocess.PIPE,
-                                   # 子の各 ADB 操作に期限があります。親から強制終了すると
-                                   # 子の finally による設定復元を中断するため、ここでは待ちます。
-                                   stderr=subprocess.STDOUT, env=os.environ.copy())
-        (report / "instrumentation-runner.txt").write_text(completed.stdout)
-        print(completed.stdout)
-        if completed.returncode == TIMEOUT_EXIT_CODE:
-            raise SystemExit(TIMEOUT_EXIT_CODE)
-        if completed.returncode:
-            raise RuntimeError("狭幅・大文字の表示試験が失敗しました")
+        # どちらの試験も狭幅・大文字のまま実行し、生ログと失敗時の画面を別に残します。
+        suites = (
+            ("settings", "se.haya.skk.CustomizationSettingsUiTest",
+             ("--test-method", "keyboardOnlyCandidateLabelsSaveDiscardAndReset")),
+            ("candidate", "se.haya.skk.testeditor.CandidateDisplayE2eTest", ()),
+        )
+        for name, test_class, arguments in suites:
+            env = os.environ.copy()
+            log = Path(env.get("SKK_CI_INSTRUMENTATION_LOG", report / "instrumentation.txt"))
+            if name == "settings" or "SKK_CI_INSTRUMENTATION_LOG" not in env:
+                env["SKK_CI_INSTRUMENTATION_LOG"] = str(log.with_name(f"{log.stem}.{name}{log.suffix}"))
+            completed = subprocess.run([sys.executable, str(root / "scripts/test-customization-emulator.py"),
+                                        "--serial", args.serial, "--test-class", test_class, *arguments],
+                                       cwd=root, text=True, stdout=subprocess.PIPE,
+                                       # 外側で打ち切ると子の finally による状態復元を中断します。
+                                       stderr=subprocess.STDOUT, env=env)
+            (report / f"{name}-runner.txt").write_text(completed.stdout)
+            print(completed.stdout)
+            if completed.returncode == TIMEOUT_EXIT_CODE:
+                raise SystemExit(TIMEOUT_EXIT_CODE)
+            if completed.returncode:
+                raise RuntimeError(f"狭幅・大文字の試験が失敗しました: {test_class}")
     except BaseException as error:
         primary = error
     finally:

@@ -46,11 +46,6 @@ class CustomizationE2eTest {
     private var settingsPage = SETTINGS_INDEX_TITLE
 
     @Test fun publicCustomizationSaveAppliesToNewEditorAndResetRestoresDefaults() {
-        openSettings()
-        // 既存の個人設定を各ページで標準値へ戻し、独自割当てが試験へ混ざらないようにします。
-        resetPages("ローマ字の打ち方", "句読点と記号", "キー操作とEmacs編集", "候補の表示と選び方")
-
-        enableStatusDisplay()
         withInitialEditor("abc", 1) { editor ->
             awaitEditorSelection(editor, "abc", 0, 3) { key(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON) }
         }
@@ -61,12 +56,6 @@ class CustomizationE2eTest {
         choosePreference("ローマ字規則", "カスタム")
         tapPreference("標準規則をコピーして編集")
         tapPreference("ka → か")
-        awaitNode("打つ文字が ka の規則を開けません") { root ->
-            root.takeIf(::isApp)?.let(::descendants)?.firstOrNull {
-                it.isVisibleToUser && it.isEditable && it.contentDescription?.toString() == "打つ文字" &&
-                    it.text?.toString() == "ka"
-            }
-        }
         setText("入力される文字", "か゚")
         clickDialogPositive("変更")
         saveCurrentPage()
@@ -111,12 +100,11 @@ class CustomizationE2eTest {
         WebEditorAssertions.run(instrumentation)
 
         openSettings()
-        resetPages("ローマ字の打ち方", "句読点と記号", "キー操作とEmacs編集", "候補の表示と選び方")
+        // 同じクラスのアプリ別編集試験が標準の入力設定で始まるように戻します。
+        resetPages("ローマ字の打ち方", "キー操作とEmacs編集")
     }
 
     @Test fun emacsModeAndAppOverrideSelectTheWholeEditingScope() {
-        openSettings()
-        resetPages("ローマ字の打ち方", "キー操作とEmacs編集", "候補の表示と選び方")
         selectTestAppMode("全体設定に従う")
         selectGlobalEmacsMode("IME とアプリ")
         assertEmacsScope(internal = true, external = true)
@@ -454,9 +442,7 @@ class CustomizationE2eTest {
         pages.forEach { page ->
             openCustomizationPage(page)
             clickPageButton("settings_defaults", "標準に戻す")
-            awaitAppText("この画面の設定を標準値に戻します。保存するまでは反映されません。")
             clickDialogPositive("標準に戻す")
-            awaitAppText("標準値を表示しています。保存すると反映します。")
             saveCurrentPage()
         }
     }
@@ -594,12 +580,6 @@ class CustomizationE2eTest {
                 summary(window.root)
         }
         return "serviceFlags=${automation.serviceInfo.flags}, active=[$active], listed=[$listed]"
-    }
-
-    private fun enableStatusDisplay() {
-        openCustomizationPage("画面キーボードとモード表示")
-        setSwitch("入力モードを表示する", true)
-        saveCurrentPage()
     }
 
     private fun awaitImeReady(editor: EditText, focus: () -> Unit = {}) {

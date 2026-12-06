@@ -26,12 +26,17 @@ class DisplayRecoveryTest(unittest.TestCase):
                 ("settings", "get", "system", "font_scale"): "null",
             }
             observed = dict(previous)
+            children = []
 
             def run(command, **kwargs):
                 if command[0] == sys.executable:
-                    self.assertEqual(str(raw_log), kwargs["env"]["SKK_CI_INSTRUMENTATION_LOG"])
+                    children.append(command[5:])
                     self.assertEqual(size + "\nOverride size: 240x640", observed[("wm", "size")])
-                    return subprocess.CompletedProcess(command, 124, "instrumentation がタイムアウトしました\n")
+                    self.assertEqual("1.3", observed[("settings", "get", "system", "font_scale")])
+                    log = raw_log.with_name("instrumentation.settings.txt") if len(children) == 1 else raw_log
+                    self.assertEqual(str(log), kwargs["env"]["SKK_CI_INSTRUMENTATION_LOG"])
+                    code = 0 if len(children) == 1 else 124
+                    return subprocess.CompletedProcess(command, code, f"instrumentation exit={code}\n")
                 arguments = tuple(command[4:])
                 if arguments == ("wm", "size", "240x640"):
                     observed[("wm", "size")] = size + "\nOverride size: 240x640"
@@ -53,6 +58,10 @@ class DisplayRecoveryTest(unittest.TestCase):
                     runner.main()
             self.assertEqual(124, error.exception.code)
             self.assertEqual(previous, observed)
+            self.assertEqual([
+                ["se.haya.skk.CustomizationSettingsUiTest", "--test-method", "keyboardOnlyCandidateLabelsSaveDiscardAndReset"],
+                ["se.haya.skk.testeditor.CandidateDisplayE2eTest"],
+            ], children)
 
     def test_physical_and_override_values_are_distinct(self):
         self.assertEqual(((320, 640), None), runner.parse_size("Physical size: 320x640"))
