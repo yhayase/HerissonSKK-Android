@@ -5,15 +5,20 @@ import android.graphics.Bitmap
 import android.graphics.Point
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
+import android.os.Bundle
 import android.util.Log
 import android.view.Display
 import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
+import android.widget.SeekBar
 import android.widget.Spinner
 import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.Espresso.pressBack
+import androidx.test.espresso.UiController
+import androidx.test.espresso.ViewAction
 import androidx.test.espresso.action.ViewActions.click
 import androidx.test.espresso.action.GeneralLocation
 import androidx.test.espresso.assertion.ViewAssertions.doesNotExist
@@ -38,6 +43,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import se.haya.skk.settings.TenKeyOperation
+import se.haya.skk.settings.TouchKeyboardSettingsStore
 import java.io.File
 import kotlin.math.abs
 
@@ -136,6 +143,48 @@ class SettingsLayoutTest {
         assertVisibleText("変更を保存しますか？")
         onView(withText("破棄")).perform(click())
         assertIndexVisible()
+    }
+
+    @Test fun holdTimeSliderSavesAndReloadsBothEndpoints() {
+        val context = instrumentation.targetContext
+        val previous = TouchKeyboardSettingsStore.read(context)
+        val page = Intent(context, TouchKeyboardSettingsActivity::class.java)
+            .putExtra(TouchKeyboardSettingsActivity.EXTRA_PAGE, TouchKeyboardSettingsActivity.PAGE_OPERATION)
+        val slider = isAssignableFrom(SeekBar::class.java)
+        try {
+            assertTrue(TouchKeyboardSettingsStore.saveOperation(
+                context, previous.copy(operation = TenKeyOperation.HOLD_AND_RETURN, holdMillis = 350),
+            ))
+            for (millis in listOf(100, 1000)) {
+                ActivityScenario.launch<TouchKeyboardSettingsActivity>(page).use {
+                    onView(withText("ホールド判定")).check(matches(isDisplayed()))
+                    onView(slider).perform(object : ViewAction {
+                        override fun getConstraints() = allOf(slider, isDisplayed(), isEnabled())
+                        override fun getDescription() = "ホールド判定を $millis ms に変更します"
+                        override fun perform(uiController: UiController, view: View) {
+                            assertEquals(900, (view as SeekBar).max)
+                            val progress = Bundle().apply {
+                                putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, (millis - 100).toFloat())
+                            }
+                            assertTrue(view.performAccessibilityAction(
+                                AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.id, progress,
+                            ))
+                        }
+                    })
+                    onView(withText("$millis ms")).check(matches(isDisplayed()))
+                    onView(withId(R.id.settings_save)).perform(click())
+                }
+                ActivityScenario.launch<TouchKeyboardSettingsActivity>(page).use {
+                    onView(withText("$millis ms")).check(matches(isDisplayed()))
+                    onView(slider).check { view, error ->
+                        error?.let { throw it }
+                        assertEquals(millis - 100, (view as SeekBar).progress)
+                    }
+                }
+            }
+        } finally {
+            assertTrue(TouchKeyboardSettingsStore.saveOperation(context, previous))
+        }
     }
 
     private fun assertBasicPage(page: String, label: String, summary: String) {

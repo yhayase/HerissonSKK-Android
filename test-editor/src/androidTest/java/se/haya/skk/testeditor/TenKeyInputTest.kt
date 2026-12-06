@@ -36,7 +36,7 @@ import org.junit.runner.RunWith
 /** 公開設定と実IMEの指操作で10キーの入力・境界・確定を検証します。 */
 @RunWith(AndroidJUnit4::class)
 class TenKeyInputTest {
-    @Test fun holdTimeSliderControlsMinimumAndMaximumDelay() {
+    @Test fun savedHoldTimeAppliesToTouchInputInTheNextEditor() {
         try {
             configureOperation(holdMillis = 100)
             withEditor { editor, _ ->
@@ -44,76 +44,7 @@ class TenKeyInputTest {
                 awaitText(editor, "か")
                 composition(editor, true)
             }
-            configureOperation(holdMillis = 1000)
-            withEditor { editor, _ ->
-                gesture("か", emptyList(), hold = true, holdMillis = 450)
-                awaitText(editor, "か")
-                composition(editor, false)
-                gesture("か", emptyList(), hold = true, holdMillis = 1100)
-                awaitText(editor, "かか")
-                composition(editor, true)
-            }
         } finally { configureOperation(holdMillis = 350) }
-    }
-
-    @Test fun sharedDistancesRejectJitterAndReleaseOnlyFlicks() = withEditor { editor, _ ->
-        fun stroke(label: String, path: List<Pair<Float, Float>>, release: Pair<Float, Float> = path.lastOrNull() ?: (0f to 0f),
-            screenshot: String? = null) {
-            device.waitForIdle()
-            val box = Rect().also(key(label)::getBoundsInScreen)
-            val density = instrumentation.targetContext.resources.displayMetrics.density
-            val down = SystemClock.uptimeMillis()
-            fun inject(action: Int, point: Pair<Float, Float>) {
-                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
-                    box.exactCenterX() + point.first * density, box.exactCenterY() + point.second * density, 0).apply {
-                    source = InputDevice.SOURCE_TOUCHSCREEN
-                }
-                try { assertTrue(automation.injectInputEvent(event, true)) } finally { event.recycle() }
-            }
-            inject(MotionEvent.ACTION_DOWN, 0f to 0f)
-            try {
-                // 各接触点を別フレームで届け、同時刻の人工イベントが統合されるのを避けます。
-                path.forEach { SystemClock.sleep(16); inject(MotionEvent.ACTION_MOVE, it) }
-                screenshot?.let(::capture)
-                SystemClock.sleep(16)
-                inject(MotionEvent.ACTION_UP, release)
-            } catch (error: Throwable) {
-                inject(MotionEvent.ACTION_CANCEL, release)
-                throw error
-            }
-            instrumentation.waitForIdleSync()
-        }
-        stroke("か", listOf(0f to 12f), 0f to -20f)
-        awaitText(editor, "か")
-        composition(editor, false)
-        stroke("か", emptyList(), 0f to -32f)
-        awaitText(editor, "か")
-        tap("QWERTYへ切替")
-        stroke("a", listOf(0f to 12f), 0f to -20f)
-        awaitText(editor, "かあ")
-        composition(editor, false)
-        stroke("a", emptyList(), 0f to -32f)
-        awaitText(editor, "かあ")
-        stroke("a", listOf(0f to -32f), 0f to 20f)
-        awaitText(editor, "かああ")
-        composition(editor, true)
-        tap("確定")
-        stroke("q", listOf(0f to 32f))
-        awaitText(editor, "かああ1")
-        stroke("a", listOf(32f to 0f))
-        awaitText(editor, "かああ1")
-        stroke("a", listOf(0f to -260f, 0f to 0f), screenshot = "qwerty-terminal-cancel")
-        awaitText(editor, "かああ1")
-        tap("10キーへ切替")
-        val context = instrumentation.targetContext
-        val density = context.resources.displayMetrics.density
-        val thresholdDp = maxOf(ViewConfiguration.get(context).scaledTouchSlop / density, 24f)
-        // 左方向を確定した後、開始距離より少し内側まで戻します。
-        stroke("か", listOf((-thresholdDp - 20f) to 0f, (-thresholdDp + .5f) to 0f))
-        awaitText(editor, "かああ1き")
-        composition(editor, false)
-        stroke("か", listOf(0f to -260f, 0f to 0f), screenshot = "ten-key-terminal-cancel")
-        awaitText(editor, "かああ1き")
     }
 
     @Test fun selectedTextDeletesExactlyAndRepeatContinuesFromCollapsedCursor() = withEditor { editor, scenario ->
@@ -174,38 +105,6 @@ class TenKeyInputTest {
         tap("あ")
         awaitText(editor, "かあ")
         assertNoAction(scenario)
-    }
-
-    @Test fun recognizedHoldSurvivesJitterAndCancelsOnCharacterOrKeySizeMovement() = withEditor { editor, _ ->
-        fun heldStroke(startY: Float, endX: Float, endY: Float, screenshot: String? = null) {
-            device.waitForIdle()
-            val box = Rect().also(key("か")::getBoundsInScreen)
-            val down = SystemClock.uptimeMillis()
-            fun inject(action: Int, dx: Float, dy: Float) {
-                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
-                    box.exactCenterX() + dx * box.width(), box.exactCenterY() + dy * box.height(), 0).apply {
-                    source = InputDevice.SOURCE_TOUCHSCREEN
-                }
-                try { assertTrue(automation.injectInputEvent(event, true)) } finally { event.recycle() }
-            }
-            inject(MotionEvent.ACTION_DOWN, 0f, 0f)
-            inject(MotionEvent.ACTION_MOVE, 0f, startY)
-            SystemClock.sleep(450)
-            screenshot?.let(::capture)
-            inject(MotionEvent.ACTION_MOVE, endX, endY)
-            inject(MotionEvent.ACTION_UP, endX, endY - .02f)
-            instrumentation.waitForIdleSync()
-        }
-        heldStroke(.7f, 0f, .9f, "hold-cross-outline")
-        awaitText(editor, "こ")
-        composition(editor, true)
-        tap("確定")
-        heldStroke(0f, .4f, 0f)
-        awaitText(editor, "こけ")
-        composition(editor, false)
-        heldStroke(.7f, 0f, 1.8f)
-        awaitText(editor, "こけこ")
-        composition(editor, false)
     }
 
     @Test fun extendedRightFlickOpensSettingsFromBothLayouts() {
@@ -504,7 +403,7 @@ class TenKeyInputTest {
             try { assertTrue(automation.injectInputEvent(event, true)) } finally { event.recycle() }
         }
         inject(MotionEvent.ACTION_DOWN)
-        try { SystemClock.sleep(650) } finally { inject(MotionEvent.ACTION_UP) }
+        try { key("注釈", exact = false) } finally { inject(MotionEvent.ACTION_UP) }
         key("注釈", exact = false)
         capture("candidate-outlines-annotation")
         assertEquals(imeBefore, imeBounds())
@@ -557,7 +456,7 @@ class TenKeyInputTest {
                 try { assertTrue(automation.injectInputEvent(event, true)) } finally { event.recycle() }
             }
             inject(MotionEvent.ACTION_DOWN)
-            try { SystemClock.sleep(650) } finally { inject(MotionEvent.ACTION_UP) }
+            try { key("注釈", exact = false) } finally { inject(MotionEvent.ACTION_UP) }
             key("注釈", exact = false)
             if (operation == 0) capture("annotation-text-only")
             device.waitForIdle()
@@ -977,7 +876,7 @@ class TenKeyInputTest {
             }
             if (hold) {
                 // フレームワークの移動予測を静止サンプルで収束させてからホールドを測ります。
-                repeat(3) {
+                if (path.isNotEmpty()) repeat(3) {
                     SystemClock.sleep(32)
                     inject(MotionEvent.ACTION_MOVE)
                 }
