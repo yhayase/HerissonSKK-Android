@@ -1,12 +1,17 @@
 package se.haya.skk.testeditor
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityEvent
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -21,6 +26,10 @@ import androidx.test.uiautomator.Until
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 
 /** adb で本 IME を有効化した専用エミュレーターで実行します。外部送信はしません。 */
 @RunWith(AndroidJUnit4::class)
@@ -180,7 +189,7 @@ class PhysicalInputTest {
     @Test fun cancelEmptyLookupRegistrationRestoresEditableReading() {
         withSendEditor { editor, counter ->
             type("Mitorokupamyu ")
-            awaitRegistration("みとろくぱみゅ")
+            awaitRegistration(editor, "みとろくぱみゅ")
             val reading = "みとろくぱみゅ"
             awaitComposition(editor, reading, 0, reading.length) { key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON) }
             awaitText(editor, "みとろくぱみ") { key(KeyEvent.KEYCODE_DEL) }
@@ -191,7 +200,7 @@ class PhysicalInputTest {
     @Test fun cancelRegistrationRestoresLastSingleCandidate() {
         withSendEditor { editor, counter ->
             type("Nihon   ")
-            awaitRegistration("にほん")
+            awaitRegistration(editor, "にほん")
             awaitText(editor, "二本") { key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON) }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             assertEquals("入力先への Enter／アクション: 0 回", text(counter))
@@ -201,6 +210,7 @@ class PhysicalInputTest {
     @Test fun cancelRegistrationRestoresLastMenuAndItsLabel() {
         withSendEditor { editor, counter ->
             val candidatePattern = Regex("候補(?:10|[1-9])")
+            val reading = "てすと"
             var lastCandidate = ""
             assertTrue("候補メニューが表示されません", awaitEditorState(
                 editor, UI_TIMEOUT_MS, action = { type("Tesuto   ") },
@@ -210,20 +220,24 @@ class PhysicalInputTest {
             })
             var registrationShown = false
             for (step in 1..12) {
-                key(KeyEvent.KEYCODE_SPACE)
-                // 登録の読みが先に反映されても、元候補を保持したまま登録窓を待ちます。
-                val nextCandidate = By.pkg(instrumentation.targetContext.packageName)
-                    .clazz(EditText::class.java).focused(true)
-                    .text(Regex("(?!${Regex.escape(lastCandidate)}$)${candidatePattern.pattern}").toPattern())
-                val advanced = device.wait(Condition<UiDevice, Boolean> { ui ->
-                    registrationShown = ui.hasObject(By.pkg(SKK_PACKAGE).textContains("単語登録"))
-                    if (registrationShown) return@Condition true
-                    val candidate = ui.findObject(nextCandidate)?.text ?: return@Condition false
-                    lastCandidate = candidate
-                    true
-                }, UI_TIMEOUT_MS)
-                assertTrue("次の候補または登録窓が表示されません ($step 回目)", advanced)
-                if (registrationShown) break
+                // ページ送りと登録開始は、IME が入力欄に反映した本文で判別します。
+                var current = lastCandidate
+                val advanced = awaitEditorState(editor, UI_TIMEOUT_MS, action = { key(KeyEvent.KEYCODE_SPACE) }) {
+                    current = editor.text.toString()
+                    current == reading || (candidatePattern.matches(current) && current != lastCandidate)
+                }
+                if (!advanced) {
+                    fail("Space の $step 回目で次の候補または「$reading」が入力欄に反映されません。" +
+                        "直前の候補「$lastCandidate」、待機中に観測した本文「$current」\n" +
+                        "入力欄 ${editorFailureState(editor)}\nSKK のアクセシビリティ窓 ${registrationWindowState()}")
+                }
+                if (current == reading) {
+                    // 登録窓の描画は入力欄への読みの反映と独立しているので、表示も確かめます。
+                    awaitRegistration(editor, reading)
+                    registrationShown = true
+                    break
+                }
+                lastCandidate = current
             }
             assertTrue("候補を使い切っても登録に移りません", registrationShown)
             awaitText(editor, lastCandidate) { key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON) }
@@ -378,11 +392,98 @@ class PhysicalInputTest {
         fail("SKK と入力欄の接続が準備できません。selected=$selected, ready=$ready\n$diagnostic")
     }
 
-    private fun awaitRegistration(reading: String) {
+    private fun awaitRegistration(editor: EditText, reading: String) {
         val title = "単語登録：$reading"
-        assertTrue("辞書検索が完了しても「$title」が表示されません",
-            device.wait(Until.hasObject(By.pkg(SKK_PACKAGE).text(title)), UI_TIMEOUT_MS))
+        val appeared = CompletableFuture<Unit>()
+        val lastEvent = AtomicReference<String?>(null)
+        fun titleIsVisible(): Boolean = automation.windows.any { window ->
+            val root = window.root
+            root?.packageName?.toString() == SKK_PACKAGE &&
+                root.findAccessibilityNodeInfosByViewId(REGISTRATION_TITLE_ID).any { node ->
+                    node.isVisibleToUser && node.text?.toString() == title
+                }
+        }
+        automation.setOnAccessibilityEventListener { event ->
+            if (!appeared.isDone && (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+                    event.packageName?.toString() == SKK_PACKAGE)) {
+                lastEvent.set("${AccessibilityEvent.eventTypeToString(event.eventType)}, " +
+                    "package=${event.packageName}, windowId=${event.windowId}, uptimeMs=${event.eventTime}")
+                runCatching { if (titleIsVisible()) appeared.complete(Unit) }
+                    .onFailure { appeared.completeExceptionally(it) }
+            }
+        }
+        val visible = try {
+            if (titleIsVisible()) appeared.complete(Unit)
+            appeared.get(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            true
+        } catch (_: TimeoutException) {
+            titleIsVisible()
+        } finally {
+            automation.setOnAccessibilityEventListener(null)
+            appeared.cancel(false)
+        }
+        if (!visible) {
+            fail("「$title」が表示されません。最後のアクセシビリティ通知 ${lastEvent.get() ?: "なし"}\n" +
+                "入力欄 ${editorFailureState(editor)}\nSKK のアクセシビリティ窓 ${registrationWindowState()}\n" +
+                "WindowManager の SKK 物理表示窓 (API ${Build.VERSION.SDK_INT}) ${physicalWindowsState()}")
+        }
     }
+
+    private fun editorFailureState(editor: EditText): String = diagnostic {
+        val state = CompletableFuture<String>()
+        val main = Handler(Looper.getMainLooper())
+        val capture = Runnable {
+            state.complete(diagnostic {
+                val editable = editor.text
+                "本文「$editable」、未確定範囲 ${BaseInputConnection.getComposingSpanStart(editable)}.." +
+                    "${BaseInputConnection.getComposingSpanEnd(editable)}、attached=${editor.isAttachedToWindow}、" +
+                    "editorFocused=${editor.hasFocus()}、windowFocused=${editor.hasWindowFocus()}、" +
+                    "served=${isServedEditor(editor)}"
+            })
+        }
+        check(main.post(capture))
+        try {
+            state.get(2, TimeUnit.SECONDS)
+        } finally {
+            main.removeCallbacks(capture)
+        }
+    }
+
+    private fun registrationWindowState(): String = diagnostic {
+        automation.windows.mapNotNull { window ->
+            val root = window.root
+            if (root?.packageName?.toString() != SKK_PACKAGE && window.title?.toString()?.startsWith("SKK") != true) {
+                return@mapNotNull null
+            }
+            val titles = root?.findAccessibilityNodeInfosByViewId(REGISTRATION_TITLE_ID)
+                ?.map { "${it.text} (visible=${it.isVisibleToUser})" }
+            "id=${window.id}, title=${window.title}, registration=$titles"
+        }.toString()
+    }
+
+    private fun physicalWindowsState(): String = diagnostic {
+        val windows = ParcelFileDescriptor.AutoCloseInputStream(
+            automation.executeShellCommand("dumpsys -t 2 window windows"),
+        ).bufferedReader().use { it.readText() }
+        if ("WINDOW MANAGER WINDOWS" !in windows || "DUMP TIMEOUT" in windows) {
+            return@diagnostic "窓一覧を取得できません"
+        }
+        // Android 12L 以前は独立したホストがないため、従来の IME 窓と物理入力ポップアップも記録します。
+        windows.split(Regex("(?m)^  Window #\\d+ ")).mapNotNull { block ->
+            val header = block.substringBefore('\n')
+            if ("package=$SKK_PACKAGE " !in block ||
+                listOf("SKK 物理候補ホスト", "SKK 入力ポップアップ", " InputMethod}:").none { it in header }) {
+                return@mapNotNull null
+            }
+            val visibility = block.lineSequence().map(String::trim).filter { line ->
+                listOf("mViewVisibility=", "mHasSurface=", "isOnScreen=", "isVisible=").any { line.startsWith(it) }
+            }.joinToString(", ")
+            "$header $visibility"
+        }.toString()
+    }
+
+    private fun diagnostic(read: () -> String): String =
+        runCatching(read).getOrElse { "取得失敗 (${it.javaClass.simpleName})" }
 
     private fun selectedIme(): String =
         android.os.ParcelFileDescriptor.AutoCloseInputStream(
@@ -446,6 +547,7 @@ class PhysicalInputTest {
     private companion object {
         const val SKK_PACKAGE = "se.haya.skk"
         const val SKK_IME = "$SKK_PACKAGE/.SkkInputMethodService"
+        const val REGISTRATION_TITLE_ID = "$SKK_PACKAGE:id/registration_title"
         const val UI_TIMEOUT_MS = 5000L
     }
 }
