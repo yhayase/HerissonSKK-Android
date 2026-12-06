@@ -37,7 +37,7 @@ import java.util.concurrent.TimeUnit
 import org.junit.Test
 import org.junit.runner.RunWith
 
-private typealias SettingsAction = (String, (AccessibilityNodeInfo) -> AccessibilityNodeInfo?) -> Unit
+private typealias SettingsAction = (String, Int?, (AccessibilityNodeInfo) -> AccessibilityNodeInfo?) -> Unit
 
 /** 狭い画面と大きい文字で、候補領域の寸法と全文表示のキー配送を確認します。 */
 @RunWith(AndroidJUnit4::class)
@@ -393,7 +393,7 @@ class CandidateDisplayE2eTest {
     }
 
     private fun resetCustomization(activate: SettingsAction) {
-        activate("標準に戻す") { root -> settingsView(root, "settings_defaults") }
+        activate("標準に戻す", null) { root -> settingsView(root, "settings_defaults") }
         pressSettingsDialogButton(
             activate, "標準に戻しますか？", "標準に戻す",
             "この画面の設定を標準値に戻します。保存するまでは反映されません。",
@@ -407,7 +407,7 @@ class CandidateDisplayE2eTest {
     }
 
     private fun saveCustomization(activate: SettingsAction) {
-        activate("保存") { root -> settingsView(root, "settings_save") }
+        activate("保存", null) { root -> settingsView(root, "settings_save") }
         awaitSettingsPage("設定")
     }
 
@@ -417,15 +417,17 @@ class CandidateDisplayE2eTest {
                 ?.let { visibleText(it, label) }
                 ?.takeIf { it.className?.toString() == "android.widget.Button" }
         }
-        awaitSettingsNode("確認画面の操作がありません: $title / $label", target)
-        activate("$title / $label", target)
+        val button = device.wait(Condition<UiDevice, AccessibilityNodeInfo?> {
+            settingsApplicationRoots().firstNotNullOfOrNull(target)
+        }, UI_TIMEOUT_MS) ?: throw AssertionError("確認画面の操作がありません: $title / $label\n${settingsWindowState()}")
+        activate("$title / $label", button.windowId, target)
     }
 
     private fun openCandidateSettings(activate: SettingsAction) {
         // 保存・破棄後の戻り先は別途確認し、次の操作は設定の起動完了後に始めます。
         openSettings()
         val title = "候補の表示と選び方"
-        activate(title) { root -> preferenceRow(root, title) }
+        activate(title, null) { root -> preferenceRow(root, title) }
         awaitSettingsPage(title, editable = true)
     }
 
@@ -445,7 +447,7 @@ class CandidateDisplayE2eTest {
             }
         }
         awaitSettingsNode("候補ラベルの選択肢がありません: $expected", choices)
-        focusWithTab("候補ラベルの一覧", choices)
+        focusWithTab("候補ラベルの一覧", target = choices)
         // Tab は一覧全体にフォーカスを移し、ラジオ項目間の移動には方向キーを使います。
         fun selected(): String? {
             val root = activeSettingsRoot() ?: return null
@@ -467,8 +469,11 @@ class CandidateDisplayE2eTest {
             }
         }
         settingsKey(KeyEvent.KEYCODE_ENTER)
-        awaitSettingsNode("候補ラベルの値が変わりません: $expected") { root ->
-            candidateLabels(root)?.takeIf { it.text?.toString() == expected }
+        awaitSettingsNode("候補ラベルの変更が下書きに反映されません: $expected") { root ->
+            val dirty = settingsView(root, "settings_status")?.let {
+                it.isVisibleToUser && it.text?.toString() == "変更はまだ保存されていません"
+            } == true
+            candidateLabels(root)?.takeIf { dirty && it.text?.toString() == expected }
         }
     }
 
@@ -492,25 +497,34 @@ class CandidateDisplayE2eTest {
 
     private fun focusAndPressEnter(
         description: String,
+        windowId: Int? = null,
         target: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
     ) {
-        focusWithTab(description, target)
+        focusWithTab(description, windowId, target)
         settingsKey(KeyEvent.KEYCODE_ENTER)
     }
 
     private fun focusWithTab(
         description: String,
+        windowId: Int? = null,
         target: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
     ) {
         val visited = mutableSetOf<AccessibilityNodeInfo?>()
-        var root = checkNotNull(activeSettingsRoot()) { "設定画面のフォーカスがありません: $description" }
+        fun inputRoot() = if (windowId == null) activeSettingsRoot()
+            else settingsApplicationRoots().firstOrNull { it.windowId == windowId }
+        var root = device.wait(Condition<UiDevice, AccessibilityNodeInfo?> {
+            inputRoot()?.takeIf {
+                windowId == null || settingsInputFocus(it) != null ||
+                    automation.windows.any { window -> window.id == windowId && window.isFocused }
+            }
+        }, UI_TIMEOUT_MS) ?: throw AssertionError("設定画面のフォーカスがありません: $description\n${settingsWindowState()}")
         var focused = settingsInputFocus(root)
         while (target(root)?.let { hasSettingsFocus(it, focused) } != true) {
             check(visited.size < 96 && visited.add(focused)) { "Tab の移動範囲に対象がありません: $description" }
             val previous = focused
             settingsKey(KeyEvent.KEYCODE_TAB)
             awaitCondition("Tab で次の設定項目へ移動できません: $description") {
-                activeSettingsRoot()?.let {
+                inputRoot()?.let {
                     root = it
                     focused = settingsInputFocus(it)
                 }
@@ -528,6 +542,19 @@ class CandidateDisplayE2eTest {
         control.refresh() && control.isEnabled && control.isVisibleToUser &&
             generateSequence(focused) { it.parent }.any { it == control }
 
+    private fun settingsApplicationRoots(): Sequence<AccessibilityNodeInfo> = sequence {
+        automation.rootInActiveWindow?.let { yield(it) }
+        yieldAll(automation.windows.asSequence().filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .mapNotNull { it.root })
+    }.filter { it.packageName?.toString() == SKK_PACKAGE }.distinctBy { it.windowId }
+
+    private fun settingsWindowState(): String = automation.windows.joinToString("\n") { window ->
+        val root = window.root
+        val labels = descendants(root).filter { it.isVisibleToUser }.mapNotNull { it.text ?: it.contentDescription }.take(16)
+        "窓=${window.id}, package=${root?.packageName}, active=${window.isActive}, focused=${window.isFocused}, " +
+            "入力フォーカス=${root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.text}, 表示=$labels"
+    }
+
     private fun activeSettingsRoot(): AccessibilityNodeInfo? = automation.windows.asSequence()
         .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive && it.isFocused }
         .mapNotNull { it.root }
@@ -544,7 +571,7 @@ class CandidateDisplayE2eTest {
         find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
     ): AccessibilityNodeInfo {
         var result: AccessibilityNodeInfo? = null
-        awaitCondition(message) {
+        awaitCondition({ "$message\n${settingsWindowState()}" }) {
             result = activeSettingsRoot()?.let(find)
             result != null
         }
@@ -561,19 +588,21 @@ class CandidateDisplayE2eTest {
         }
     }
 
-    private fun clickSettingsRow(title: String, target: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?) {
+    private fun clickSettingsRow(title: String, windowId: Int? = null, target: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?) {
         val label = UiSelector().packageName(SKK_PACKAGE).text(title)
         if (activeSettingsRoot()?.let(target)?.isVisibleToUser != true) {
             val list = UiScrollable(UiSelector().packageName(SKK_PACKAGE).scrollable(true))
             assertTrue("設定一覧に項目がありません: $title", list.scrollIntoView(label))
         }
-        clickSettingsControl(title, target)
+        clickSettingsControl(title, windowId, target)
     }
 
-    private fun clickSettingsControl(description: String, target: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?) {
-        val control = awaitSettingsNode("操作できる項目がありません: $description") { root ->
-            target(root)?.takeIf { it.isVisibleToUser && it.isEnabled }
-        }
+    private fun clickSettingsControl(description: String, windowId: Int? = null, target: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?) {
+        val control = device.wait(Condition<UiDevice, AccessibilityNodeInfo?> {
+            val root = if (windowId == null) activeSettingsRoot()
+                else settingsApplicationRoots().firstOrNull { it.windowId == windowId }
+            root?.let(target)?.takeIf { it.isVisibleToUser && it.isEnabled }
+        }, UI_TIMEOUT_MS) ?: throw AssertionError("操作できる項目がありません: $description\n${settingsWindowState()}")
         assertTrue("設定項目を押せません: $description", clickNodeOrParent(control))
     }
 
