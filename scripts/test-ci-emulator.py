@@ -41,39 +41,57 @@ def run_suite(report, name, command, timeout):
     print(f"開始: {name}", flush=True)
     env = dict(os.environ, PYTHONUNBUFFERED="1",
                SKK_CI_INSTRUMENTATION_LOG=str(report / f"{name}.instrumentation.txt"))
+    interruption = None
     with (report / f"{name}.log").open("wb") as log:
         with subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                               start_new_session=True, env=env) as process:
             try:
                 code = process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
+            except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit) as exc:
                 # 使い捨て端末で、入れ子のランナーと adb も含めて終了します。
-                os.killpg(process.pid, signal.SIGKILL)
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 process.wait()
-                code = 124
-    status.update(status={0: "passed", 124: "timed_out"}.get(code, "failed"), exit_code=code)
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    code = 124
+                else:
+                    interruption = exc
+                    code = exc.code if isinstance(exc, SystemExit) else 130
+    outcome = "interrupted" if interruption else {0: "passed", 124: "timed_out"}.get(code, "failed")
+    status.update(status=outcome, exit_code=code)
     status["seconds"] = round(time.monotonic() - started, 2)
     record.write_text(json.dumps(status, indent=2) + "\n")
     print(f"{name}: {status['status']} ({status['seconds']} 秒)", flush=True)
+    if interruption:
+        raise interruption
     return status["exit_code"]
+
+
+def terminate(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True)
+    parser.add_argument("--report-dir", type=Path, default=REPORT)
     args = parser.parse_args()
     if not re.fullmatch(r"emulator-[0-9]+", args.serial):
         parser.error("専用エミュレーターを指定してください")
-    REPORT.mkdir(parents=True, exist_ok=True)
+    report = args.report_dir.resolve()
+    report.mkdir(parents=True, exist_ok=True)
+    signal.signal(signal.SIGTERM, terminate)
     adb = ["adb", "-s", args.serial]
     api = subprocess.check_output(adb + ["shell", "getprop", "ro.build.version.sdk"],
                                   text=True, timeout=20).strip()
-    (REPORT / "api.txt").write_text(api + "\n")
+    (report / "api.txt").write_text(api + "\n")
     if api != "30":
         parser.error(f"試験には API 30 が必要です（実測 {api}）")
     for name, script, arguments in suites():
         timeout = 1020 if name == "TenKeyInputTest" and os.environ.get("GITHUB_ACTIONS") == "true" else 720
-        code = run_suite(REPORT, name, [sys.executable, str(ROOT / "scripts" / script),
+        code = run_suite(report, name, [sys.executable, str(ROOT / "scripts" / script),
                                         "--serial", args.serial, *arguments], timeout=timeout)
         if code:
             return code
