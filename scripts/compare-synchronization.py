@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -25,6 +26,7 @@ def main():
     parser.add_argument("--report-dir", type=Path, required=True)
     parser.add_argument("--runs", type=int, default=2)
     parser.add_argument("--port", type=int, default=5554)
+    parser.add_argument("--prepare-kvm", action="store_true")
     args = parser.parse_args()
     args.report_dir.mkdir(parents=True, exist_ok=True)
     baseline = args.baseline.resolve()
@@ -47,6 +49,8 @@ def main():
             variants = (("before", baseline), ("after", candidate))
             for label, root in variants if attempt % 2 else reversed(variants):
                 report = args.report_dir / f"{suite}-{attempt}-{label}"
+                if args.prepare_kvm:
+                    subprocess.run(["sudo", "setfacl", "-m", f"u:{os.getuid()}:rw", "/dev/kvm"], check=True)
                 run = subprocess.run([
                     "python3", "scripts/run-pinned-android-e2e.py",
                     "--sdk-root", str(args.sdk_root.resolve()), "--port", str(args.port),
