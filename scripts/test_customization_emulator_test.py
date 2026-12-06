@@ -48,6 +48,8 @@ class CustomizationRunnerTest(unittest.TestCase):
         backup = {"paths": {}}
         cases = (
             ("true", "RegistrationModalTest", None, 300),
+            ("false", RUNNER.SETTINGS_LAYOUT_TEST, None, 300),
+            ("false", RUNNER.LEGACY_SETTINGS_LAYOUT_TEST, None, 300),
             ("false", "TenKeyInputTest", None, 480),
             ("true", "TenKeyInputTest", None, 960),
             ("false", "TouchInputTest", None, 300),
@@ -55,9 +57,11 @@ class CustomizationRunnerTest(unittest.TestCase):
             ("true", "TenKeyInputTest", "cancellingHeldOutboundFlickLeavesTheEditorReadyForTheNextTap", 300),
         )
         for actions, test_class, method, timeout in cases:
-            qualified_class = f"se.haya.skk.testeditor.{test_class}"
+            app_test = test_class in (RUNNER.SETTINGS_LAYOUT_TEST, RUNNER.LEGACY_SETTINGS_LAYOUT_TEST)
+            qualified_class = test_class if app_test else f"se.haya.skk.testeditor.{test_class}"
             arguments = [str(SCRIPT), "--serial", "emulator-5558", "--test-class", qualified_class]
-            target = qualified_class
+            target = RUNNER.SETTINGS_LAYOUT_TEST if app_test else qualified_class
+            package = RUNNER.PACKAGE if app_test else "se.haya.skk.testeditor"
             if method:
                 arguments += ["--test-method", method]
                 target += f"#{method}"
@@ -79,7 +83,7 @@ class CustomizationRunnerTest(unittest.TestCase):
                 self.assertEqual(124, error.exception.code)
                 instrument.assert_called_once_with(
                     "emulator-5558", target,
-                    "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
+                    f"{package}.test/androidx.test.runner.AndroidJUnitRunner",
                     timeout=timeout,
                 )
                 restore.assert_called_once_with(mock.ANY, mock.ANY, backup)

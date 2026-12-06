@@ -164,7 +164,7 @@ def check_guest(adb, env, report, expected_fingerprint):
             raise RuntimeError(f"端末の {prop} が一致しません（期待値 {expected}、実測 {value}）")
 
 
-def run(sdk, report, port, manifest):
+def run(sdk, report, port, manifest, suites=()):
     pins = check_packages(sdk, report, manifest)
     emulator = sdk / "emulator/emulator"
     adb = sdk / "platform-tools/adb"
@@ -233,8 +233,11 @@ def run(sdk, report, port, manifest):
               ("window_animation_scale", "transition_animation_scale", "animator_duration_scale")),
         ):
             subprocess.run([*device, "shell", *command], env=env, timeout=30, check=True)
-        suite = start_process(cleanup, [sys.executable, ROOT / "scripts/test-ci-emulator.py",
-                                       "--serial", serial, "--report-dir", report], env, None, None)
+        command = [sys.executable, ROOT / "scripts/test-ci-emulator.py",
+                   "--serial", serial, "--report-dir", report]
+        for name in suites:
+            command.extend(("--suite", name))
+        suite = start_process(cleanup, command, env, None, None)
         code = suite.wait(timeout=SUITE_TIMEOUT)
         return 128 - code if code < 0 else code
 
@@ -250,6 +253,8 @@ def main():
     parser.add_argument("--sdk-root", type=Path, required=True, help="準備済みの固定 Android SDK")
     parser.add_argument("--report-dir", type=Path, default=REPORT, help="試験レポートの出力先")
     parser.add_argument("--port", type=int, default=5554, help="エミュレーターのコンソールポート")
+    parser.add_argument("--suite", action="append", default=[],
+                        help="指定したスイートを実行します（複数指定可）")
     args = parser.parse_args()
     if args.port < 5554 or args.port > 5584 or args.port % 2:
         parser.error("--port に 5554 から 5584 までの偶数を指定してください")
@@ -258,7 +263,7 @@ def main():
     signal.signal(signal.SIGTERM, terminate)
     try:
         claim_report(report, args.port)
-        return run(args.sdk_root.resolve(), report, args.port, MANIFEST.read_bytes())
+        return run(args.sdk_root.resolve(), report, args.port, MANIFEST.read_bytes(), args.suite)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"端末試験を実行できませんでした: {exc}\nログ出力先: {report}", file=sys.stderr)
         return 124 if isinstance(exc, subprocess.TimeoutExpired) else 1

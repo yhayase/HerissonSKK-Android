@@ -20,6 +20,8 @@ from emulator_instrumentation import run_instrumentation
 
 PACKAGE = "se.haya.skk"
 IME = f"{PACKAGE}/.SkkInputMethodService"
+SETTINGS_LAYOUT_TEST = f"{PACKAGE}.SettingsLayoutTest"
+LEGACY_SETTINGS_LAYOUT_TEST = "se.haya.skk.testeditor.SettingsLayoutTest"
 # 辞書本体と SQLite の補助ファイルを一組で退避します。
 DICTIONARY_PATHS = tuple("databases/skk-dictionaries.db" + suffix
                          for suffix in ("", "-journal", "-wal", "-shm"))
@@ -57,14 +59,16 @@ def main():
                                  "se.haya.skk.testeditor.TouchInputTest",
                                  "se.haya.skk.testeditor.TenKeyInputTest",
                                  "se.haya.skk.testeditor.PhysicalPopupLifecycleTest",
-                                 "se.haya.skk.testeditor.SettingsLayoutTest",
+                                 SETTINGS_LAYOUT_TEST, LEGACY_SETTINGS_LAYOUT_TEST,
                                  "se.haya.skk.testeditor.KeyboardVisibilityTest",
                                  "se.haya.skk.testeditor.RegistrationModalTest"))
     parser.add_argument("--test-method", help="指定したクラス内で実行する試験メソッド")
     args = parser.parse_args()
     if args.test_method and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.test_method):
         parser.error("試験メソッドには単一のメソッド名を指定してください")
-    test_target = args.test_class + ("#" + args.test_method if args.test_method else "")
+    settings_layout = args.test_class in (SETTINGS_LAYOUT_TEST, LEGACY_SETTINGS_LAYOUT_TEST)
+    test_class = SETTINGS_LAYOUT_TEST if settings_layout else args.test_class
+    test_target = test_class + ("#" + args.test_method if args.test_method else "")
     if not re.fullmatch(r"emulator-[0-9]+", args.serial):
         parser.error("設定ファイルを一時変更するため、専用エミュレーターを指定してください")
     root = Path(__file__).resolve().parents[1]
@@ -81,7 +85,8 @@ def main():
             raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
         return result
 
-    report_root = root / "test-editor/build/reports/customization-e2e"
+    module = "app" if settings_layout else "test-editor"
+    report_root = root / module / "build/reports/customization-e2e"
     history = report_root / args.serial / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     backup_dir = history / "pre-mutation-state"
     backup_dir.mkdir(parents=True, exist_ok=False)
@@ -101,11 +106,11 @@ def main():
         "fallback_input_method": fallback,
     })
 
-    apks = (
-        "app/build/outputs/apk/debug/app-debug.apk",
-        "test-editor/build/outputs/apk/debug/test-editor-debug.apk",
-        "test-editor/build/outputs/apk/androidTest/debug/test-editor-debug-androidTest.apk",
-    )
+    apks = ["app/build/outputs/apk/debug/app-debug.apk"]
+    if not settings_layout:
+        apks.append("test-editor/build/outputs/apk/debug/test-editor-debug.apk")
+    apks.append(f"{module}/build/outputs/apk/androidTest/debug/{module}-debug-androidTest.apk")
+    package = PACKAGE if settings_layout else "se.haya.skk.testeditor"
     backup = None
     primary_failure = None
     ime_state_touched = False
@@ -133,7 +138,7 @@ def main():
             timeout = 420
         result = run_instrumentation(
             args.serial, test_target,
-            "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
+            f"{package}.test/androidx.test.runner.AndroidJUnitRunner",
             timeout=timeout,
         )
         report_root.mkdir(parents=True, exist_ok=True)
@@ -141,7 +146,7 @@ def main():
         (history / "instrumentation.txt").write_text(result)
         metadata = {
             "serial": args.serial,
-            "test_class": args.test_class,
+            "test_class": test_class,
             "test_method": args.test_method,
             "api": adb("shell", "getprop", "ro.build.version.sdk").strip(),
             "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
