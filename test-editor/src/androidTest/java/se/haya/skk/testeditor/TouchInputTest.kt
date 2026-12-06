@@ -18,17 +18,21 @@ import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.Condition
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiScrollable
 import androidx.test.uiautomator.UiSelector
+import androidx.test.uiautomator.Until
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.Closeable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /** 実IMEの公開タッチUIだけで、変換・登録・保護入力・IME選択を確認します。 */
 @RunWith(AndroidJUnit4::class)
@@ -102,33 +106,35 @@ class TouchInputTest {
                             "key=$boundaryKey row=$boundaryRegion viewport=$boundaryViewport " +
                             "host=$hostFrame imeInsets=$boundaryInsets tap=($x,$y)"
                         assertTrue("境界直上の座標が入力先ウィンドウ外です: $diagnostics", hostFrame.contains(x, y))
-                        var before = 0
-                        scenario.onActivity { before = it.receivedTouchDowns.size }
-                        assertTrue(device.click(x, y))
-                        awaitCondition("空候補領域の座標タップが入力先へ届きません: $diagnostics") {
-                            var delivered = false
-                            scenario.onActivity { activity ->
-                                delivered = activity.receivedTouchDowns.drop(before).any {
-                                    kotlin.math.abs(it.first - x) <= 1f && kotlin.math.abs(it.second - y) <= 1f
+                        val touchDelivered = CountDownLatch(1)
+                        scenario.onActivity { activity ->
+                            activity.onTouchDown = { touchX, touchY ->
+                                if (kotlin.math.abs(touchX - x) <= 1f && kotlin.math.abs(touchY - y) <= 1f) {
+                                    touchDelivered.countDown()
                                 }
                             }
-                            if (!delivered) scenario.onActivity {
-                                diagnostics = diagnostics.substringBefore(" received=") + " received=${it.receivedTouchDowns}"
+                        }
+                        try {
+                            assertTrue(device.click(x, y))
+                            assertTrue("空候補領域の座標タップが入力先へ届きません: $diagnostics",
+                                touchDelivered.await(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+                        } finally {
+                            scenario.onActivity {
+                                it.onTouchDown = null
+                                diagnostics += " received=${it.receivedTouchDowns}"
                             }
-                            delivered
                         }
                         // ホストでのタップ位置に依存せず、同じ入力接続へ戻します。
-                        requestKeyboard(editor)
-                        instrumentation.waitForIdleSync()
-                        device.waitForIdle()
-                        awaitCondition("入力先のIME接続が準備できません: $diagnostics") {
-                            var ready = false
-                            instrumentation.runOnMainSync {
-                                ready = editor.hasFocus() && editor.isAttachedToWindow &&
-                                    editor.context.getSystemService(InputMethodManager::class.java).isActive(editor)
-                            }
-                            ready
-                        }
+                        assertTrue("入力先のIME接続が準備できません: $diagnostics", awaitEditorState(
+                            editor, UI_TIMEOUT_MS, action = {
+                                requestKeyboard(editor)
+                                instrumentation.waitForIdleSync()
+                                device.waitForIdle()
+                            },
+                        ) {
+                            editor.hasFocus() && editor.isAttachedToWindow &&
+                                editor.context.getSystemService(InputMethodManager::class.java).isActive(editor)
+                        })
                         // 境界タップで別の入力欄が選ばれた場合の再配置と、候補による変化を区別します。
                         val initialKey = Rect().also(awaitKey(firstKey)::getBoundsInScreen)
                         val region = Rect().also(firstRow()::getBoundsInScreen)
@@ -197,12 +203,9 @@ class TouchInputTest {
                         tapTextPrefix("日本")
                         awaitText(editor, "日本")
                         awaitNoComposition(editor)
-                        awaitCondition("確定後も候補一覧が表示されています") {
-                            automation.windows.mapNotNull { it.root }.none { root ->
-                                root.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/candidate_status_container")
-                                    .any { it.isVisibleToUser }
-                            }
-                        }
+                        assertTrue("確定後も候補一覧が表示されています", device.wait(
+                            Until.gone(By.res(SKK_PACKAGE, "candidate_status_container")), UI_TIMEOUT_MS,
+                        ))
                         stableGeometry()
                         tap(if (tenKey) "あ" else "a")
                         awaitText(editor, "日本あ")
@@ -374,7 +377,9 @@ class TouchInputTest {
             injectCandidateTouch(MotionEvent.ACTION_DOWN)
             var fingerDown = true
             try {
-                awaitCondition("候補の注釈が表示されません") { annotationVisible() }
+                assertTrue("候補の注釈が表示されません", device.wait(
+                    Until.hasObject(By.pkg(SKK_PACKAGE).text(annotation)), UI_TIMEOUT_MS,
+                ))
                 assertEquals("長押し中に候補を確定しません", "にほん", text(editor))
                 injectCandidateTouch(MotionEvent.ACTION_UP)
                 fingerDown = false
@@ -384,7 +389,9 @@ class TouchInputTest {
                 if (fingerDown) runCatching { injectCandidateTouch(MotionEvent.ACTION_CANCEL) }
             }
             assertTrue(device.pressBack())
-            awaitCondition("戻る操作で注釈が閉じません") { !annotationVisible() }
+            assertTrue("戻る操作で注釈が閉じません", device.wait(
+                Until.gone(By.pkg(SKK_PACKAGE).text(annotation)), UI_TIMEOUT_MS,
+            ))
             tap("確定")
             awaitText(editor, "日本")
             awaitNoComposition(editor)
@@ -795,13 +802,11 @@ class TouchInputTest {
             root.findAccessibilityNodeInfosByText(value).isNotEmpty()
     }
 
-    private fun awaitNoComposition(editor: EditText) = awaitCondition("候補タップで確定されません") {
-        var start = Int.MIN_VALUE
-        instrumentation.runOnMainSync {
-            start = android.view.inputmethod.BaseInputConnection.getComposingSpanStart(editor.text)
-        }
-        start == -1
-    }
+    private fun awaitNoComposition(editor: EditText) = assertTrue("候補タップで確定されません",
+        awaitEditorState(editor, UI_TIMEOUT_MS) {
+            android.view.inputmethod.BaseInputConnection.getComposingSpanStart(editor.text) == -1
+        },
+    )
 
     // フォーカス取得だけでは表示を要求しないため、入力先アプリとして明示的に要求します。
     private fun requestKeyboard(editor: EditText) = instrumentation.runOnMainSync {
@@ -841,18 +846,10 @@ class TouchInputTest {
         return result
     }
 
-    private fun awaitText(view: TextView, expected: String) = awaitCondition(
-        "本文が一致しません。expected=$expected actual=${text(view)}",
-    ) { text(view) == expected }
+    private fun awaitText(view: TextView, expected: String) = awaitEditorText(view, expected, UI_TIMEOUT_MS)
 
-    private fun awaitCondition(message: String, block: () -> Boolean) {
-        val deadline = SystemClock.uptimeMillis() + 7_000
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (block()) return
-            SystemClock.sleep(25)
-        }
-        fail(message)
-    }
+    private fun awaitCondition(message: String, block: () -> Boolean) =
+        assertTrue(message, device.wait(Condition<UiDevice, Boolean> { block() }, UI_TIMEOUT_MS))
 
     private fun shell(command: String): String = android.os.ParcelFileDescriptor.AutoCloseInputStream(
         automation.executeShellCommand(command),
@@ -870,6 +867,7 @@ class TouchInputTest {
 
     companion object {
         private const val SKK_PACKAGE = "se.haya.skk"
+        private const val UI_TIMEOUT_MS = 7_000L
 
         @JvmStatic
         @BeforeClass

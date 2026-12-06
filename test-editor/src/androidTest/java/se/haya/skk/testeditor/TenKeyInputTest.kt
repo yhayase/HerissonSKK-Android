@@ -19,11 +19,15 @@ import android.widget.EditText
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.Condition
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiScrollable
 import androidx.test.uiautomator.UiSelector
+import androidx.test.uiautomator.Until
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Test
@@ -70,7 +74,7 @@ class TenKeyInputTest {
             try {
                 // 各接触点を別フレームで届け、同時刻の人工イベントが統合されるのを避けます。
                 path.forEach { SystemClock.sleep(16); inject(MotionEvent.ACTION_MOVE, it) }
-                screenshot?.let { SystemClock.sleep(50); capture(it) }
+                screenshot?.let(::capture)
                 SystemClock.sleep(16)
                 inject(MotionEvent.ACTION_UP, release)
             } catch (error: Throwable) {
@@ -138,7 +142,7 @@ class TenKeyInputTest {
         inject(MotionEvent.ACTION_DOWN)
         try {
             awaitText(editor, "abcd")
-            SystemClock.sleep(800)
+            awaitText(editor, "")
         } finally { inject(MotionEvent.ACTION_UP) }
         awaitText(editor, "")
         composition(editor, false)
@@ -212,10 +216,9 @@ class TenKeyInputTest {
                     val label = if (qwerty) "10キーへ切替" else "QWERTYへ切替"
                     gesture(label, listOf(3 to 0), hold = true,
                         captureHeld = if (qwerty) "settings-flick-qwerty" else "settings-flick-ten-key")
-                    await("HerissonSKKの設定画面が開きません") {
-                        device.currentPackageName == "se.haya.skk" &&
-                            device.findObject(UiSelector().text("ローマ字の打ち方")).exists()
-                    }
+                    assertTrue("HerissonSKKの設定画面が開きません", device.wait(
+                        Until.hasObject(By.pkg("se.haya.skk").text("ローマ字の打ち方")), UI_TIMEOUT_MS,
+                    ))
                     awaitText(editor, "")
                 }
             }
@@ -275,9 +278,8 @@ class TenKeyInputTest {
         capture("layout-switch-roundtrip")
         try {
             gesture("QWERTYへ切替", listOf(1 to 0))
-            await("IME切替ダイアログが開きません") {
-                device.findObject(UiSelector().resourceId("android:id/alertTitle")).exists() &&
-                    device.findObject(UiSelector().textContains("HerissonSKK")).exists()
+            awaitUi("IME切替ダイアログが開きません") {
+                device.hasObject(By.res("android", "alertTitle")) && device.hasObject(By.textContains("HerissonSKK"))
             }
         } catch (error: Throwable) {
             runCatching { device.pressBack() }.onFailure(error::addSuppressed)
@@ -566,7 +568,7 @@ class TenKeyInputTest {
             }
             awaitText(editor, if (operation == 2) "候補1く" else "候補1あ")
             composition(editor, operation == 1)
-            await("注釈窓が閉じません") {
+            awaitUi("注釈窓が閉じません") {
                 automation.windows.mapNotNull { it.root }.none { root ->
                     root.findAccessibilityNodeInfosByText("注釈1").any { it.isVisibleToUser }
                 }
@@ -735,8 +737,8 @@ class TenKeyInputTest {
         }
         inject(MotionEvent.ACTION_DOWN)
         try {
-            await("画面上にガイドの選択セルがありません: $label, 元キー=$source") {
-                val frame = automation.takeScreenshot() ?: return@await false
+            awaitUi("画面上にガイドの選択セルがありません: $label, 元キー=$source") {
+                val frame = automation.takeScreenshot() ?: return@awaitUi false
                 try {
                     frame.getPixels(pixels, 0, width, 0, 0, width, height)
                 } finally { frame.recycle() }
@@ -812,23 +814,28 @@ class TenKeyInputTest {
         inject(MotionEvent.ACTION_DOWN, backspaceBounds, down)
         try {
             // 400msの待機、60msの間隔、解放後の発行停止はTenKeyKeyboardViewTestの仮想時刻で検証します。
-            await("長押しで繰返し削除しません", timeoutMillis = 2_000) { text(editor).length <= initial.length - 2 }
+            assertTrue("長押しで繰返し削除しません", awaitEditorState(editor, 2_000) {
+                editor.text.length <= initial.length - 2
+            })
         } finally { inject(MotionEvent.ACTION_UP, backspaceBounds, down) }
 
         // 指を離す前に受け付けた削除は後から届くため、同じかな面で入力した「あ」が届くまで待ちます。
-        val markerDown = SystemClock.uptimeMillis()
-        inject(MotionEvent.ACTION_DOWN, markerBounds, markerDown)
-        inject(MotionEvent.ACTION_UP, markerBounds, markerDown)
         var afterMarker = ""
-        await("削除後に入力した「あ」が届きません",
-            timeoutMessage = { "削除後の本文に「あ」がありません（本文は「$afterMarker」です）" }) {
-            afterMarker = text(editor)
+        val delivered = awaitEditorState(editor, UI_TIMEOUT_MS, action = {
+            val markerDown = SystemClock.uptimeMillis()
+            inject(MotionEvent.ACTION_DOWN, markerBounds, markerDown)
+            inject(MotionEvent.ACTION_UP, markerBounds, markerDown)
+        }) {
+            afterMarker = editor.text.toString()
             afterMarker.endsWith(marker)
         }
+        assertTrue("削除後の本文に「あ」がありません（本文は「$afterMarker」です）", delivered)
         val remaining = afterMarker.dropLast(marker.length)
         assertTrue("繰返し削除後の本文が想定範囲外です（本文は「$afterMarker」です）",
             remaining.length in 1..(initial.length - 2) && remaining.all { it == 'か' })
-        SystemClock.sleep(500)
+        assertFalse("「あ」の入力後も削除が続きました", awaitEditorState(editor, 500) {
+            editor.text.toString() != afterMarker
+        })
         assertEquals("「あ」の入力後も削除が続きました", afterMarker, text(editor))
     }
 
@@ -994,33 +1001,32 @@ class TenKeyInputTest {
         instrumentation.runOnMainSync { value = editor.text.toString() }
         return value
     }
-    private fun awaitText(editor: EditText, expected: String) = await("本文が一致しません: $expected") { text(editor) == expected }
+    private fun awaitText(editor: EditText, expected: String) = awaitEditorText(editor, expected, UI_TIMEOUT_MS)
     private fun awaitComposedText(editor: EditText, expected: String) {
         var actual = Triple("", -1, -1)
         var selection = -1 to -1
-        await("本文と未確定範囲が一致しません", timeoutMessage = {
-            "本文と未確定範囲が一致しません: 本文一致=${actual.first == expected} " +
-                "文字数=${actual.first.length}/${expected.length} 選択範囲=${selection.first}:${selection.second} 未確定範囲=[${actual.second},${actual.third}) 期待=[0,${expected.length})"
-        }) {
+        val reached = awaitEditorState(editor, UI_TIMEOUT_MS) {
             // 本文と範囲を同じメインスレッド処理で取得し、更新途中の値を混ぜません。
-            instrumentation.runOnMainSync {
-                val editable = editor.text
-                selection = editor.selectionStart to editor.selectionEnd
-                actual = Triple(editable.toString(), BaseInputConnection.getComposingSpanStart(editable),
-                    BaseInputConnection.getComposingSpanEnd(editable))
-            }
+            val editable = editor.text
+            selection = editor.selectionStart to editor.selectionEnd
+            actual = Triple(editable.toString(), BaseInputConnection.getComposingSpanStart(editable),
+                BaseInputConnection.getComposingSpanEnd(editable))
             actual == Triple(expected, 0, expected.length)
         }
+        assertTrue("本文と未確定範囲が一致しません: 本文一致=${actual.first == expected} " +
+            "文字数=${actual.first.length}/${expected.length} 選択範囲=${selection.first}:${selection.second} " +
+            "未確定範囲=[${actual.second},${actual.third}) 期待=[0,${expected.length})", reached)
     }
-    private fun composition(editor: EditText, expected: Boolean) = await("未確定範囲が一致しません: $expected") {
-        var actual = false
-        instrumentation.runOnMainSync { actual = BaseInputConnection.getComposingSpanStart(editor.text) >= 0 }
-        actual == expected
-    }
+    private fun composition(editor: EditText, expected: Boolean) = assertTrue("未確定範囲が一致しません: $expected",
+        awaitEditorState(editor, UI_TIMEOUT_MS) {
+            (BaseInputConnection.getComposingSpanStart(editor.text) >= 0) == expected
+        },
+    )
     private fun descendants(node: AccessibilityNodeInfo): List<AccessibilityNodeInfo> = listOf(node) +
         (0 until node.childCount).flatMap { index -> node.getChild(index)?.let(::descendants).orEmpty() }
 
     companion object {
+        private const val UI_TIMEOUT_MS = 8_000L
         private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
         private val device by lazy { UiDevice.getInstance(instrumentation) }
         private val automation get() = instrumentation.uiAutomation
@@ -1061,19 +1067,15 @@ class TenKeyInputTest {
                 scenario.onActivity { activity ->
                     editor = descendants(activity.window.decorView).filterIsInstance<EditText>()
                         .first { it.hint.toString().startsWith("送信") }
-                    editor.requestFocus()
                 }
                 try {
                     // 設定画面から切り替わった直後でも、SKK が入力欄に接続してから表示を要求します。
                     val manager = editor.context.getSystemService(InputMethodManager::class.java)
-                    await("SKKと入力欄の接続が準備できません") {
-                        var ready = false
-                        scenario.onActivity {
-                            ready = editor.hasWindowFocus() && editor.hasFocus() &&
-                                manager.isActive(editor) && manager.isAcceptingText
-                        }
-                        ready
-                    }
+                    assertTrue("SKKと入力欄の接続が準備できません", awaitEditorState(
+                        editor, UI_TIMEOUT_MS, action = { scenario.onActivity { editor.requestFocus() } },
+                    ) {
+                        editor.hasWindowFocus() && editor.hasFocus() && manager.isActive(editor) && manager.isAcceptingText
+                    })
                     scenario.onActivity { manager.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT) }
                     val imeWindow = AccessibilityWindowInfo.TYPE_INPUT_METHOD
                     // 送信キーが有効になってから、この入力欄で必要な場合だけ配列を切り替えます。
@@ -1144,9 +1146,9 @@ class TenKeyInputTest {
             holdMillis?.let(::setHoldMillis)
             assertTrue(device.findObject(UiSelector().text("保存").className("android.widget.Button")).click())
             device.waitForIdle()
-            await("設定の保存が完了しません") {
-                device.findObject(UiSelector().text("10キーの大きさと位置")).exists()
-            }
+            assertTrue("設定の保存が完了しません", device.wait(
+                Until.hasObject(By.pkg("se.haya.skk").text("10キーの大きさと位置")), UI_TIMEOUT_MS,
+            ))
         }
 
         private fun setHoldMillis(millis: Int) {
@@ -1180,7 +1182,7 @@ class TenKeyInputTest {
         private fun key(vararg labels: String, exact: Boolean = true, windowType: Int? = null,
             ready: ((AccessibilityNodeInfo) -> Boolean)? = null, timeoutMessage: (() -> String)? = null): AccessibilityNodeInfo {
             var result: AccessibilityNodeInfo? = null
-            await("IMEに「${labels.joinToString("」「")}」がありません", timeoutMessage) {
+            awaitUi("IMEに「${labels.joinToString("」「")}」がありません", timeoutMessage) {
                 result = automation.windows.asSequence().filter { windowType == null || it.type == windowType }
                     .mapNotNull { it.root }
                     .filter { it.packageName?.toString() == "se.haya.skk" }
@@ -1198,12 +1200,9 @@ class TenKeyInputTest {
             return checkNotNull(result)
         }
 
-        private fun await(message: String, timeoutMessage: (() -> String)? = null, timeoutMillis: Long = 8_000,
-            condition: () -> Boolean) {
-            val deadline = SystemClock.uptimeMillis() + timeoutMillis
-            while (!condition()) {
-                check(SystemClock.uptimeMillis() < deadline) { timeoutMessage?.invoke() ?: message }
-                SystemClock.sleep(25)
+        private fun awaitUi(message: String, timeoutMessage: (() -> String)? = null, condition: () -> Boolean) {
+            check(device.wait(Condition<UiDevice, Boolean> { condition() }, UI_TIMEOUT_MS)) {
+                timeoutMessage?.invoke() ?: message
             }
         }
     }
