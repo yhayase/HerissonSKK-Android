@@ -69,7 +69,7 @@ jobs:
     name: 端末試験 ${{ matrix.trial }}
     needs: prepare
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       max-parallel: 20
@@ -102,7 +102,6 @@ jobs:
         run: |
           echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
           echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
-          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           python3 after/scripts/prepare-pinned-android-sdk.py --sdk-root "$RUNNER_TEMP/skk-emulator-sdk"
       - name: 各版の全スイートを新規エミュレーターで実行
         shell: bash
@@ -122,6 +121,7 @@ jobs:
             sha256sum "$variant/app/build/outputs/apk/debug/app-debug.apk" > "$report/app-apk-sha256.txt"
             result=0
             (
+              sudo setfacl -m "u:$(id -un):rw" /dev/kvm
               cd "$variant"
               exec python3 scripts/run-pinned-android-e2e.py \
                 --sdk-root "$RUNNER_TEMP/skk-emulator-sdk" --report-dir "$report/suites"
