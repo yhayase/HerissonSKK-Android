@@ -1,0 +1,51 @@
+name: Android UI 試験の新旧比較
+
+on:
+  push:
+    branches: [test/android-ui-synchronization-comparison]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: 同一 APK で代表シナリオを比較
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      SKK_CI_CENTRAL_MIRROR: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551e30af803
+        with:
+          ref: 7ae76bd5bd7d4aa4ec90347aa191cd141b5f27e4
+          path: before
+          persist-credentials: false
+      - name: JDK と SDK を準備
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;35.0.0'
+      - name: 比較に使う APK をビルド
+        run: |
+          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest :test-editor:assembleDebug :test-editor:assembleDebugAndroidTest
+          (
+            cd before
+            ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest :test-editor:assembleDebug :test-editor:assembleDebugAndroidTest
+          )
+      - name: 固定エミュレーターで新旧を比較
+        run: |
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          python3 scripts/prepare-pinned-android-sdk.py --sdk-root "$RUNNER_TEMP/skk-emulator-sdk"
+          python3 scripts/compare-synchronization.py --baseline before --candidate . \
+            --sdk-root "$RUNNER_TEMP/skk-emulator-sdk" --report-dir "$RUNNER_TEMP/e2e-comparison" --runs 2
+      - name: 比較結果を保存
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: android-ui-comparison
+          path: ${{ runner.temp }}/e2e-comparison/
+          retention-days: 7
+          if-no-files-found: warn
