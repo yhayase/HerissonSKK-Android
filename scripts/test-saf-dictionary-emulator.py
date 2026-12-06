@@ -24,6 +24,20 @@ def load_completion_parser(root):
     return module.instrumentation_succeeded
 
 
+def select_test_ime(adb, ime):
+    if ime not in adb("shell", "ime", "list", "-a", "-s").splitlines():
+        # APK のインストール後、InputMethodManager がパッケージ追加の通知を処理するまで待ちます。
+        print(adb("shell", "am", "wait-for-broadcast-idle", timeout=30), end="")
+        registered = adb("shell", "ime", "list", "-a", "-s").splitlines()
+        if ime not in registered:
+            raise RuntimeError(f"試験用 IME が登録されていません: {ime}（端末の登録: {registered}）")
+    print(adb("shell", "ime", "enable", ime), end="")
+    print(adb("shell", "ime", "set", ime), end="")
+    selected = adb("shell", "settings", "get", "secure", "default_input_method").strip()
+    if selected != ime:
+        raise RuntimeError(f"試験用 IME を選択できませんでした: {selected}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True, help="専用エミュレーターの adb シリアル")
@@ -33,7 +47,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     succeeded = load_completion_parser(root)
 
-    def adb(*arguments):
+    def adb(*arguments, timeout=300):
         return subprocess.run(["adb", "-s", args.serial, *arguments], check=True,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               timeout=300).stdout
@@ -49,8 +63,7 @@ def main():
     for apk in apks:
         print(adb("install", "-r", str(root / apk)), end="")
     try:
-        print(adb("shell", "ime", "enable", ime), end="")
-        print(adb("shell", "ime", "set", ime), end="")
+        select_test_ime(adb, ime)
         result = run_instrumentation(
             args.serial,
             "se.haya.skk.testeditor.SafDictionaryE2eTest",
