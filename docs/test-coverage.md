@@ -11,6 +11,31 @@
 | 更新・障害境界 | `UpgradePersistenceSeedTest`／`UpgradePersistenceTest`、`CompleteBackupProviderFailureTest`、各専用ランナー | 同署名APK更新の独立fixtureと別プロセスの実provider読取障害を検証。実利用データや任意 provider の保証ではない |
 | ホスト・成果物 | Python ランナー試験、`verify-local.py`、`distribution.md` | 失敗・スキップ判定、APK・通知・権限などの検査。対象成果物のハッシュを記録します |
 
+## Android CI の端末試験
+
+設定画面の操作には Espresso を使います。辞書処理などの非同期処理は画面に結果を反映する完了通知で同期します。IME・入力先アプリやシステム画面をまたぐ場合は UI Automator のイベント待機と要素待機、入力先が受け取った Android の通知を使います。テスト側の固定待機や再検索ループを移行対象にします。
+
+| CI スイート | 維持する検証 | 移行先 |
+| --- | --- | --- |
+| `physical-unicode` | 物理キーの押下・解放、Enter 一回、保護欄、選択範囲、Android 上の Unicode | 入力経路は E2E、Unicode は端末上のコンポーネント試験 |
+| `CustomizationE2eTest` | 変更・取消・初期化、アプリ別の設定、実際の編集への反映 | 設定画面は Espresso、入力先への反映は E2E |
+| `CandidateDisplayE2eTest` | ポップアップと入力欄の配置、注釈、候補の選択、キーだけで行う設定 | 設定画面は Espresso、IME の候補と入力先の関係は E2E |
+| `TouchInputTest` | QWERTY、フリック、候補タップ、保護欄、再帰登録、IME 切替 | 代表操作は E2E、ジェスチャーの境界条件はコンポーネント試験 |
+| `TenKeyInputTest` | 10 キーの押下・解放、リピート、取消、選択、面切替、絵文字 | 代表操作は E2E、設定操作は Espresso、リピート間隔と停止は仮想時刻でも確認 |
+| `PhysicalPopupLifecycleTest` | Back、Home、入力欄切替、回転、遅れて再表示されないこと | E2E で区間中の表示イベントを観測 |
+| `SettingsLayoutTest` | 狭い設定画面のスクロールと固定部分、Back、未保存の変更を破棄 | Espresso |
+| `KeyboardVisibilityTest` | Back、再起動、通知、Home、パスワード欄、TYPE_NULL | E2E で IME と入力欄の遷移を観測 |
+| `RegistrationModalTest` | タッチ配送、回転、子の登録の取消・保存 | E2E |
+| `saf-dictionary` | 実際のファイル選択、個人辞書の入出力と復元、辞書の IME 反映、候補表示 | ファイル選択と入力は E2E、辞書データの境界条件は統合試験 |
+| `narrow-display` | 240 dp 幅と文字倍率 1.3 での候補表示、設定復元 | 狭幅の実行条件を維持した E2E |
+| `candidate-view` | 巨大な候補、書記素、注釈、スクロールを実 View で測定 | 端末上のコンポーネント試験 |
+| `dictionary` | 実 SQLite の再オープン、移行、原子性、未コミットのプロセス終了 | 端末上の統合試験 |
+| `dictionary-settings` | 実際のドラッグ、順序、削除・追加、下書きの保存 | Espresso と保存結果の照合 |
+| `complete-backup` | 実際のファイル選択、完全復元、取消、壊れたデータの処理 | ファイル選択と完全復元は E2E、データの境界条件は統合試験 |
+| `provider-failure` | 別プロセスのプロバイダーが本文の途中で返す読取障害と保存先の保全 | Espresso の画面確認と実プロバイダーを使う統合試験 |
+
+この表の移行先は目標です。移行時は同じ入力経路と検証条件を使い、古い試験が検出していた回帰を新しい試験で検出できることを確認します。外部 WebView、性能測定、ネットワークや更新の専用試験は用途ごとの手順でも検証します。
+
 ## 機能要件 F01〜F15
 
 | ID | 対応する試験・範囲 | 範囲外・追加判定 |
