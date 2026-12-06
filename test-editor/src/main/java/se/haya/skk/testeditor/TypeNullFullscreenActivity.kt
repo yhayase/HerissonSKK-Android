@@ -17,6 +17,7 @@ class TypeNullFullscreenActivity : Activity() {
         private set
     var createdInputType = Int.MIN_VALUE
         private set
+    internal var onInputConnectionChanged: (() -> Unit)? = null
     private var editableInput = false
 
     fun switchToEditableInput() {
@@ -35,12 +36,17 @@ class TypeNullFullscreenActivity : Activity() {
 
             override fun onCheckIsTextEditor(): Boolean = true
 
+            override fun onFocusChanged(focused: Boolean, direction: Int, previous: android.graphics.Rect?) {
+                super.onFocusChanged(focused, direction, previous)
+                onInputConnectionChanged?.invoke()
+            }
+
             override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
                 inputConnectionCreated = true
                 outAttrs.inputType = if (editableInput) InputType.TYPE_CLASS_TEXT else InputType.TYPE_NULL
                 createdInputType = outAttrs.inputType
                 outAttrs.imeOptions = EditorInfo.IME_ACTION_NONE
-                return BaseInputConnection(this, editableInput)
+                return BaseInputConnection(this, editableInput).also { onInputConnectionChanged?.invoke() }
             }
         }
         setContentView(input)
@@ -50,5 +56,6 @@ class TypeNullFullscreenActivity : Activity() {
         super.onWindowFocusChanged(hasFocus)
         // 横向きのウィンドウにフォーカスが移った時点で、入力接続の対象を選びます。
         if (hasFocus) input.requestFocus()
+        onInputConnectionChanged?.invoke()
     }
 }

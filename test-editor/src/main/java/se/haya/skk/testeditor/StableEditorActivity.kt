@@ -1,6 +1,8 @@
 package se.haya.skk.testeditor
 
 import android.app.Activity
+import android.content.res.Configuration
+import android.graphics.Rect
 import android.os.Bundle
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
@@ -16,10 +18,7 @@ class StableEditorActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        editor = object : EditText(this) {
-            override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? =
-                super.onCreateInputConnection(outAttrs)?.also { inputConnectionStarts++ }
-        }.apply {
+        editor = newEditor().apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             hint = "構成変更をまたぐ入力欄"
@@ -28,5 +27,30 @@ class StableEditorActivity : Activity() {
         setContentView(editor)
         applySystemInsets()
         editor.requestFocus()
+    }
+
+    internal fun newEditor(): EditText = object : EditText(this), InputTestActivity.EditorConnectionEvents {
+        override var onEditorConnectionChanged: (() -> Unit)? = null
+
+        override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? =
+            super.onCreateInputConnection(outAttrs)?.also {
+                inputConnectionStarts++
+                onEditorConnectionChanged?.invoke()
+            }
+
+        override fun onFocusChanged(focused: Boolean, direction: Int, previous: Rect?) {
+            super.onFocusChanged(focused, direction, previous)
+            onEditorConnectionChanged?.invoke()
+        }
+
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            onEditorConnectionChanged?.invoke()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        (editor as InputTestActivity.EditorConnectionEvents).onEditorConnectionChanged?.invoke()
     }
 }
