@@ -13,28 +13,238 @@
 
 ## Android CI の端末試験
 
-設定画面の操作には Espresso を使います。辞書処理などの非同期処理は画面に結果を反映する完了通知で同期します。IME・入力先アプリやシステム画面をまたぐ場合は UI Automator のイベント待機と要素待機、入力先が受け取った Android の通知を使います。テスト側の固定待機や再検索ループを移行対象にします。
+基準はコミット `7ae76bd` です。当時の CI ランナーの 16 必須スイートを API 30 で実行した記録を、基準コミットの `@Test` と照合しました。記録では全スイートが合格し、実行数は 113 件、固有のテストメソッドは 18 クラスの 109 件でした。`CandidateDisplayE2eTest` の同じ 4 メソッドを通常表示と狭幅表示で各 1 回実行するため、両方を数えます。基準実行のクラス・メソッドはランナー出力の `<スイート>.instrumentation.txt` に、成否は `<スイート>.json` に記録しています。
 
-| CI スイート | 維持する検証 | 移行先 |
+| 必須スイート | 基準のテストクラス | 基準実行数 |
+| --- | --- | ---: |
+| `physical-unicode` | `PhysicalInputTest` 16、`CoreUnicodeTest` 1 | 17 |
+| `CustomizationE2eTest` | `CustomizationE2eTest` | 2 |
+| `CandidateDisplayE2eTest` | `CandidateDisplayE2eTest`（通常表示） | 4 |
+| `TouchInputTest` | `TouchInputTest` | 8 |
+| `TenKeyInputTest` | `TenKeyInputTest` | 26 |
+| `PhysicalPopupLifecycleTest` | `PhysicalPopupLifecycleTest` | 6 |
+| `SettingsLayoutTest` | `SettingsLayoutTest`（基準版では `test-editor`） | 4 |
+| `KeyboardVisibilityTest` | `KeyboardVisibilityTest` | 3 |
+| `RegistrationModalTest` | `RegistrationModalTest` | 5 |
+| `saf-dictionary` | `SafDictionaryE2eTest` | 2 |
+| `narrow-display` | `CandidateDisplayE2eTest`（240 dp 幅・文字倍率 1.3） | 4 |
+| `candidate-view` | `CandidateStatusAndroidTest` | 6 |
+| `dictionary` | `SQLiteDictionaryAndroidTest` 8、`DictionaryCrashRecoveryTest` 3、`CompleteDictionaryBackupAndroidTest` 11 | 22 |
+| `dictionary-settings` | `DictionarySettingsUiTest` | 2 |
+| `complete-backup` | `CompleteBackupSafE2eTest` | 1 |
+| `provider-failure` | `CompleteBackupProviderFailureTest` | 1 |
+| **合計** | | **113** |
+
+現行の CI ランナーは通常表示の `CustomizationSettingsUiTest` スイートを追加し、必須 17 スイートを実行します。既存の `narrow-display` は候補表示の 4 件に加え、240 dp 幅・文字倍率 1.3 のまま候補ラベル設定の Espresso 試験 1 件を実行します。上表の 16 スイート・113 実行は基準の集計です。 [現行の CI ランナー](../scripts/test-ci-emulator.py)
+
+以降の表は基準版のメソッド名で引けます。**維持**は同じ層で実行する項目、**移行済み**は新しい担当試験を実装した項目です。継続して既存の E2E で扱う検証には、下位試験が確認する範囲も併記します。対象版の合否はその版の実行結果で判断します。
+
+- **Espresso** はアプリ内の設定、行やボタンの操作、画面への結果反映を担当します。非同期処理は画面に結果を反映する完了通知で同期します。
+- **E2E** は実 IME と別アプリの入力欄、システムウィンドウ、実際のファイル選択、キーやタッチの配送を担当します。UI Automator のイベント・要素待機や入力先の Android 通知で同期します。
+- **下位試験**は JUnit／Robolectric で入力規則、設定、仮想時刻によるジェスチャーを、端末上のコンポーネント・統合試験で実 View、SQLite、プロセスや文書プロバイダーの境界を担当します。試験の固定待機と自前の再検索ループは同期方法の移行対象です。
+
+別アプリの実 WebView を使う `WebEditorAssertions` は `CustomizationE2eTest` の内訳に入ります。基準環境の WebView は `com.google.android.webview` 83.0.4103.106 です。独立した Firefox、性能、ネットワーク、更新試験はそれぞれのランナーで扱います。
+
+### 物理キーと編集
+
+`PhysicalInputTest` の 16 件は E2E を維持します。キー列と Android が受け取る本文、未確定範囲、選択、キーやアクションの回数を照合します。
+
+| 基準メソッド | 検出する回帰 |
+| --- | --- |
+| `candidateEnterConfirmsAndReachesEditorExactlyOnce` | 単行欄で候補を一度だけ確定し、最初と次の Enter が各 1 回ずつ入力先に届くこと |
+| `candidateEnterAddsOneNewlineToMultilineEditor` | 複数行欄では同じ操作で改行が 1 個入り、未確定範囲が消えること |
+| `consecutiveConversionAndCommitKeysStayOrdered` | 辞書検索の完了を待たずに送った変換・Enter・送り変換・候補ラベルが順に確定し、「日本書く候補…」の未確定範囲が消え、Enter は合計 2 回だけ届くこと |
+| `externalCursorMovementDoesNotReplaceOldCandidate` | 入力先が選択位置を変えても既存候補を上書きせず、新しい位置に入力すること |
+| `changingEditorPreservesOldTextAndStartsFreshInput` | 別欄に移ると前の欄の本文を保ち、新しい欄で入力状態を開始すること |
+| `okuriAbbrevAndPrefixSuffixCommitExactlyOnce` | 送り「書く」、abbrev、接頭辞、接尾辞を重複せず確定し、入力先アクションを送らないこと |
+| `terminalRomajiEnterReachesEditorAndPreservesKanaModes` | 残余の n と片仮名・平仮名の切替、促音の出力が続き、Enter アクションが 2 回だけ届くこと |
+| `uppercaseVowelStartsPendingConsonantOkuri` | 保留中の子音に続く大文字母音で送りを開始して「書く」を確定し、入力先アクションを送らないこと |
+| `internalReadingEditPreservesCommittedPrefix` | 未確定読みの内部編集・再変換で確定済みの接頭文字「あ」を保つこと |
+| `manualCompletionStaysInCompositionAndCancelRestoresPrefix` | 補完した「にほん」全体が未確定のまま残り、取消で「に」へ戻り、変換確定で入力先アクションを送らないこと |
+| `cancelEmptyLookupRegistrationRestoresEditableReading` | 空検索から入った登録を取り消すと読み全体が未確定で戻り、末尾を編集できること |
+| `cancelRegistrationRestoresLastSingleCandidate` | 登録取消で末尾の単独候補「二本」に戻り、入力先を送信しないこと |
+| `cancelRegistrationRestoresLastMenuAndItsLabel` | 候補を使い切った登録から直前のメニューとラベルに戻り、ラベル確定後の Enter だけが届くこと |
+| `fourthMenuLabelCommitsCandidateWithoutAnnotationOrLiteralKey` | 十分な高さで第 4 候補と注釈を表示し、f で本文だけを確定して f や注釈を入力しないこと |
+| `passwordEditorBypassesSkkAndKeepsLiteralText` | パスワード欄に `Nihon ` がそのまま入り、候補窓と未確定範囲が出ないこと |
+| `switchingCandidateToPasswordPreservesNormalTextWithoutLeakingComposition` | 通常欄で変換中にパスワード欄へ移っても通常欄の「日本」を保ち、保護欄へ未確定状態を渡さないこと |
+
+`CoreUnicodeTest.clustersAreDeletedAsUnitsOnAndroid` は端末上のコンポーネント試験として維持し、APK 内の ICU データを Android で読み込み、結合濁点付きのかな、肌色修飾付きの ZWJ 絵文字、国旗、デーヴァナーガリーの結合文字を 1 単位で削除できることを確認します。物理入力の下位試験では、`EditorSessionTest` の「物理Enterは通常候補を確定して入力欄の改行またはアクションも実行する」が接続に送るアクションを、`candidateMenuShowsLabelsAndAnnotationsButCommitsOnlyText` が候補本文だけの確定を確認しています。`ServiceConfigurationTest.passwordVariantsAreProtected` は保護欄の入力種別判定を確認します。
+
+### 入力設定と候補表示
+
+| 基準クラス・メソッド | 検出する回帰 | 担当する層と配置 |
 | --- | --- | --- |
-| `physical-unicode` | 物理キーの押下・解放、Enter 一回、保護欄、選択範囲、Android 上の Unicode | 入力経路は E2E、Unicode は端末上のコンポーネント試験 |
-| `CustomizationE2eTest` | 変更・取消・初期化、アプリ別の設定、実際の編集への反映 | 設定画面は Espresso、入力先への反映は E2E |
-| `CandidateDisplayE2eTest` | ポップアップと入力欄の配置、注釈、候補の選択、キーだけで行う設定 | 設定画面は Espresso、IME の候補と入力先の関係は E2E |
-| `TouchInputTest` | QWERTY、フリック、候補タップ、保護欄、再帰登録、IME 切替 | 代表操作は E2E、ジェスチャーの境界条件はコンポーネント試験 |
-| `TenKeyInputTest` | 10 キーの押下・解放、リピート、取消、選択、面切替、絵文字 | 代表操作は E2E、設定操作は Espresso、リピート間隔と停止は仮想時刻でも確認 |
-| `PhysicalPopupLifecycleTest` | Back、Home、入力欄切替、回転、遅れて再表示されないこと | E2E で区間中の表示イベントを観測 |
-| `SettingsLayoutTest` | 狭い設定画面のスクロールと固定部分、Back、未保存の変更を破棄 | Espresso |
-| `KeyboardVisibilityTest` | Back、再起動、通知、Home、パスワード欄、TYPE_NULL | E2E で IME と入力欄の遷移を観測 |
-| `RegistrationModalTest` | タッチ配送、回転、子の登録の取消・保存 | E2E |
-| `saf-dictionary` | 実際のファイル選択、個人辞書の入出力と復元、辞書の IME 反映、候補表示 | ファイル選択と入力は E2E、辞書データの境界条件は統合試験 |
-| `narrow-display` | 240 dp 幅と文字倍率 1.3 での候補表示、設定復元 | 狭幅の実行条件を維持した E2E |
-| `candidate-view` | 巨大な候補、書記素、注釈、スクロールを実 View で測定 | 端末上のコンポーネント試験 |
-| `dictionary` | 実 SQLite の再オープン、移行、原子性、未コミットのプロセス終了 | 端末上の統合試験 |
-| `dictionary-settings` | 実際のドラッグ、順序、削除・追加、下書きの保存 | Espresso と保存結果の照合 |
-| `complete-backup` | 実際のファイル選択、完全復元、取消、壊れたデータの処理 | ファイル選択と完全復元は E2E、データの境界条件は統合試験 |
-| `provider-failure` | 別プロセスのプロバイダーが本文の途中で返す読取障害と保存先の保全 | Espresso の画面確認と実プロバイダーを使う統合試験 |
+| `CustomizationE2eTest.publicCustomizationSaveAppliesToNewEditorAndResetRestoresDefaults` | UI で標準規則を複製し `ka` と全角句点を変更すると新しい欄で「か゚．」、初期化後は「か。」になること。標準記号・小書きかな、▽／▼の変換と取消、引用キーの押下・反復・解放、カスタム物理キーと AZIK の出力も確認します | ローマ字編集の設定操作は `CustomizationSettingsUiTest.romajiRuleEditValidationCancelSaveAndReset` へ移行済み。句読点などの公開設定を通した実入力への反映と物理キー配送は E2E を維持 |
+| 同上の検索・送信とネイティブ欄編集 | 検索欄・送信欄の Enter／C-m がそれぞれ 1 回通知され、C-m から修飾なしの Enter が届くこと。本文・選択・カーソルを照合し、行末削除と連続 kill／yank、Undo、候補中の Backspace／C-h、保留子音、絵文字の書記素、CRLF と列保持、最終行、キーリピート、文頭・文末を確認します。接続条件は `no_snapshot`、`extracted_only`、`unknown_offset`、`filtered_newline` を含みます | Android の編集通知と接続制約は E2E を維持。下位試験 `EditorSessionTest` の「Cmは通常Enterと同じ確定設定と入力先アクションを使う」は接続コマンドを確認 |
+| 同上が呼ぶ `WebEditorAssertions.run` | 実 WebView の `textarea` と `contenteditable` で C-b／C-f の移動、C-h／C-d の削除、C-m の改行、改行前後の移動または削除とフォーム送信 0 回を確認します | 実 WebView との接続を E2E で維持 |
+| `CustomizationE2eTest.emacsModeAndAppOverrideSelectTheWholeEditingScope` | 全体の「IME とアプリ」を継承する欄では変換読み中の C-b と確定済み本文の C-a が有効で、アプリ別「無効」にすると範囲全体が無効になり、C-a が Android 標準の全選択になること | 設定の変更を含む実欄への継承・上書きは E2E を維持 |
+| `CandidateDisplayE2eTest.keyboardOnlyCustomizationNavigationSaveDiscardAndReset` | フォーカス移動と Enter だけで操作し、標準 `asdfjkl` から `1234567` への保存・再読込、未保存変更の破棄、標準値への初期化と、各ラベルで実際に候補を選択できることを確認します | 設定は `CustomizationSettingsUiTest.keyboardOnlyCandidateLabelsSaveDiscardAndReset` へ移行済み。ラベルの実入力は `CandidateDisplayE2eTest.savedCandidateLabelsSelectCandidatesAndResetRestoresDefaultSelection` で維持 |
+| `CandidateDisplayE2eTest.physicalPopupReservesNoBottomSpaceAndTapCommitsOnce` | 候補窓が画面内に収まり、入力先のビューポートも下側 Insets も変えず、文字キーや全文ボタンを表示しないこと。タップで 1 回だけ確定し、同じ欄に後続文字が届くこと。API 30〜32 では IME が非表示になっても後続文字が未確定のままで Back が入力先へ届くこと | E2E を維持 |
+| `CandidateDisplayE2eTest.menuPageShowsFirstAndLastLabelsWithoutScrolling` | 単独候補 2 件から一覧に進み、残る 8 件が重複せず、最大 7 行・ラベル順・注釈付きでスクロールなしに収まること。前ページで候補境界が復元され、末尾の次は登録になり、取消で同じページに戻りラベルで未確定範囲を消せること | E2E を維持 |
+| `CandidateDisplayE2eTest.physicalCandidateLongPressShowsAnnotationWithoutCommittingOrStealingFocus` | 注釈付き候補を長押ししても確定せず、本文・未確定範囲と入力先フォーカスを保つこと。注釈を閉じて確定でき、保護欄へ候補窓と本文を持ち越さないこと | E2E を維持 |
 
-この表の移行先は目標です。移行時は同じ入力経路と検証条件を使い、古い試験が検出していた回帰を新しい試験で検出できることを確認します。外部 WebView、性能測定、ネットワークや更新の専用試験は用途ごとの手順でも検証します。
+通常表示と `narrow-display` の両方で、候補表示の 4 メソッドと `keyboardOnlyCandidateLabelsSaveDiscardAndReset` を実行します。狭幅ランナーは端末の幅を 240 dp、文字倍率を 1.3 に設定して読戻しを確認し、終了時に元の表示設定を復元します。ローカル API 30 の狭幅実行では候補表示 4 件とキーボード設定 1 件が通過しました。現行ランナーは狭幅の設定試験を `narrow-display.instrumentation.settings.txt` に記録します。
+
+### タッチ入力・10 キー
+
+| `TouchInputTest` の基準メソッド | 検出する回帰 | 担当する層と配置 |
+| --- | --- | --- |
+| `touchOnlyConversionCandidateAndRecursiveRegistration` | QWERTY のタッチだけで変換、一覧、候補タップ、再帰登録を操作できること。注釈は長押しと指離しで候補を確定せず、Back で閉じます。確定は入力先アクションを送らず、子の変換は親の登録本文に入ります | E2E 維持 |
+| `protectedTouchInputCanTypeCorrectAndSubmitWithoutSkk` | パスワード欄で英数字・記号の入力と訂正ができ、候補を出さず入力先アクションが 1 回届くこと | E2E 維持 |
+| `idleTouchEditingFallsBackOnlyAfterSkkDeclinesIt` | 削除・空白・改行は未確定中に SKK が処理し、待機中に処理しない操作だけが入力先に届くこと | E2E 維持 |
+| `prefixPredictionAndConfirmedEmptyReadingCanBeCommittedWithoutConversion` | 接頭予測のタップで「日本」を確定し、該当候補なしの読みも確定できること。未確定範囲と入力先アクションが残らず、その後もかな・直接入力ができること | E2E 維持 |
+| `quickFlickTypesUppercaseAndFirstPageSymbolsWithoutGuideDelay` | 長押しせず大文字と最初の面の記号 `Q!?/-` を入力し、通常操作へ戻れること | 代表的な実タッチは E2E 維持 |
+| `heldFlickGuideTracksCenterUpAndDownWithoutChangingFocus` | ガイドは中央・上下の選択を描画し、端のキーでもフォーカスを保つこと。指離しで初めて入力され、取消では入力されないこと | フォーカスと実タッチの E2E を維持 |
+| `imePickerRemainsTouchableAndDoesNotChangeImeUntilSelection` | 配列キーから地球儀へフリックしてシステムの IME 選択を開き、選択前は既定 IME が変わらず、同じ IME をタップすると閉じて操作を再開できること | E2E 維持 |
+| `candidateTransitionsPreserveHostTouchAndKeyboardGeometry` | QWERTY／10 キーの文字キー境界直上の空候補領域をタップすると入力先へ届くこと。予測から変換、候補確定と次の入力までキー座標、入力欄表示領域、Insets、アクション 0 回を維持し、アンカーなし・重なり時は読みを別表示すること | E2E 維持 |
+
+| `TenKeyInputTest` の基準メソッド | 検出する回帰 | 担当する層と配置 |
+| --- | --- | --- |
+| `holdTimeSliderControlsMinimumAndMaximumDelay` | 公開設定の 100／1,000 ms が実キーに適用され、150／450／1,100 ms の接触で境界指定の有無が変わること。試験後は 350 ms へ戻します | 設定の保存・再読込は `SettingsLayoutTest.holdTimeSliderSavesAndReloadsBothEndpoints`、閾値は `TenKeyKeyboardViewTest` の「ホールド設定の両端で指定した時刻から境界を送る」へ移行済み。100 ms の保存値が次の入力欄の実キーに反映されることは `TenKeyInputTest.savedHoldTimeAppliesToTouchInputInTheNextEditor` で維持 |
+| `sharedDistancesRejectJitterAndReleaseOnlyFlicks` | QWERTY と 10 キーで小さな揺れや離した座標だけのフリックを採らず、中央復帰、逆側での解放、横フリック、長距離取消、閾値付近での方向保持を区別すること | QWERTY と 10 キーの View の入力イベント試験へ移行済み。対応するメソッドは下表に記載。実タッチ配送は各配列の E2E で維持 |
+| `recognizedHoldSurvivesJitterAndCancelsOnCharacterOrKeySizeMovement` | 認識済みホールドは微小な揺れで保たれ、文字変更やキー高を超す移動で解除されること | `TenKeyKeyboardViewTest` の「認識済みホールドは同じ文字の揺れで残り文字変更とキー高を超す移動で解除される」へ移行済み。仮想時刻でガイド、出力コマンド、読み状態を照合 |
+| `movingToAnOutboundDirectionRestartsTheHoldTimer` | 外向き方向へ動いた後はタイマーが再計時され、方向を変える前の経過時間で境界を指定しないこと | 実タッチと境界指定の E2E を維持 |
+| `sparseCrossingsApplyModifiersWithAndWithoutPassingThroughCenter` | 疎な移動点でも中央を通る／通らない往復で修飾が正しく適用され「げ」「ぐ」になること | 実タッチと修飾結果の E2E を維持 |
+| `cancellingHeldOutboundFlickLeavesTheEditorReadyForTheNextTap` | 外向きホールドを取り消すと文字も読みも残らず、次のタップは有効なこと | 取消から次の実タップまでの E2E を維持 |
+| `heldBackspaceRepeatsAndStopsOnRelease` | 実キーを押して削除が繰り返され、解放後に入力した「あ」が消えないこと | E2E の実入力を維持。400 ms で開始・60 ms 間隔・解放停止は既存の仮想時刻試験で確認 |
+| `selectedTextDeletesExactlyAndRepeatContinuesFromCollapsedCursor` | URL 全体の正順・逆順選択を誤削除せず、接頭部を残す部分選択を削除してから折り畳まれた位置で反復すること | 入力先の選択通知と実削除を E2E で維持 |
+| `passwordSelectionDeletesThroughTheStandardEditorKey` | パスワード欄は標準キーを表示し、逆向きの選択範囲を ⌫ で削除して未確定を残さないこと | E2E 維持 |
+| `backspaceWorksImmediatelyAfterPostInputKanaModifiers` | 入力後に濁点・半濁点・小書きに変更した文字を直ちに消せ、次のタップも届くこと | 修飾後の実欄編集の E2E を維持 |
+| `confirmCommitsReadingWithoutChoosingPrediction` | 「書く」の予測が出ても確定キーで元の読み「か」を確定し、次の入力を続けて送信しないこと | E2E 維持 |
+| `cancellingOkuriRegistrationKeepsAllTextAsPlainReading` | 送り付きの登録取消後は送り境界を外した「りよあ」に戻し、確定しても送信しないこと | E2E 維持。内部の登録規則は下位試験の担当 |
+| `layoutKeysPreserveReadingOkuriCandidatesAndRegistration` | QWERTY／10 キーを往復しても読み、送り、候補、登録を失わず、候補タップと IME 選択の後に同じ入力を続けられること | E2E 維持 |
+| `extendedRightFlickOpensSettingsFromBothLayouts` | 両配列の右への拡張フリックで SKK の設定画面が開き、直前の入力欄が空のままであること | IME から設定を開く経路は E2E 維持 |
+| `fieldTypesChooseHalfWidthFacesAndRestoreTheOrdinaryFace` | 欄の入力種別で半角面を選び、保護欄では Shift を無効化し、通常欄に戻ると元の面を復元すること | Android の欄切替は E2E 維持 |
+| `longShiftPressRemembersEachFaceWithoutStartingAnEmptyReading` | 面ごとの Shift 長押し状態が独立し、選択状態と読み上げに反映され、空の読みを作らず、再度選んだ面で読み・送りを開始できること | 実キーと入力欄への反映の E2E を維持 |
+| `heldReadingSurvivesFaceChangesAndConvertsWithoutSubmitting` | ホールドで開始した読みが面変更で確定されず、更新・変換まで続き送信しないこと | E2E 維持 |
+| `fullWidthAlphaSpaceUsesIdeographicSpaceAndKeepsConversion` | 全角英字面では全角空白、半角面では ASCII 空白が入り、その後のかな変換を妨げず送信しないこと | 出力規則は下位試験で確認済み。実欄での切替・変換は E2E 維持 |
+| `alphabetCharactersRemainLiteralEvenDuringCandidates` | 候補表示中に英字面を選んでも q や x、大文字・記号を文字どおり入力し、SKK コマンドや送信にしないこと | E2E 維持 |
+| `kindFlickConfirmsKanaAndPreservesEnglish` | 文字種フリックで未確定のかなを指定した文字種で確定し、先行する英字 `API` を変えず送信しないこと | E2E 維持。確定コマンドは下位試験の担当 |
+| `paletteInsertsEmojiSequencesIntoTheSameReading` | 😀 と 🤔 を同じ読みへ続けて挿入し、かなの文字種だけを変えて一緒に確定できること | E2E 維持 |
+| `candidateAnnotationPreservesKeyboardAndEditorGeometry` | 候補注釈の表示と閉じる操作で IME、入力欄、文字キーの位置を変えず、未確定の「てすと」を維持すること | E2E 維持 |
+| `outsideAnnotationTouchPassesTheFirstTapHoldAndFlick` | 注釈窓外の初回のタップ、ホールド、フリックを吸収せず文字キーに送り、操作とともに注釈を閉じること | E2E 維持 |
+| `geometrySlidersCanBeHiddenWithoutCommittingReading` | 幅・右寄せ・高さ・下余白が実キーに適用され、調整開始・閉じる操作で不要な下端移動や読み確定が起きず、その後の入力が続くこと | キーボード内の調整と入力先・キー座標の関係は E2E 維持 |
+| `flickGuideIsCenteredOnItsSourceIncludingEdgeKeys` | 幅設定を変えても中央と端のキー（か・ア・わ）のガイドが発生元キーを中心に描画され、取消が文字を残さないこと | 実画面描画の E2E を維持。端キーの位置は下位試験でも確認 |
+| `keyboardAndPaletteFollowSystemNightMode` | OS の明暗切替が文字キー、機能キー、絵文字パレットの実描画に反映されること | システムモードから実 IME への反映は E2E 維持 |
+
+`sharedDistancesRejectJitterAndReleaseOnlyFlicks` の移行先は次のとおりです。
+
+| 移行先 | 検証 |
+| --- | --- |
+| `TouchKeyboardViewTest` の「固定距離の小さな揺れはキー寸法を変えてもタップになる」と「離す位置だけの上移動と横移動と距離上限からの復帰は文字を送らない」 | QWERTY の揺れ、離し際だけの移動、横フリック、移動距離上限による取消 |
+| `TouchKeyboardViewTest` の「確定した上方向は反対側で離しても大文字を送り下方向は数字を送る」と「離すイベントの接触履歴で確定した方向は最後の揺れで変わらない」 | 上方向の確定後に反対側で離しても大文字になること、下方向の数字、最後の揺れに優先する接触履歴 |
+| `TenKeyKeyboardViewTest` の「十キーは揺れをタップにし開始距離の内側への戻りでは方向を保つ」と「取消表示は上限から戻っても離すまで残り文字を送らない」 | 10 キーの揺れ、解放位置だけの移動、閾値付近の方向保持、長距離移動からの復帰で入力しないこと |
+
+ホールド時間の下位試験は仮想時刻で 100 ms と 1,000 ms の直前と到達時を確認します。タッチ入力の関連 JVM 試験は 172 件が通過しました。ローカル API 30 の対象スイートでは `TenKeyInputTest` 24 件、`SettingsLayoutTest` 5 件が通過しました。全必須スイートを通した結果は確認中です。
+
+下位試験では、`FlickGestureTest` が開始・中央復帰・取消の距離、解放座標だけでは方向を変えない規則を確認しています。`TenKeyKeyboardViewTest` の「削除は即時一回と四百ミリ秒後から六十ミリ秒間隔で離すと停止する」は仮想時刻で削除の初回・反復・解放を、「小さな離し際の揺れはホールドを保ち接触履歴の文字変更は取り消す」はその接触規則を確認します。同クラスの「空白コマンドは全角英字面だけ全角空白を指定する」と「左端の文字種と最下段わのガイド中心は元キーの画面中心を保つ」は、発行する空白コマンドと端キーのガイド位置を扱います。いずれも実入力欄との照合は上表の E2E で行います。
+
+### ウィンドウと登録
+
+以下の 14 件は OS のウィンドウ、実 IME、別アプリの入力接続やタッチ配送をまたぐため E2E を維持します。画面が閉じたままになる検証には、閉じる操作以後の再表示イベントの監視も含めます。
+
+| 基準クラス・メソッド | 検出する回帰 |
+| --- | --- |
+| `PhysicalPopupLifecycleTest.backHidesPhysicalPopupUntilNextKeyWithoutLeavingEditor` | Back で入力先に残ったまま物理ポップアップを閉じ、同じ欄で選択更新・`restartInput` をしても開かず、次の物理キーで再開すること。反復 Back 後の遅延再表示と透明ホスト残留も検出します。API 30〜32 では入力先から IME を隠しても入力接続を作り直さず、次のキーで再開することを確認します |
+| `PhysicalPopupLifecycleTest.physicalPopupDoesNotRemainOnHomeOrFullscreenNonEditor` | Home または全画面の `TYPE_NULL` 入力先へ切り替えると物理候補も透明ホストも残らず、`TYPE_NULL` へキーを送っても再表示しないこと |
+| `PhysicalPopupLifecycleTest.nestedRegistrationKeepsInlineCandidateInPhysicalPopupAndConfirmsIntoBody` | 子の登録の「▼日本」は編集本文にだけ表示し、物理候補一覧や内部状態の説明を出さず、確定は子の登録本文へ入ること |
+| `PhysicalPopupLifecycleTest.registrationEditsAndConvertsAtOneInlineCursor` | 登録本文の途中で読みを挿入して変換・取消・再確定し、前後の本文を維持すること。複数バッチの長文入力でも同じカーソルで挿入を続けます |
+| `PhysicalPopupLifecycleTest.recursiveRegistrationSurvivesSameEditorRotation` | 同じ入力欄を保持した横・縦回転で、入れ子の登録と入力先本文を保持すること |
+| `PhysicalPopupLifecycleTest.configurationDoesNotMoveRegistrationToAnotherEditor` | 回転と同時に同じ属性を持つ別 View に替えても登録を移さず、接続した新しい欄で「あ」から入力できること |
+| `KeyboardVisibilityTest.backHideSurvivesRestartNotificationDrawerAndHome` | Back で閉じた画面キーボードは `restartInput` や通知ドロワー復帰で再表示せず、再び開いて Home へ移ると消えること |
+| `KeyboardVisibilityTest.tappingEditableEditorReopensKeyboardAndPasswordEditorRemainsUsable` | Back 後に通常欄をタップするとキーボードが再表示され、保護欄へ移ってもキーボードから文字を入力できること |
+| `KeyboardVisibilityTest.fullscreenTypeNullRequestAndEditableRestartPreserveKeyboardVisibility` | 全画面の `TYPE_NULL` 接続を確認し、明示表示要求、通常のテキスト接続への再開、Back での非表示保持と再要求を区別すること |
+| `RegistrationModalTest.modalKeepsGeometryAndRoutesKeyboardTouchesUntilCancel` | 登録中は背後の別欄への実タップがフォーカス・選択を変えず、文字キーが登録本文だけを変更すること。フッターはキーより上にあり、取消で元の読み、位置、アクション 0 回を保ちます |
+| `RegistrationModalTest.backCancelsOneFrameAndChangingEditorRemovesModal` | 空の登録枠でも Back 1 回で元の読みへ戻り、別欄へ移ると登録だけが消え新しい欄のキーボードは残ること |
+| `RegistrationModalTest.backCancelsExactlyOneNestedRegistrationFrame` | 子と親の登録を Back 2 回で 1 階層ずつ閉じ、最初の Back で親まで閉じず、アプリ本文や表示領域を変更しないこと |
+| `RegistrationModalTest.registerButtonSavesChildAndOuterCancelDiscardsOuterDraft` | 子の保存は結果を親の登録本文へ追加し、親を取り消しても子だけが辞書に残り、アプリ本文へは入らないこと。新規登録された子を確認し個別に後片付けします |
+| `RegistrationModalTest.landscapeLongBodyKeepsFooterReachableAndRotationRemovesModal` | 横画面の長い登録本文でもフッターと本文の行が表示され操作できること。縦回転で別欄を作り直すと登録 UI や本文を持ち越さず、通常の入力を開始できること |
+
+`KeyboardVisibilityServiceTest` の「閉じた物理ホストは受動更新では許可されず実入力だけが再開できる」と「同じ入力欄の再開始は閉じた物理ホストを再許可しない」は、サービスの再表示判断を Robolectric で確認します。
+
+### アプリ内設定と辞書設定
+
+`SettingsLayoutTest` の 4 件は `test-editor` から `app/src/androidTest` の `se.haya.skk.SettingsLayoutTest` へ移行済みです。一般設定と長い設定ページの実レイアウトを Espresso で操作します。`DictionarySettingsUiTest` の 2 件は Espresso で操作し、実 SQLite への保存結果まで照合します。
+
+| 基準クラス・メソッド | 検出する回帰 |
+| --- | --- |
+| `SettingsLayoutTest.romajiAndPunctuationPagesUseNativeRowsWithoutCategorySpinner` | ローマ字と句読点の各ページがネイティブ設定行を持ち、カテゴリスピナーがなく、見出しと固定操作の位置が維持されること |
+| `SettingsLayoutTest.longKeyBindingsPageActuallyScrollsWhileChromeAndContentColumnStayFixed` | キー割り当ての長いリストを実際にスクロールでき、内容列の幅と上・下の固定領域が変わらないこと |
+| `SettingsLayoutTest.basicPagesUseNativePreferenceRowsAndKeepFixedActions` | Enter、画面キーボード／表示、学習／補完の 3 ページで設定行と説明が見え、固定操作を使えること |
+| `SettingsLayoutTest.systemAndToolbarBackPreserveUnsavedSettingsUntilDiscard` | 変更後のシステム Back で保存確認が出て、キャンセルすると編集画面に戻り、ツールバーの Back でも同じ確認が出て、破棄で設定一覧に戻ること |
+| `DictionarySettingsUiTest.multirowDragKeepsPreferenceAdapterAndDraftOrderInSync` | 3 行をまたぐ上下の実ドラッグで、設定行、Preference 内の順序、下書きが同じ順序になり、保存前の辞書順は変わらないこと |
+| `DictionarySettingsUiTest.dragRotationAccessibleMoveDeleteAndAddKeepDraftContract` | ドラッグ結果は回転で維持され、アクセシビリティの移動操作でも表示に反映されること。削除と追加のダイアログでの取消は下書きに波及せず、削除を確定して保存すると、初めて辞書の順序と件数に反映されること |
+
+| 追加した Espresso 試験 | 検証 |
+| --- | --- |
+| `CustomizationSettingsUiTest.keyboardOnlyCandidateLabelsSaveDiscardAndReset` | フォーカス移動と Enter で候補ラベルを選び、保存まで永続値を変えず、破棄で保存値を保ち、標準へ戻して保存・再読込できること。通常表示と狭幅の両方で実行します |
+| `CustomizationSettingsUiTest.romajiRuleEditValidationCancelSaveAndReset` | 標準規則から `ka → か` を複製し、空の入力を拒否し、取消で編集前の値を維持すること。入力の変更、戻る操作の取消、保存、初期化と初期化の取消を画面と永続値で照合します |
+| `SettingsLayoutTest.holdTimeSliderSavesAndReloadsBothEndpoints` | ホールド判定スライダーを 100 ms と 1,000 ms に設定し、保存後に画面を開き直して説明とスライダーの位置を照合します |
+
+### SAF と完全バックアップ
+
+| 基準クラス・メソッド | 検出する回帰 | 担当する層と配置 |
+| --- | --- | --- |
+| `SafDictionaryE2eTest.replacePersonalThroughSafPublishesToImeAndExportsThenRestoresBackup` の個人辞書・補完 | 実 DocumentsUI で個人辞書を退避・置換し、システム辞書を追加・反映すると新しい入力欄で変換できること。補完表示「に【ほん】」は未受諾なら「二」、右キーで受諾後は「日本」に変換されること | 同名メソッドで実 DocumentsUI、置換・追加の IME 反映、右キーで受諾した補完を維持。未受諾と受諾の分岐は `CompletionSessionTest`、公開世代の切替は `DictionaryManagerTest` でも検証 |
+| 同上の学習・登録と削除 | 「二本」を選んだ直後と新規欄で優先し、学習禁止時に「日本」を再選択しても順位・注釈を壊さないこと。物理キーの登録を保存し、候補削除の n は取消、y は非表示指定だけを保存し登録を開かないこと。設定で非表示を解除すると候補を再選択できること | 学習順位・注釈と学習禁止は `CandidateLearningPersistenceServiceTest` へ移行済み。物理登録、候補削除の取消・適用・解除は `SafDictionaryE2eTest.physicalInputRegistersPersonalWordAndRestoresSuppressedSystemCandidate` で維持し、個人辞書に持ち込まない条件は実 SQLite でも検証 |
+| 同上の数値・書出しと復元 | 数値の「第12」と再検索の「地域:北区」は未確定範囲を消して確定されること。SAF 出力に取り込んだ見出し、登録語、学習順、注釈、数値テンプレートと外側注釈を残し、展開済みの数値や抑止したシステム候補を個人辞書へ保存しないこと。開始時の個人辞書を戻し再書出ししたバイト列は一致します | 数値確定、未確定範囲と選択、元テンプレート・注釈の書出しは `CandidateLearningPersistenceServiceTest` へ移行済み。実 SAF の書出し、設定画面への復帰、個人辞書復元後のバイト照合は同じ E2E 経路で維持 |
+| `SafDictionaryE2eTest.touchCandidatesFillTheViewportAndPagePastTheFirstPredictionBatch` | 実 DocumentsUI で加えた辞書で、完全一致の 9 候補と予測候補を区別し、8 番目のタップで確定できること。予測の最初のページは 9〜15 件で幅を使い、次の 1 操作で取得境界を越えて順位を維持し、前のページは元の境界に戻ること。長い候補は 2 件と 1 件に分かれ、変換空白から送って選択できます | 辞書取り込みと表示・タッチを E2E 維持。SQL の取得規則は下位試験 |
+| `CompleteBackupSafE2eTest.completeBackupRoundTripCancelAndMalformedInputKeepAtomicState` | 実 DocumentsUI で保存先と復元ファイルを選択し、変更後の個人候補を元に戻し、辞書の順位・抑止・無効状態も復元すること。ファイル選択取消、復元確認取消、不正な内容を区別して表示し、辞書の revision と候補を保つこと | 確認と状態表示は Espresso に移行済み。実ファイル選択は E2E、復元結果は実 SQLite と照合 |
+| `CompleteBackupProviderFailureTest.providerReadErrorCannotPrepareOrApplyRestore` | 別プロセスの実文書プロバイダーが本文の途中で失敗を返す URI を 1 回だけ開き、読取エラーを表示すること。確認・検証済みハンドルを作成せず、一時 DB、辞書の revision、候補と注釈を旧状態に保ちます | エラー表示は Espresso に移行済み。提供元の障害、URI の読取回数、保存先保全は端末統合を維持。このケースの URI は試験から渡し、実ファイル選択は他の SAF ケースで扱います |
+
+以下の試験が基準版の SAF 往復に含まれていた規則や状態を確認します。
+
+| 下位試験 | 検証 |
+| --- | --- |
+| `CompletionSessionTest` の「未受諾補完は入力先へ渡さずSpaceは元の読みを変換する」と「明示受諾だけが補完全体を入力先compositionへ取り込む」 | 未受諾と明示受諾で入力先へ渡す読みと確定結果が変わること |
+| `DictionaryManagerTest` の「補完は公開済み世代だけを使い再公開で新しい見出しへ切り替わる」と「公開済みスナップショットの数値キーを同じ世代で展開する」 | 補完の公開世代切替と、公開世代が一貫した数値検索 |
+| `CandidateLearningPersistenceServiceTest` の「二本を確定すると同じ入力欄と辞書再起動後の入力欄で先頭になり書出しに注釈を残す」と「入力先の学習禁止フラグがある場合は確定しても順位と永続辞書を変更しない」 | 学習直後と辞書再接続後の順位、学習禁止中の順位維持、個人辞書のエクスポートに注釈を保持 |
+| `CandidateLearningPersistenceServiceTest` の「数値候補を確定しても元の見出しと再検索テンプレートと注釈を書き出す」 | 2 つの数値候補の確定はカーソルが末尾で未確定範囲が空になり、再接続後の出力は元のテンプレート・注釈と一致すること |
+| `SQLiteDictionaryAndroidTest.systemCandidateSuppressionAndRestoreLeavePersonalExportUnchanged` | システム候補の抑止・解除を実 SQLite で行い、個人辞書の書出しをバイト単位で保つこと |
+
+SAF 関連の単独検証ではホスト試験 48 件、ローカル API 30 で `saf-dictionary` 3 件と `dictionary` 23 件が通過しました。復旧処理の追加修正と統合版の検証結果は確認中です。#19 では端末ログ上で再開した設定画面を試験が検出できず、復元後のバイト照合に到達しませんでした。画面を検出できなかった原因は未確定です。 [発生時の記録 #19](https://github.com/yhayase/HerissonSKK-Android/issues/19)
+
+### 端末上の候補 View
+
+`CandidateStatusAndroidTest` の 6 件は実 View を計測・操作する端末コンポーネント試験として維持します。`CandidateStatusViewTest` の「全文ページは通常書記素を保ち巨大書記素だけ明示してコードポイント境界で分割する」と「物理ページは実際に収まる最大行まで使い登録見出し分を先に空ける」は、分割規則とページ件数の計算を Robolectric で確認します。
+
+| 基準メソッド | 検出する回帰 |
+| --- | --- |
+| `物理候補は大文字設定でも実際に収まる最大行数を表示する` | 文字倍率別に見積もったページ件数が実 View の行高から決まる最大行数と一致すること |
+| `一MiBの候補と注釈は狭幅大文字でも有界にページ表示する` | 1 MiB の本文・注釈のプレビュー、ページ長、UTF-16、横はみ出しを検証し、次ページへ進めること |
+| `巨大な結合書記素は描画を有界にしコードポイント境界で全文を進める` | 単一の極端に長い結合書記素で上限を越えないようコードポイント境界に分割し、分割案内の表示と UTF-16 の妥当性を保ち、次ページへ進めること |
+| `横長画面の大きい文字では件数を減らし本文を折り返す` | 横長・大文字時は 1 件に絞り、本文は省略せず複数行へ、注釈は小さい字で 1 行に表示し全高を抑えること |
+| `長押しで注釈を開き本文を省略せず全文ボタンを出さない` | 注釈を長押しで開閉でき、本文が省略されず、全文ボタンを出さないこと |
+| `巨大本文の最後までスクロールして参照できる` | 巨大本文のリストで最終位置までスクロールし、末尾の文字まで表示できること |
+
+### SQLite とプロセス障害
+
+`dictionary` は基準の 22 件を端末上の統合試験として維持し、`systemCandidateSuppressionAndRestoreLeavePersonalExportUnchanged` を加えて現行は 23 件です。実 SQLite、再接続、失敗後の再公開、別プロセスの終了を観測します。子プロセス終了の同期は Binder の終了通知を利用し、基準のプロセス存在確認に残る固定間隔の再検索は未移行です。辞書形式の規則はコア JVM の `SkkDictionaryCodecTest` でも検証します。端末での EUC-JP／UTF-8 の復号経路は基準の `codecStrictEucJpAndUtf8RoundTrip` を維持します。
+
+| 基準クラス・メソッド | 検出する回帰 |
+| --- | --- |
+| `SQLiteDictionaryAndroidTest.settingsBatchCommitsTogetherAndRollsBackEarlierOperationsOnConflict` | 設定の一括変更を適用し、後続操作が競合した場合は先行の追加を巻き戻し、個人学習・辞書順・有効状態を保つこと |
+| `SQLiteDictionaryAndroidTest.codecStrictEucJpAndUtf8RoundTrip` | EUC-JP を厳密に読み取り BOM なし・末尾改行ありの UTF-8 へ戻し、候補を維持し、不正バイト列を復号エラーにすること |
+| `SQLiteDictionaryAndroidTest.repositoryReopenMergeOrderDisableIndexedLookupAndFullSnapshot` | 個人辞書のマージとシステム辞書の順序・無効化が索引検索と全 snapshot で一致し、再接続後も辞書 ID・世代・順位を保つこと |
+| `SQLiteDictionaryAndroidTest.versionOneMigrationPreservesCandidatesOrderAndGenerations` | v1 からの移行で候補順・注釈・送り条件、辞書順・有効状態・世代を維持し、新規 DB と同じ版になること |
+| `SQLiteDictionaryAndroidTest.realSQLiteFullRollsBackAndReopenKeepsPublishedGeneration` | ページ上限を実測して SQLiteFull を起こし、失敗後も再接続後も旧候補と公開世代を保つこと |
+| `SQLiteDictionaryAndroidTest.candidateSuppressionSurvivesReopenAndRestoreDoesNotRecreatePersonalRows` | 抑止状態と世代を再接続でも維持し、指定の解除は元のシステム候補だけを再表示し、個人候補や送り条件を再作成しないこと |
+| `SQLiteDictionaryAndroidTest.injectedPublicationFailureIsDistinctAndRollsBack` | 注入した公開失敗を識別でき、エラーに非公開本文を含めず、再接続でも旧個人候補と旧世代を保つこと |
+| `SQLiteDictionaryAndroidTest.corruptedFixtureIsPreservedAndNotSilentlyRecreated` | DB 破損を専用エラーとして通知し、非公開本文を漏らさず、元の破損データをバイト単位で維持すること |
+| `DictionaryCrashRecoveryTest.別プロセスを行更新後の未完了トランザクションで終了しても旧世代だけが再公開される` | 行更新済み・コミット前の子を実際に終了し、再接続で旧候補・旧世代だけが再公開されること |
+| `DictionaryCrashRecoveryTest.完全復元のコミット直前のプロセス終了で全旧状態が残る` | 完全復元のコミット直前に子を終了し、復元前の全データと revision を保つこと |
+| `DictionaryCrashRecoveryTest.完全復元のコミット後のプロセス終了で未公開でも全復元状態が残る` | コミット後・公開前に子を終了し、再接続で復元全体と進んだ revision が得られ、旧形式の入力を現行形式で再出力できること |
+| `CompleteDictionaryBackupAndroidTest.全件復元は無効辞書と台帳を保持し世代を進め組み込み補完を止める` | 全件復元で無効辞書、削除済みを含む台帳と辞書順を保ち、revision・世代を進め、古い世代での書込と組み込み補完を抑止すること |
+| `CompleteDictionaryBackupAndroidTest.無効な保存IDは検索キーに行がなくても組み込みを復活させない` | 無効辞書に検索キーの行がない場合も組み込み候補を検索や書出しで復活させないこと |
+| `CompleteDictionaryBackupAndroidTest.全書込操作でrevisionが進み古い確認から復元できない` | 個別の書込で revision が進み、古い確認からの復元を拒んでバイト列を保つこと |
+| `CompleteDictionaryBackupAndroidTest.行変更中と公開直前の例外は再接続後も全件を巻き戻す` | 行変更中と公開直前のどちらの失敗でも、再接続後の書出し、revision、補完可否が元に戻ること |
+| `CompleteDictionaryBackupAndroidTest.候補同一性重複と入力close失敗では検証済みハンドルを作らない` | 重複または入力ストリームを閉じる際の例外で準備を失敗させ、検証済みハンドルを発行しないこと |
+| `CompleteDictionaryBackupAndroidTest.最大世代は復元全体を拒否して既存データを保持する` | 世代を進めるとオーバーフローする復元を全体で拒否し、既存の書出し結果を保つこと |
+| `CompleteDictionaryBackupAndroidTest.削除済みソースの孤立抑止をそのまま復元する` | 削除されたソース自体を復活させず、孤立した抑止情報と台帳の版を戻すこと |
+| `CompleteDictionaryBackupAndroidTest.検証後のステージング変更を本番書込前に拒否する` | 検証後に変更されたステージングを本番書込前に拒否して既存データを保つこと |
+| `CompleteDictionaryBackupAndroidTest.実SQLite容量不足は全置換を再接続後も巻き戻す` | 実 SQLiteFull が置換全体を巻き戻し、再接続した DB から元のバイト列を出力できること |
+| `CompleteDictionaryBackupAndroidTest.v2移行は候補抑止台帳と無効順序を再接続後も保持する` | v2 の抑止、辞書順・無効状態、削除済みの台帳を保って移行し、再取込時の世代更新と再接続後の整合を確認すること |
+| `CompleteDictionaryBackupAndroidTest.v1移行で作られた世代台帳を完全バックアップに出力する` | v1 の既存候補・世代を維持し、移行で作った世代台帳を完全バックアップへ含めること |
 
 ## 機能要件 F01〜F15
 
