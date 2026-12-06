@@ -460,6 +460,54 @@ class TenKeyKeyboardViewTest {
         touch(key, MotionEvent.ACTION_UP, 30f, 0f)
         assertEquals(TouchKeyboardCommand.Skk(BasicSkkAction.TouchText("く", true)), commands.last())
     }
+    @Test fun `ホールド設定の両端で指定した時刻から境界を送る`() {
+        val clock = Shadows.shadowOf(Looper.getMainLooper())
+        for ((delay, durations) in listOf(100 to listOf(99L, 100L, 150L), 1000 to listOf(450L, 999L, 1000L, 1100L))) {
+            val commands = mutableListOf<TouchKeyboardCommand>()
+            val (view, engine) = connectedView(TouchKeyboardSettings(holdMillis = delay), commands = commands)
+            val source = key(view, "か")
+            for (duration in durations) {
+                touch(source, MotionEvent.ACTION_DOWN)
+                clock.idleFor(duration, TimeUnit.MILLISECONDS)
+                assertTrue(commands.isEmpty())
+                touch(source, MotionEvent.ACTION_UP)
+                assertEquals("設定 $delay ms、接触 $duration ms",
+                    TouchKeyboardCommand.Skk(BasicSkkAction.TouchText("か", boundary = duration >= delay)),
+                    commands.single())
+                assertEquals(if (duration >= delay) InputPhase.READING else InputPhase.IDLE, engine.state.phase)
+                if (duration >= delay) assertEquals("か", engine.dispatch(BasicSkkAction.Enter).commit)
+                commands.clear()
+            }
+        }
+    }
+
+    @Test fun `認識済みホールドは同じ文字の揺れで残り文字変更とキー高を超す移動で解除される`() {
+        val commands = mutableListOf<TouchKeyboardCommand>()
+        val (view, engine) = connectedView(commands = commands)
+        val source = key(view, "か")
+        val clock = Shadows.shadowOf(Looper.getMainLooper())
+        fun contact(action: Int, x: Float, y: Float) =
+            touch(source, action, source.width * (.5f + x), source.height * (.5f + y))
+        fun stroke(startY: Float, endX: Float, endY: Float, output: String, boundary: Boolean) {
+            contact(MotionEvent.ACTION_DOWN, 0f, 0f)
+            contact(MotionEvent.ACTION_MOVE, 0f, startY)
+            clock.idleFor(450, TimeUnit.MILLISECONDS)
+            assertTrue(view.pendingGuide!!.contains("境界"))
+            assertTrue(commands.isEmpty())
+            contact(MotionEvent.ACTION_MOVE, endX, endY)
+            assertEquals(boundary, view.pendingGuide!!.contains("境界"))
+            contact(MotionEvent.ACTION_UP, endX, endY - .02f)
+            assertEquals(TouchKeyboardCommand.Skk(BasicSkkAction.TouchText(output, boundary)), commands.single())
+            assertEquals(if (boundary) InputPhase.READING else InputPhase.IDLE, engine.state.phase)
+            if (boundary) assertEquals(output, engine.dispatch(BasicSkkAction.Enter).commit)
+            commands.clear()
+        }
+
+        stroke(.7f, 0f, .9f, "こ", true)
+        stroke(0f, .4f, 0f, "け", false)
+        stroke(.7f, 0f, 1.8f, "こ", false)
+    }
+
     @Test fun `長時間動き続ける同方向フリックは境界にならない`() {
         val commands = mutableListOf<TouchKeyboardCommand>()
         val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(), TouchKeyboardSettings()) { commands += it }
@@ -888,6 +936,32 @@ class TenKeyKeyboardViewTest {
         event(MotionEvent.ACTION_UP, 30f, 0f)
         assertTrue(commands.isEmpty())
     }
+    @Test fun `十キーは揺れをタップにし開始距離の内側への戻りでは方向を保つ`() {
+        val commands = mutableListOf<TouchKeyboardCommand>()
+        val (view, _) = connectedView(commands = commands)
+        val source = key(view, "か")
+        val density = source.resources.displayMetrics.density
+        fun contact(action: Int, dx: Float = 0f, dy: Float = 0f) =
+            touch(source, action, source.width / 2f + dx, source.height / 2f + dy)
+
+        contact(MotionEvent.ACTION_DOWN)
+        contact(MotionEvent.ACTION_MOVE, dy = 12f * density)
+        contact(MotionEvent.ACTION_UP, dy = -20f * density)
+        assertEquals(TouchKeyboardCommand.Skk(BasicSkkAction.TouchText("か")), commands.single())
+        commands.clear()
+
+        contact(MotionEvent.ACTION_DOWN)
+        contact(MotionEvent.ACTION_UP, dy = -32f * density)
+        assertTrue(commands.isEmpty())
+
+        val threshold = FlickMetrics.fromContext(source.context).activationPx
+        contact(MotionEvent.ACTION_DOWN)
+        contact(MotionEvent.ACTION_MOVE, dx = -threshold - 20f * density)
+        contact(MotionEvent.ACTION_MOVE, dx = -threshold + .5f * density)
+        contact(MotionEvent.ACTION_UP, dx = -threshold + .5f * density)
+        assertEquals(TouchKeyboardCommand.Skk(BasicSkkAction.TouchText("き")), commands.single())
+    }
+
     @Test fun `離すイベントの履歴から方向の退出を順に認識する`() {
         val commands = mutableListOf<TouchKeyboardCommand>()
         val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(), TouchKeyboardSettings()) { commands += it }
@@ -1076,16 +1150,20 @@ class TenKeyKeyboardViewTest {
         val commands = mutableListOf<TouchKeyboardCommand>()
         val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(), TouchKeyboardSettings()) { commands += it }
         val source = key(view, "か")
-        touch(source, MotionEvent.ACTION_DOWN)
-        touch(source, MotionEvent.ACTION_MOVE, 30f + FlickMetrics.fromContext(source.context).cancelPx, 30f)
-        assertTrue(view.pendingGuide!!.contains("×"))
-        touch(source, MotionEvent.ACTION_MOVE)
-        Shadows.shadowOf(Looper.getMainLooper()).idleFor(700, TimeUnit.MILLISECONDS)
-        assertTrue(view.pendingGuide!!.contains("×"))
-        assertFalse(view.pendingGuide!!.contains("境界"))
-        touch(source, MotionEvent.ACTION_UP)
-        assertNull(view.pendingGuide)
-        assertTrue(commands.isEmpty())
+        val metrics = FlickMetrics.fromContext(source.context)
+        val density = source.resources.displayMetrics.density
+        for ((x, y) in listOf((30f + metrics.cancelPx) to 30f, 30f to (30f - 260f * density))) {
+            touch(source, MotionEvent.ACTION_DOWN)
+            touch(source, MotionEvent.ACTION_MOVE, x, y)
+            assertTrue(view.pendingGuide!!.contains("×"))
+            touch(source, MotionEvent.ACTION_MOVE)
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(700, TimeUnit.MILLISECONDS)
+            assertTrue(view.pendingGuide!!.contains("×"))
+            assertFalse(view.pendingGuide!!.contains("境界"))
+            touch(source, MotionEvent.ACTION_UP)
+            assertNull(view.pendingGuide)
+            assertTrue(commands.isEmpty())
+        }
     }
     @Test fun `静止で境界を解除した後は設定時間を待って再有効化する`() {
         val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(), TouchKeyboardSettings()) {}

@@ -14,6 +14,7 @@ import android.widget.EditText
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.UiDevice
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -22,6 +23,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class PhysicalPopupLifecycleTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val device = UiDevice.getInstance(instrumentation)
     private val automation = instrumentation.uiAutomation.apply {
         serviceInfo = serviceInfo.apply {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
@@ -31,7 +33,6 @@ class PhysicalPopupLifecycleTest {
 
     @Test fun backHidesPhysicalPopupUntilNextKeyWithoutLeavingEditor() {
         withPhysicalRegistration { scenario, editor ->
-            val device = androidx.test.uiautomator.UiDevice.getInstance(instrumentation)
             device.pressBack()
             awaitPhysicalPopupHidden()
             scenario.onActivity {
@@ -63,21 +64,12 @@ class PhysicalPopupLifecycleTest {
 
     @Test fun physicalPopupDoesNotRemainOnHomeOrFullscreenNonEditor() {
         withPhysicalRegistration { _, _ ->
-            val device = androidx.test.uiautomator.UiDevice.getInstance(instrumentation)
             device.pressHome()
-            device.waitForIdle()
             awaitPhysicalPopupHidden()
         }
         withPhysicalRegistration { _, _ ->
             ActivityScenario.launch(TypeNullFullscreenActivity::class.java).use { fullscreen ->
-                waitUntil {
-                    var ready = false
-                    fullscreen.onActivity {
-                        ready = it.inputConnectionCreated && it.createdInputType == android.text.InputType.TYPE_NULL &&
-                            it.input.hasWindowFocus() && it.getSystemService(InputMethodManager::class.java).isActive(it.input)
-                    }
-                    ready
-                }
+                fullscreen.awaitInputType(android.text.InputType.TYPE_NULL, 10_000)
                 awaitPhysicalPopupHidden()
                 type("a")
                 awaitPhysicalPopupHidden()
@@ -111,17 +103,7 @@ class PhysicalPopupLifecycleTest {
         ActivityScenario.launch(StableEditorActivity::class.java).use { scenario ->
             lateinit var editor: EditText
             scenario.onActivity { editor = it.editor }
-            waitUntil {
-                var active = false
-                instrumentation.runOnMainSync {
-                    active = editor.hasWindowFocus() && editor.context.getSystemService(InputMethodManager::class.java)
-                        .isActive(editor)
-                }
-                active
-            }
-            androidx.test.uiautomator.UiDevice.getInstance(instrumentation).waitForIdle()
-            type("Mitorokupamyu ")
-            waitUntil { imeContains("単語登録") }
+            openPhysicalRegistration(editor)
             block(scenario, editor)
         }
     }
@@ -160,11 +142,7 @@ class PhysicalPopupLifecycleTest {
 
     private fun awaitPhysicalPopupHidden() {
         waitUntil { !physicalPopupVisible() }
-        val deadline = SystemClock.uptimeMillis() + 1000
-        while (SystemClock.uptimeMillis() < deadline) {
-            assertFalse("物理候補が再表示されました", physicalPopupVisible())
-            SystemClock.sleep(50)
-        }
+        automation.assertUiStateDuring(1_000, "物理候補が再表示されました") { !physicalPopupVisible() }
         // 非操作の透明ホストはアクセシビリティ窓に現れないため、窓管理側も検査します。
         val windows = android.os.ParcelFileDescriptor.AutoCloseInputStream(
             automation.executeShellCommand("dumpsys window windows"),
@@ -180,38 +158,22 @@ class PhysicalPopupLifecycleTest {
         ActivityScenario.launch(StableEditorActivity::class.java).use { scenario ->
             lateinit var editor: EditText
             scenario.onActivity { editor = it.editor }
-            waitUntil {
-                var active = false
-                instrumentation.runOnMainSync {
-                    active = editor.hasWindowFocus() && editor.context
-                        .getSystemService(android.view.inputmethod.InputMethodManager::class.java).isActive(editor)
-                }
-                active
-            }
-            androidx.test.uiautomator.UiDevice.getInstance(instrumentation).waitForIdle()
-            type("Mitorokupamyu ")
-            waitUntil { imeContains("単語登録：みとろくぱみゅ") }
+            openPhysicalRegistration(editor)
             type("Goropazu ")
             waitUntil { imeContains("単語登録：ごろぱず") }
             var before = ""
             instrumentation.runOnMainSync { before = editor.text.toString() }
-            scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
-            waitUntil {
-                var landscape = false
-                scenario.onActivity { landscape = it.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE }
-                landscape
-            }
+            assertTrue("入力先が横向きになりません", awaitEditorState(editor, 10_000, action = {
+                scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
+            }) { editor.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE })
             waitUntil { imeContains("単語登録：ごろぱず") }
             scenario.onActivity {
                 assertSame("入力先を作り直していません", editor, it.editor)
                 assertEquals("回転で入力先本文が変わりました", before, editor.text.toString())
-                it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             }
-            waitUntil {
-                var portrait = false
-                scenario.onActivity { portrait = it.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT }
-                portrait
-            }
+            assertTrue("入力先が縦向きに戻りません", awaitEditorState(editor, 10_000, action = {
+                scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
+            }) { editor.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT })
             waitUntil { imeContains("単語登録：ごろぱず") }
         }
     }
@@ -220,21 +182,11 @@ class PhysicalPopupLifecycleTest {
         ActivityScenario.launch(StableEditorActivity::class.java).use { scenario ->
             lateinit var first: EditText
             scenario.onActivity { first = it.editor }
-            waitUntil {
-                var active = false
-                instrumentation.runOnMainSync {
-                    active = first.hasWindowFocus() && first.context.getSystemService(
-                        android.view.inputmethod.InputMethodManager::class.java).isActive(first)
-                }
-                active
-            }
-            androidx.test.uiautomator.UiDevice.getInstance(instrumentation).waitForIdle()
-            type("Mitorokupamyu ")
-            waitUntil { imeContains("単語登録：みとろくぱみゅ") }
+            openPhysicalRegistration(first)
             lateinit var second: EditText
             scenario.onActivity {
                 it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                second = EditText(it).apply {
+                second = it.newEditor().apply {
                     // 同じ属性でも、別の View への通常開始には状態を移しません。
                     inputType = first.inputType
                     imeOptions = first.imeOptions
@@ -244,22 +196,30 @@ class PhysicalPopupLifecycleTest {
                 it.setContentView(second)
                 second.requestFocus()
             }
-            waitUntil {
-                var active = false
-                instrumentation.runOnMainSync {
-                    active = second.context.getSystemService(
-                        android.view.inputmethod.InputMethodManager::class.java).isActive(second)
-                }
-                active && !imeContains("単語登録：みとろくぱみゅ")
-            }
-            type("a")
-            var secondText = ""
-            waitUntil(message = { "別欄の入力結果が一致しません: [$secondText]" }) {
-                instrumentation.runOnMainSync { secondText = second.text.toString() }
-                secondText == "あ"
-            }
+            awaitEditorConnection(second)
+            waitUntil { !imeContains("単語登録：みとろくぱみゅ") }
+            awaitEditorText(second, "あ", 10_000) { type("a") }
             scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
         }
+    }
+
+    private fun openPhysicalRegistration(editor: EditText) {
+        awaitEditorConnection(editor)
+        awaitEditorText(editor, "みとろくぱみゅ", 10_000) { type("Mitorokupamyu") }
+        type(" ")
+        waitUntil(message = { "読みを送ったあと単語登録が開きませんでした。登録欄=[${registrationText()}]" }) {
+            imeContains("単語登録：みとろくぱみゅ")
+        }
+    }
+
+    private fun awaitEditorConnection(editor: EditText) {
+        assertTrue("入力先へ接続しません", awaitEditorState(editor, 10_000) {
+            val manager = editor.context.getSystemService(InputMethodManager::class.java)
+            editor.isAttachedToWindow && editor.hasFocus() && editor.hasWindowFocus() &&
+                manager.isActive(editor) && manager.isAcceptingText
+        })
+        // 入力先がテキストを受け取れるようになってから、OS のウィンドウ遷移を同期します。
+        device.waitForIdle()
     }
 
     private fun registrationText(): String? = automation.windows.mapNotNull { it.root }
@@ -268,7 +228,6 @@ class PhysicalPopupLifecycleTest {
         .firstOrNull()?.text?.toString()
 
     private fun captureRegistration(name: String) {
-        androidx.test.uiautomator.UiDevice.getInstance(instrumentation).waitForIdle()
         val bitmap = automation.takeScreenshot() ?: return
         val file = java.io.File(instrumentation.targetContext.getExternalFilesDir(null), "$name.png")
         file.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
@@ -291,7 +250,6 @@ class PhysicalPopupLifecycleTest {
             meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
         instrumentation.sendKeySync(KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0,
             meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
-        instrumentation.waitForIdleSync()
     }
 
     private fun imeContains(value: String): Boolean = automation.windows.mapNotNull { it.root }
@@ -300,12 +258,9 @@ class PhysicalPopupLifecycleTest {
 
     private fun waitUntil(message: () -> String = { "同じ入力欄の状態またはポップアップが維持されません" },
                           condition: () -> Boolean) {
-        val deadline = SystemClock.uptimeMillis() + 10_000
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (condition()) return
-            SystemClock.sleep(50)
+        if (!device.waitForUiState(10_000, condition)) {
+            captureRegistration("registration-failure")
+            fail(message())
         }
-        captureRegistration("registration-failure")
-        fail(message())
     }
 }

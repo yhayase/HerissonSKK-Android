@@ -2,10 +2,8 @@ package se.haya.skk.testeditor
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Rect
-import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
-import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -13,12 +11,9 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.UiDevice
-import androidx.test.uiautomator.UiScrollable
-import androidx.test.uiautomator.UiSelector
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -55,11 +50,11 @@ class KeyboardVisibilityTest {
             }
             awaitImeHiddenFor()
 
-            awaitEditorFocus(scenario, editor)
+            awaitEditorFocus(editor)
             assertTrue("通知ドロワーを開けません", device.openNotification())
             awaitCondition("通知ドロワーが開きません") { notificationShadeHasFocus() == true }
             collapseNotificationShade()
-            awaitEditorFocus(scenario, editor)
+            awaitEditorFocus(editor)
             awaitImeHiddenFor()
 
             val bounds = Rect()
@@ -68,7 +63,6 @@ class KeyboardVisibilityTest {
                 device.click(bounds.centerX(), bounds.centerY()))
             awaitImeVisible()
             device.pressHome()
-            device.waitForIdle()
             awaitImeHiddenFor()
         }
     }
@@ -92,26 +86,13 @@ class KeyboardVisibilityTest {
             awaitImeHiddenFor()
             requestKeyboard(password)
             awaitImeVisible()
-            type("Nihon")
-            awaitCondition("パスワード欄へ入力できません") {
-                var value = ""
-                instrumentation.runOnMainSync { value = password.text.toString() }
-                value == "Nihon"
-            }
+            awaitEditorText(password, "Nihon", UI_TIMEOUT_MS) { type("Nihon") }
         }
     }
 
     @Test fun fullscreenTypeNullRequestAndEditableRestartPreserveKeyboardVisibility() {
         ActivityScenario.launch(TypeNullFullscreenActivity::class.java).use { scenario ->
-            awaitCondition("TYPE_NULL の入力接続が開始されません") {
-                var ready = false
-                scenario.onActivity { activity ->
-                    val manager = activity.input.context.getSystemService(InputMethodManager::class.java)
-                    ready = activity.inputConnectionCreated && activity.input.hasFocus() &&
-                        activity.input.hasWindowFocus() && manager.isActive(activity.input)
-                }
-                ready
-            }
+            scenario.awaitInputType(android.text.InputType.TYPE_NULL, UI_TIMEOUT_MS)
             awaitImeHiddenFor()
             scenario.onActivity { activity ->
                 assertEquals("入力接続の inputType が TYPE_NULL ではありません", android.text.InputType.TYPE_NULL,
@@ -121,14 +102,8 @@ class KeyboardVisibilityTest {
             }
             awaitImeVisible()
 
-            scenario.onActivity { activity -> activity.switchToEditableInput() }
-            awaitCondition("テキスト入力への再接続が開始されません") {
-                var ready = false
-                scenario.onActivity { activity ->
-                    ready = activity.createdInputType == android.text.InputType.TYPE_CLASS_TEXT &&
-                        activity.inputConnectionCreated
-                }
-                ready
+            scenario.awaitInputType(android.text.InputType.TYPE_CLASS_TEXT, UI_TIMEOUT_MS, requireActive = false) {
+                it.switchToEditableInput()
             }
             awaitImeVisible()
 
@@ -157,7 +132,6 @@ class KeyboardVisibilityTest {
         val events = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
             .getEvents(value.toCharArray()) ?: throw AssertionError("入力イベントを作成できません")
         events.forEach { instrumentation.sendKeySync(it) }
-        instrumentation.waitForIdleSync()
     }
 
     private fun ActivityScenario<InputTestActivity>.editorStartingWith(hint: String): EditText {
@@ -183,11 +157,7 @@ class KeyboardVisibilityTest {
 
     private fun awaitImeHiddenFor(durationMillis: Long = 750) {
         awaitImeHidden()
-        val deadline = SystemClock.uptimeMillis() + durationMillis
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (touchKeysVisible()) fail("タッチキーが遅れて表示されました")
-            SystemClock.sleep(25)
-        }
+        automation.assertUiStateDuring(durationMillis, "タッチキーが遅れて表示されました") { !touchKeysVisible() }
     }
 
     private fun collapseNotificationShade() {
@@ -196,14 +166,11 @@ class KeyboardVisibilityTest {
         awaitCondition("通知ドロワーを閉じられません") { notificationShadeHasFocus() == false }
     }
 
-    private fun awaitEditorFocus(scenario: ActivityScenario<InputTestActivity>, editor: EditText) =
-        awaitCondition("入力先のフォーカスが戻りません") {
-            var focused = false
-            scenario.onActivity { activity ->
-                focused = activity.hasWindowFocus() && editor.hasWindowFocus() && editor.hasFocus()
-            }
-            focused
-        }
+    private fun awaitEditorFocus(editor: EditText) {
+        assertTrue("入力先のフォーカスが戻りません", awaitEditorState(editor, UI_TIMEOUT_MS) {
+            editor.hasWindowFocus() && editor.hasFocus()
+        })
+    }
 
     private fun notificationShadeHasFocus(): Boolean? {
         // Android 11 の通知窓は読み上げツリーにフォーカスを公開しない場合があります。
@@ -224,29 +191,8 @@ class KeyboardVisibilityTest {
         window.isFocused && window.root?.packageName?.toString() == SYSTEM_UI_PACKAGE
     }
 
-    private fun awaitNode(value: String, exact: Boolean = false, visibleOnly: Boolean = true): AccessibilityNodeInfo {
-        var found: AccessibilityNodeInfo? = null
-        awaitCondition("設定に「$value」がありません") {
-            found = automation.windows.asSequence().mapNotNull { it.root }
-                .filter { it.packageName?.toString() == SKK_PACKAGE }
-                .flatMap { it.findAccessibilityNodeInfosByText(value).asSequence() }
-                .firstOrNull { node ->
-                    val text = node.text?.toString().orEmpty()
-                    (!visibleOnly || node.isVisibleToUser) &&
-                        if (exact) text == value else text.startsWith(value)
-                }
-            found != null
-        }
-        return checkNotNull(found)
-    }
-
     private fun awaitCondition(message: String, block: () -> Boolean) {
-        val deadline = SystemClock.uptimeMillis() + 7_000
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (block()) return
-            SystemClock.sleep(25)
-        }
-        fail(message)
+        assertTrue(message, device.waitForUiState(UI_TIMEOUT_MS, block))
     }
 
     private fun shell(command: String): String = android.os.ParcelFileDescriptor.AutoCloseInputStream(
@@ -257,6 +203,7 @@ class KeyboardVisibilityTest {
         if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
 
     private companion object {
+        const val UI_TIMEOUT_MS = 7_000L
         const val SKK_PACKAGE = "se.haya.skk"
         const val SYSTEM_UI_PACKAGE = "com.android.systemui"
     }

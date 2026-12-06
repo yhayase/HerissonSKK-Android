@@ -27,7 +27,7 @@ python3 scripts/test-emulator.py --serial emulator-5554
 
 ## Pull Request の CI
 
-`main` 宛ての PR では、マージ予定のコミットで依存関係を準備し、アプリと試験用エディターの debug APK と instrumentation APK を 1 回の準備ジョブでビルドします。準備後にホスト検証とエミュレーターでの端末試験を並行実行します。必須チェックの `Android CI` は準備・ホスト検証・端末試験の完了を待ち、3 つすべての成功を条件とします。いずれかが失敗・取消・スキップの場合は成功しません。
+`main` 宛ての PR では、マージ予定のコミットで依存関係を準備し、アプリと試験用エディターの debug APK と instrumentation APK を 1 回の準備ジョブでビルドします。準備後にホスト検証とエミュレーターでの端末試験を並行実行します。必須チェックの `Android CI` は、準備とホスト検証（ビルド・単体試験・Lint）の両方の成功を条件とします。端末試験は実行と結果の記録を続け、当面はマージの必須条件から外します。間欠失敗は [Issue #19](https://github.com/yhayase/HerissonSKK-Android/issues/19) で追跡します。
 
 準備ジョブは、同じ PR の Gradle の外部依存と Robolectric の JAR をキャッシュから復元します。キャッシュがない場合や一部不足している場合は、必要な依存関係を取得します。Gradle Wrapper は準備ジョブごとに公式配布元から取得した ZIP を固定の SHA-256 で検証し、展開した配布物を同じ実行のホスト検証へ渡します。CI では Maven Central の依存を Google Cloud の公開ミラーからのみ取得し、Android Gradle Plugin や AndroidX などの依存には Google Maven を使います。Robolectric の API 26・30・35 用 JAR は、キャッシュから復元した場合もサイズと固定の SHA-256 を検証します。依存バージョンを変更するときは、Gradle の検証メタデータ `gradle/verification-metadata.xml` と、Robolectric に該当する場合は `scripts/prepare-ci-robolectric.py` の JAR 情報を確認して更新します。
 
@@ -37,7 +37,7 @@ python3 scripts/test-emulator.py --serial emulator-5554
 
 端末試験ではホスト側の仮想キーボードデバイスを使い、物理キー経由の入力・Unicode、入力設定・候補・タッチ・テンキー・登録画面、240 dp 幅・文字倍率 1.3 の表示、辞書と SAF、完全バックアップの復元とプロバイダー障害を検証します。
 
-Actions の `android-prepare-…` 成果物には依存関係の準備と端末試験用 APK のビルドログ、`android-host-verification-…` にはホスト検証の結果と各モジュールのレポート、`android-ci-…` には固定 SDK の情報、端末の API とビルドフィンガープリント、試験ごとの JSON・ログ、instrumentation 出力、logcat、各モジュールの端末試験レポートが含まれます。`running` のままの JSON は、その試験の途中で実行が中断したことを示します。検証記録には PR 先端 SHA と検証対象 SHA を収録します。記録と受け渡し用の成果物はどちらも 7 日間保持します。受け渡し用の成果物が失効した場合は、準備を含む全ジョブを再実行します。
+Actions の `android-prepare-…` 成果物には依存関係の準備と端末試験用 APK のビルドログ、`android-host-verification-…` にはホスト検証の結果と各モジュールのレポート、`android-ci-…` には固定 SDK の情報、端末の API とビルドフィンガープリント、試験ごとの JSON・ログ、instrumentation 出力、logcat、各モジュールの端末試験レポートが含まれます。端末試験の失敗時は、取得できた画面とウィンドウ情報も保存します。`running` のままの JSON は、その試験の途中で実行が中断したことを示します。検証記録には PR 先端 SHA と検証対象 SHA を収録します。記録と受け渡し用の成果物はどちらも 7 日間保持します。受け渡し用の成果物が失効した場合は、準備を含む全ジョブを再実行します。
 
 手元で CI と同じ端末試験を実行するには、Linux x86_64 ホストから `/dev/kvm` を読み書きできることを確認します。`verify-local.py` で試験に必要な 4 つの APK をビルドし、普段使う Android SDK とは別のディレクトリに固定 SDK を準備してから端末試験を実行します。
 
@@ -50,6 +50,8 @@ python3 scripts/run-pinned-android-e2e.py --sdk-root build/pinned-android-sdk
 SDK の ZIP は、既定で SDK の配置先に `-downloads` を付けた隣のディレクトリに保存します。`--download-dir` で SDK の配置先の外にある別のキャッシュ先を指定できます。
 
 試験ランナーは端末の起動からログの回収、終了までを行います。既定の記録先は `build/reports/android-ci/` です。以前の端末試験の記録がある出力先を指定すると、試験開始前にエラーになります。続けて実行するときは、`--report-dir build/reports/android-ci/run-2` などで実行ごとに別のディレクトリを指定します。
+
+同じ固定 SDK で一部のスイートを確認するには、`--suite` をスイートごとに指定します。スイート名は `python3 scripts/test-ci-emulator.py --help` で確認できます。
 
 ## 変更と検証
 

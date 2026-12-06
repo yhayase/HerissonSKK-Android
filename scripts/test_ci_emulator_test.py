@@ -1,5 +1,7 @@
 """端末試験の終了状態と中断前の出力が記録されることを検証します。"""
+from contextlib import redirect_stdout
 import importlib.util
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,14 @@ spec.loader.exec_module(runner)
 
 
 class CiSuiteTest(unittest.TestCase):
+    def test_customization_settings_runs_in_the_app_instrumentation_suite(self):
+        suites = {name: (script, args) for name, script, args in runner.suites()}
+        self.assertEqual(suites["CustomizationSettingsUiTest"], ("test-customization-emulator.py",
+                         ["--test-class", "se.haya.skk.CustomizationSettingsUiTest"]))
+        self.assertEqual(suites["CandidateDisplayE2eTest"], ("test-customization-emulator.py",
+                         ["--test-class", "se.haya.skk.testeditor.CandidateDisplayE2eTest"]))
+        self.assertEqual(suites["narrow-display"], ("test-display-emulator.py", ["--font-scale", "1.3"]))
+
     def test_report_dir_keeps_api_and_suite_records_together(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -37,6 +47,36 @@ class CiSuiteTest(unittest.TestCase):
             self.assertEqual((report / "api.txt").read_text(), "30\n")
             self.assertEqual((report / "fake.log").read_text(), "suite output\n")
             self.assertEqual(json.loads((report / "fake.json").read_text())["status"], "passed")
+
+    def test_selected_suites_run_in_normal_order(self):
+        available = [(name, f"{name}.py", []) for name in ("first", "skipped", "last")]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(runner, "suites", return_value=available),
+            patch.object(runner.signal, "signal"),
+            patch.object(runner.subprocess, "check_output", return_value="30\n"),
+            patch.object(runner, "run_suite", return_value=0) as run_suite,
+            patch.object(sys, "argv", ["test-ci-emulator.py", "--serial", "emulator-5554",
+                                       "--report-dir", directory, "--suite", "last", "--suite", "first"]),
+        ):
+            self.assertEqual(runner.main(), 0)
+        self.assertEqual([call.args[1] for call in run_suite.call_args_list], ["first", "last"])
+
+    def test_dictionary_notice_requires_the_current_save_failure(self):
+        saved_failure = "INSTRUMENTATION_STATUS: stack=java.lang.AssertionError: 辞書管理の保存後に設定画面へ戻りません\n"
+        unrelated_failure = "INSTRUMENTATION_STATUS: stack=java.lang.AssertionError: 辞書の内容が異なります\n"
+        for log, notice in ((saved_failure, True), (unrelated_failure, False), (None, False)):
+            with self.subTest(log=log), tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()) as output:
+                report = Path(directory)
+                (report / "saf-dictionary.instrumentation.txt").write_text(saved_failure)
+                command = "raise SystemExit(1)"
+                if log is not None:
+                    command = ("import os; from pathlib import Path; "
+                               f"Path(os.environ['SKK_CI_INSTRUMENTATION_LOG']).write_text({log!r}); " + command)
+                result = runner.run_suite(report, "saf-dictionary", [sys.executable, "-c", command], timeout=5)
+                self.assertEqual(result, 1)
+                self.assertEqual("/pull/20" in output.getvalue(), notice)
+                self.assertEqual("/issues/19" in output.getvalue(), notice)
 
     def test_sigterm_stops_active_suite_and_preserves_record(self):
         child = ("import os, time; from pathlib import Path; print('runner output'); "

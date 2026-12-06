@@ -48,6 +48,11 @@ class CustomizationRunnerTest(unittest.TestCase):
         backup = {"paths": {}}
         cases = (
             ("true", "RegistrationModalTest", None, 300),
+            ("false", RUNNER.SETTINGS_LAYOUT_TEST, None, 300),
+            ("false", RUNNER.CUSTOMIZATION_SETTINGS_UI_TEST, "keyboardOnlyCandidateLabelsSaveDiscardAndReset", 300),
+            ("false", RUNNER.CANDIDATE_DISPLAY_TEST, None, 300),
+            ("false", RUNNER.CUSTOMIZATION_E2E_TEST, None, 300),
+            ("false", RUNNER.LEGACY_SETTINGS_LAYOUT_TEST, None, 300),
             ("false", "TenKeyInputTest", None, 480),
             ("true", "TenKeyInputTest", None, 960),
             ("false", "TouchInputTest", None, 300),
@@ -55,9 +60,13 @@ class CustomizationRunnerTest(unittest.TestCase):
             ("true", "TenKeyInputTest", "cancellingHeldOutboundFlickLeavesTheEditorReadyForTheNextTap", 300),
         )
         for actions, test_class, method, timeout in cases:
-            qualified_class = f"se.haya.skk.testeditor.{test_class}"
+            isolated = test_class == RUNNER.CUSTOMIZATION_SETTINGS_UI_TEST
+            app_test = isolated or test_class in (RUNNER.SETTINGS_LAYOUT_TEST, RUNNER.LEGACY_SETTINGS_LAYOUT_TEST)
+            default_input_settings = test_class in (RUNNER.CANDIDATE_DISPLAY_TEST, RUNNER.CUSTOMIZATION_E2E_TEST)
+            qualified_class = test_class if test_class.startswith("se.haya.skk.") else f"se.haya.skk.testeditor.{test_class}"
             arguments = [str(SCRIPT), "--serial", "emulator-5558", "--test-class", qualified_class]
-            target = qualified_class
+            target = RUNNER.SETTINGS_LAYOUT_TEST if test_class == RUNNER.LEGACY_SETTINGS_LAYOUT_TEST else qualified_class
+            package = RUNNER.PACKAGE if app_test else "se.haya.skk.testeditor"
             if method:
                 arguments += ["--test-method", method]
                 target += f"#{method}"
@@ -66,10 +75,10 @@ class CustomizationRunnerTest(unittest.TestCase):
                     mock.patch.object(sys, "argv", arguments), \
                     mock.patch.object(RUNNER, "__file__", str(Path(directory) / "scripts" / SCRIPT.name)), \
                     mock.patch.object(RUNNER, "load_completion_parser"), \
-                    mock.patch.object(RUNNER.subprocess, "run", return_value=completed(stdout=fallback + "\n")), \
-                    mock.patch.object(RUNNER, "quiesce_ime"), \
+                    mock.patch.object(RUNNER.subprocess, "run", return_value=completed(stdout=fallback + "\n")) as adb, \
+                    mock.patch.object(RUNNER, "quiesce_ime") as quiesce, \
                     mock.patch.object(RUNNER, "capture_state", return_value=backup), \
-                    mock.patch.object(RUNNER, "reset_dictionary"), \
+                    mock.patch.object(RUNNER, "reset_dictionary") as reset, \
                     mock.patch.object(RUNNER, "run_instrumentation", side_effect=SystemExit(124)) as instrument, \
                     mock.patch.object(RUNNER, "restore_state") as restore, \
                     mock.patch.object(RUNNER, "restore_ime_state") as restore_ime, \
@@ -79,11 +88,23 @@ class CustomizationRunnerTest(unittest.TestCase):
                 self.assertEqual(124, error.exception.code)
                 instrument.assert_called_once_with(
                     "emulator-5558", target,
-                    "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
+                    f"{package}.test/androidx.test.runner.AndroidJUnitRunner",
                     timeout=timeout,
                 )
-                restore.assert_called_once_with(mock.ANY, mock.ANY, backup)
-                restore_ime.assert_called_once_with(mock.ANY, fallback, False)
+                commands = [tuple(call.args[0][3:]) for call in adb.call_args_list]
+                settings_removed = {command_path(command) for command in commands
+                                    if len(command) == 3 and command[:2] == ("shell", "-T") and " rm " in command[-1]}
+                self.assertEqual(set(RUNNER.INPUT_SETTINGS_PATHS) if default_input_settings else set(), settings_removed)
+                if isolated:
+                    quiesce.assert_not_called()
+                    reset.assert_not_called()
+                    restore.assert_not_called()
+                    restore_ime.assert_not_called()
+                    self.assertEqual(["app-debug.apk", "app-debug-androidTest.apk"],
+                                     [Path(command[-1]).name for command in commands])
+                else:
+                    restore.assert_called_once_with(mock.ANY, mock.ANY, backup)
+                    restore_ime.assert_called_once_with(mock.ANY, fallback, False)
 
     def test_method_filter_rejects_multiple_targets_before_adb(self):
         with mock.patch.object(sys, "argv", [str(SCRIPT), "--serial", "emulator-5558",

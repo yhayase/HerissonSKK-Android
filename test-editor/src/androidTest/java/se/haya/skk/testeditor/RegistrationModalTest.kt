@@ -18,7 +18,9 @@ import androidx.test.core.app.ActivityScenario
 import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.waitForStable
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -55,8 +57,14 @@ class RegistrationModalTest {
             val appText = text(fields.first)
             val otherBounds = bounds(fields.second)
             // 登録面の背後にある別入力欄の位置へ、実際のタッチを送ります。
-            assertTrue(device.click(otherBounds.centerX(), otherBounds.centerY()))
-            SystemClock.sleep(200)
+            automation.assertUiStateDuring(200, "背後へのタップで登録枠や入力先の状態が変化しました", action = {
+                assertTrue(device.click(otherBounds.centerX(), otherBounds.centerY()))
+            }) {
+                var correctFocus = false
+                instrumentation.runOnMainSync { correctFocus = fields.first.hasFocus() && !fields.second.hasFocus() }
+                correctFocus && selection(fields.first) == initialSelection &&
+                    selection(fields.second) == otherSelection && modal() != null
+            }
             instrumentation.runOnMainSync {
                 assertTrue("背後の入力欄へフォーカスが移りました", fields.first.hasFocus())
                 assertFalse("別入力欄がフォーカスされました", fields.second.hasFocus())
@@ -129,8 +137,9 @@ class RegistrationModalTest {
             // KeyEvent と OnBackInvoked が重なっても、一回の Back は一階層だけを閉じます。
             assertTrue(device.pressBack())
             await { modal() != null && id("registration_title")?.text?.toString() == outerTitle }
-            SystemClock.sleep(300)
-            assertTrue("Back 一回で外側の登録まで閉じました", modal() != null)
+            automation.assertUiStateDuring(300, "Back 一回で外側の登録まで閉じました") {
+                modal() != null && id("registration_title")?.text?.toString() == outerTitle
+            }
             assertEquals("外側の登録へ戻りません", outerTitle, requiredId("registration_title").text.toString())
             assertEquals("入れ子の取消がアプリ本文を変更しました", reading, text(fields.first))
             assertGeometry(before, fields.first)
@@ -289,25 +298,15 @@ class RegistrationModalTest {
             fields[0].setText("")
             fields[1].setText("入力先切替用")
             fields[1].setSelection(2)
-            showKeyboard(fields[0])
+            fields[0].requestFocus()
         }
-        var attempts = 1
-        var nextAttempt = SystemClock.uptimeMillis() + 750
-        await {
-            val visible = backspace() != null
-            if (!visible && attempts < 6 && SystemClock.uptimeMillis() >= nextAttempt) {
-                // 回転後の接続準備が遅れた場合だけ、同じ入力欄への表示要求を再送します。
-                scenario.onActivity { activity ->
-                    val decor = activity.window.decorView
-                    if (decor.isAttachedToWindow && decor.hasWindowFocus()) {
-                        showKeyboard(result.first)
-                        attempts++
-                    }
-                }
-                nextAttempt = SystemClock.uptimeMillis() + 750
-            }
-            visible
-        }
+        val editor = result.first
+        assertTrue("文字キー表示前に入力欄が接続されません", awaitEditorState(editor, UI_TIMEOUT_MS) {
+            editor.hasWindowFocus() && editor.hasFocus() &&
+                editor.context.getSystemService(InputMethodManager::class.java).isActive(editor)
+        })
+        scenario.onActivity { showKeyboard(editor) }
+        await { backspace() != null }
         return result
     }
 
@@ -331,21 +330,18 @@ class RegistrationModalTest {
     }
 
     private fun stableGeometry(editor: EditText): Geometry {
-        var last: Geometry? = null
-        var frames = 0
-        await {
-            val next = geometry(editor)
-            if (next != null && next.backspace.bottom <= device.displayHeight && next == last) frames++
-            else { last = next; frames = 0 }
-            frames >= 5
-        }
-        return requireNotNull(last)
+        await { geometry(editor)?.backspace?.bottom?.let { it <= device.displayHeight } == true }
+        val key = device.findObject(By.pkg(IME).desc("⌫")) ?: device.findObject(By.pkg(IME).text("⌫"))
+        requireNotNull(key) { "表示が安定するのを待つ文字キーがありません" }
+        val settled = key.waitForStable(stableTimeoutMs = UI_TIMEOUT_MS, stableIntervalMs = 250,
+            requireStableScreenshot = false)
+        assertFalse("文字キーの表示が安定しません", settled.isTimeout)
+        return requireNotNull(geometry(editor))
     }
 
     private fun assertGeometry(before: Geometry, editor: EditText) {
-        repeat(5) {
-            assertEquals("登録の表示でキーボードまたは入力欄が移動しました", before, geometry(editor))
-            SystemClock.sleep(50)
+        automation.assertUiStateDuring(250, "登録の表示でキーボードまたは入力欄が移動しました") {
+            before == geometry(editor)
         }
     }
 
@@ -533,12 +529,7 @@ class RegistrationModalTest {
     }
 
     private fun await(condition: () -> Boolean) {
-        val deadline = SystemClock.uptimeMillis() + 20_000
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (condition()) return
-            SystemClock.sleep(50)
-        }
-        if (!condition()) {
+        if (!device.waitForUiState(UI_TIMEOUT_MS, condition)) {
             captureFailure()
             throw AssertionError("単語登録モーダルが期待状態に到達しませんでした")
         }
@@ -563,6 +554,7 @@ class RegistrationModalTest {
     }
 
     companion object {
+        private const val UI_TIMEOUT_MS = 20_000L
         private const val IME = "se.haya.skk"
         private const val MODAL = "単語登録モーダル"
         // モード切替にも使う q や「あ」は避け、本文を変えるキーを選びます。

@@ -1,16 +1,34 @@
 package se.haya.skk
 
+import android.graphics.Point
+import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
+import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.core.app.ActivityScenario
+import androidx.test.espresso.Espresso.onIdle
+import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.IdlingRegistry
+import androidx.test.espresso.UiController
+import androidx.test.espresso.ViewAction
+import androidx.test.espresso.action.ViewActions.click
+import androidx.test.espresso.assertion.ViewAssertions.matches
+import androidx.test.espresso.idling.CountingIdlingResource
+import androidx.test.espresso.matcher.RootMatchers.isDialog
+import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
+import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
+import androidx.test.espresso.matcher.ViewMatchers.withId
+import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.uiautomator.By
-import androidx.test.uiautomator.UiDevice
-import androidx.test.uiautomator.Until
+import androidx.test.runner.lifecycle.ActivityLifecycleCallback
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
@@ -29,15 +47,16 @@ class DictionarySettingsUiTest {
     @Test fun multirowDragKeepsPreferenceAdapterAndDraftOrderInSync() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        val device = UiDevice.getInstance(instrumentation)
         val database = "dictionary-ui-multirow-${UUID.randomUUID()}.db"
         val repository = SQLiteDictionaryRepository(context, database)
         val executor = Executors.newSingleThreadExecutor()
         val handler = Handler(Looper.getMainLooper())
+        val work = CountingIdlingResource("辞書管理の処理")
+        IdlingRegistry.getInstance().register(work)
         val manager = DictionaryManager(
             repository,
-            executor,
-            java.util.concurrent.Executor { handler.post(it) },
+            work.track(executor),
+            work.track(Executor { check(handler.post(it)) }),
             ownedExecutor = executor,
         )
         var scenario: ActivityScenario<DictionarySettingsActivity>? = null
@@ -51,41 +70,33 @@ class DictionarySettingsUiTest {
                 .map { it.id }
             assertEquals(3, original.size)
             val names = mapOf("first" to "試験辞書A", "second" to "試験辞書B", "third" to "試験辞書C")
-            val loaded = CountDownLatch(1)
-            manager.loadAsync { assertTrue(it is DictionaryManagerStatus.Ready); loaded.countDown() }
-            assertTrue(loaded.await(15, TimeUnit.SECONDS))
+            manager.loadAsync()
+            onIdle()
+            assertTrue(manager.status is DictionaryManagerStatus.Ready)
             DictionarySettingsActivity.managerFactoryForTest = { manager }
             scenario = ActivityScenario.launch(DictionarySettingsActivity::class.java)
             val active = scenario
 
-            fun control(id: String) = requireNotNull(device.wait(Until.findObject(
-                By.desc("${names.getValue(id)}の優先順位を変更"),
-            ), 5000))
-            fun awaitVisibleAndDraftOrder(expected: List<String>) {
-                val deadline = SystemClock.uptimeMillis() + 5000
-                var visible = emptyList<String>()
-                var draft = emptyList<String>()
-                do {
-                    active.onActivity { activity ->
-                        visible = activity.visibleSources().map { it.id }
-                        val field = DictionarySettingsActivity::class.java.getDeclaredField("draft").apply {
-                            isAccessible = true
-                        }
-                        draft = (field.get(activity) as DictionarySettingsDraft).sources
-                            .filter { it.kind == DictionarySourceKind.SYSTEM }
-                            .sortedBy { it.order }
-                            .map { it.id }
+            fun handle(id: String) = "${names.getValue(id)}の優先順位を変更"
+            fun assertVisibleAndDraftOrder(expected: List<String>) {
+                onIdle()
+                active.onActivity { activity ->
+                    assertEquals("画面用の並び順", expected, activity.visibleSources().map { it.id })
+                    val field = DictionarySettingsActivity::class.java.getDeclaredField("draft").apply {
+                        isAccessible = true
                     }
-                    if (visible == expected && draft == expected) break
-                    SystemClock.sleep(50)
-                } while (SystemClock.uptimeMillis() < deadline)
-                assertEquals("画面用の並び順", expected, visible)
-                assertEquals("保存前の下書きの並び順", expected, draft)
-                device.waitForIdle()
+                    val draft = field.get(activity) as DictionarySettingsDraft
+                    assertEquals(
+                        "保存前の下書きの並び順",
+                        expected,
+                        draft.sources.filter { it.kind == DictionarySourceKind.SYSTEM }
+                            .sortedBy { it.order }.map { it.id },
+                    )
+                }
                 assertEquals(
                     "Preference 行の表示順",
                     expected,
-                    expected.sortedBy { control(it).visibleCenter.y },
+                    expected.map { it to center(handle(it)).y }.sortedBy { it.second }.map { it.first },
                 )
             }
 
@@ -98,22 +109,23 @@ class DictionarySettingsUiTest {
                 )
             }
 
-            awaitVisibleAndDraftOrder(original)
-            val first = control(original[0]).visibleCenter
-            val second = control(original[1]).visibleCenter
-            val third = control(original[2]).visibleCenter
+            assertVisibleAndDraftOrder(original)
+            val first = center(handle(original[0]))
+            val second = center(handle(original[1]))
+            val third = center(handle(original[2]))
             // 指を離す前に最終行の移動判定を越えるよう、実際の行間隔から終点を決めます。
-            assertTrue(device.drag(first.x, first.y, third.x, third.y + (third.y - second.y) / 2, 40))
-            awaitVisibleAndDraftOrder(listOf(original[1], original[2], original[0]))
+            drag(active, handle(original[0]), first, Point(third.x, third.y + (third.y - second.y) / 2))
+            assertVisibleAndDraftOrder(listOf(original[1], original[2], original[0]))
             assertUnchangedRepositoryOrder()
 
-            val bottom = control(original[0]).visibleCenter
-            val middle = control(original[2]).visibleCenter
-            val top = control(original[1]).visibleCenter
-            assertTrue(device.drag(bottom.x, bottom.y, top.x, top.y - (middle.y - top.y) / 2, 40))
-            awaitVisibleAndDraftOrder(original)
+            val bottom = center(handle(original[0]))
+            val middle = center(handle(original[2]))
+            val top = center(handle(original[1]))
+            drag(active, handle(original[0]), bottom, Point(top.x, top.y - (middle.y - top.y) / 2))
+            assertVisibleAndDraftOrder(original)
             assertUnchangedRepositoryOrder()
         } finally {
+            IdlingRegistry.getInstance().unregister(work)
             scenario?.close()
             DictionarySettingsActivity.managerFactoryForTest = null
             manager.close()
@@ -124,80 +136,139 @@ class DictionarySettingsUiTest {
     @Test fun dragRotationAccessibleMoveDeleteAndAddKeepDraftContract() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        val device = UiDevice.getInstance(instrumentation)
         val database = "dictionary-ui-${UUID.randomUUID()}.db"
         val repository = SQLiteDictionaryRepository(context, database)
         val executor = Executors.newSingleThreadExecutor()
         val handler = Handler(Looper.getMainLooper())
-        val manager = DictionaryManager(repository, executor, java.util.concurrent.Executor { handler.post(it) }, ownedExecutor = executor)
+        val work = CountingIdlingResource("辞書管理の処理")
+        IdlingRegistry.getInstance().register(work)
+        val manager = DictionaryManager(
+            repository,
+            work.track(executor),
+            work.track(Executor { check(handler.post(it)) }),
+            ownedExecutor = executor,
+        )
         var scenario: ActivityScenario<DictionarySettingsActivity>? = null
         try {
             repository.importSystem("first", "試験辞書A", SkkDictionaryCodec.parseText("かな /甲/\n"))
             repository.importSystem("second", "試験辞書B", SkkDictionaryCodec.parseText("かな /乙/\n"))
             val original = repository.listSources().filter { it.kind == DictionarySourceKind.SYSTEM }.map { it.id }
-            val loaded = CountDownLatch(1)
-            manager.loadAsync { assertTrue(it is DictionaryManagerStatus.Ready); loaded.countDown() }
-            assertTrue(loaded.await(15, TimeUnit.SECONDS))
+            manager.loadAsync()
+            onIdle()
+            assertTrue(manager.status is DictionaryManagerStatus.Ready)
             DictionarySettingsActivity.managerFactoryForTest = { manager }
             scenario = ActivityScenario.launch(DictionarySettingsActivity::class.java)
             val active = scenario
-            fun awaitOrder(order: List<String>) {
-                val deadline = SystemClock.uptimeMillis() + 5000
-                var actual = emptyList<String>()
-                do {
-                    active.onActivity { actual = it.visibleSources().map { source -> source.id } }
-                    if (actual == order) return
-                    SystemClock.sleep(50)
-                } while (SystemClock.uptimeMillis() < deadline)
-                assertEquals(order, actual)
+            fun assertOrder(expected: List<String>) {
+                onIdle()
+                active.onActivity { activity ->
+                    assertEquals(expected, activity.visibleSources().map { it.id })
+                }
             }
-            fun control(description: String) = requireNotNull(device.wait(Until.findObject(By.desc(description)), 5000))
-            fun text(value: String) = requireNotNull(device.wait(Until.findObject(By.text(value)), 5000))
-            awaitOrder(original)
+
+            assertOrder(original)
             val topName = if (original.first() == "first") "試験辞書A" else "試験辞書B"
             val bottomName = if (original.last() == "first") "試験辞書A" else "試験辞書B"
-            val top = control("${topName}の優先順位を変更").visibleCenter
-            val bottom = control("${bottomName}の優先順位を変更").visibleCenter
-            assertTrue(device.drag(top.x, top.y, bottom.x, bottom.y + 12, 30))
-            awaitOrder(original.reversed())
+            val topHandle = "${topName}の優先順位を変更"
+            val bottomHandle = "${bottomName}の優先順位を変更"
+            val top = center(topHandle)
+            val bottom = center(bottomHandle)
+            // ACTION_MOVE で下段の移動判定を越えてから指を離します。
+            drag(active, topHandle, top, Point(bottom.x, bottom.y + (bottom.y - top.y) / 2))
+            assertOrder(original.reversed())
             assertEquals(original, repository.listSources().filter { it.kind == DictionarySourceKind.SYSTEM }.map { it.id })
             active.recreate()
-            awaitOrder(original.reversed())
-            // ACTION_CLICKを使い、タッチドラッグ以外の並べ替え経路も検査します。
-            active.onActivity { activity ->
-                fun click(view: android.view.View): Boolean {
-                    if (view.contentDescription == "${bottomName}の優先順位を変更") return view.performClick()
-                    if (view is android.view.ViewGroup) for (i in 0 until view.childCount) if (click(view.getChildAt(i))) return true
-                    return false
+            assertOrder(original.reversed())
+
+            // ACTION_CLICK を送り、タッチドラッグ以外の並べ替え経路も検査します。
+            onView(withContentDescription(bottomHandle)).perform(object : ViewAction {
+                override fun getConstraints() = isDisplayed()
+                override fun getDescription() = "優先順位ハンドルのアクセシビリティ操作"
+                override fun perform(uiController: UiController, view: View) {
+                    assertTrue(view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null))
                 }
-                assertTrue(click(activity.window.decorView))
+            })
+            // Activity からフォーカスが移る前でも、操作対象をアプリ内のダイアログに限定します。
+            onView(withText("下へ移動")).inRoot(isDialog()).perform(click())
+            assertOrder(original)
+            assertTrue("移動メニューの結果が表示順に反映されません", center(topHandle).y < center(bottomHandle).y)
+            val screenshot = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
+            try {
+                File(context.getExternalFilesDir(null), "dictionary-settings-ui.png").outputStream().use {
+                    assertTrue(screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+                }
+            } finally {
+                screenshot.recycle()
             }
-            text("下へ移動").click()
-            awaitOrder(original)
-            device.waitForIdle()
-            assertTrue("移動メニューの結果が表示順に反映されません",
-                control("${topName}の優先順位を変更").visibleCenter.y <
-                    control("${bottomName}の優先順位を変更").visibleCenter.y)
-            assertTrue(device.takeScreenshot(java.io.File(context.getExternalFilesDir(null), "dictionary-settings-ui.png")))
-            control("${topName}を削除").click()
-            requireNotNull(device.wait(Until.findObject(By.res("android:id/button2")), 5000)).click()
-            awaitOrder(original)
-            control("辞書を追加").click()
-            text("SKK-JISYO.L")
-            requireNotNull(device.wait(Until.findObject(By.res("android:id/button2")), 5000)).click()
-            control("${topName}を削除").click()
-            text("追加辞書の削除")
-            requireNotNull(device.wait(Until.findObject(By.res("android:id/button1")), 5000)).click()
-            awaitOrder(original.drop(1))
+            onView(withContentDescription("${topName}を削除")).perform(click())
+            onView(withId(android.R.id.button2)).inRoot(isDialog()).perform(click())
+            assertOrder(original)
+            onView(withContentDescription("辞書を追加")).perform(click())
+            onView(withText("SKK-JISYO.L")).inRoot(isDialog()).check(matches(isDisplayed()))
+            onView(withId(android.R.id.button2)).inRoot(isDialog()).perform(click())
+            onView(withContentDescription("${topName}を削除")).perform(click())
+            onView(withText("追加辞書の削除")).inRoot(isDialog()).check(matches(isDisplayed()))
+            onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
+            assertOrder(original.drop(1))
             assertEquals(original, repository.listSources().filter { it.kind == DictionarySourceKind.SYSTEM }.map { it.id })
-            text("保存").click()
-            assertTrue(device.wait(Until.gone(By.text("辞書の管理")), 5000))
+            val closed = CountDownLatch(1)
+            val lifecycle = ActivityLifecycleMonitorRegistry.getInstance()
+            lateinit var saveLifecycleCallback: ActivityLifecycleCallback
+            active.onActivity { activity ->
+                saveLifecycleCallback = ActivityLifecycleCallback { changed, stage ->
+                    if (changed === activity && stage == Stage.DESTROYED) closed.countDown()
+                }
+                lifecycle.addLifecycleCallback(saveLifecycleCallback)
+            }
+            try {
+                onView(withId(R.id.settings_save)).check(matches(withText("保存"))).perform(click())
+                assertTrue("保存後に辞書管理画面が閉じません", closed.await(15, TimeUnit.SECONDS))
+            } finally {
+                instrumentation.runOnMainSync { lifecycle.removeLifecycleCallback(saveLifecycleCallback) }
+            }
             assertEquals(original.drop(1), repository.listSources().filter { it.kind == DictionarySourceKind.SYSTEM }.map { it.id })
         } finally {
+            IdlingRegistry.getInstance().unregister(work)
             scenario?.close()
             DictionarySettingsActivity.managerFactoryForTest = null
             manager.close()
             context.deleteDatabase(database)
+        }
+    }
+
+    private fun center(description: String): Point {
+        lateinit var center: Point
+        onView(withContentDescription(description)).check { view, error ->
+            error?.let { throw it }
+            val visibleBounds = Rect()
+            assertTrue("優先順位ハンドルが表示されていません: $description", view.getLocalVisibleRect(visibleBounds))
+            val screen = IntArray(2).also(view::getLocationOnScreen)
+            visibleBounds.offset(screen[0], screen[1])
+            center = Point(visibleBounds.centerX(), visibleBounds.centerY())
+        }
+        return center
+    }
+
+    private fun drag(
+        scenario: ActivityScenario<DictionarySettingsActivity>,
+        description: String,
+        start: Point,
+        end: Point,
+    ) {
+        lateinit var fragment: DictionarySettingsFragment
+        lateinit var before: androidx.preference.PreferenceScreen
+        scenario.onActivity { activity ->
+            fragment = activity.supportFragmentManager.findFragmentById(R.id.settings_content) as DictionarySettingsFragment
+            before = requireNotNull(fragment.preferenceScreen)
+        }
+        onView(withContentDescription(description)).perform(swipeOnce(
+            "優先順位ハンドルをドラッグします",
+            { floatArrayOf(start.x.toFloat(), start.y.toFloat()) },
+            { floatArrayOf(end.x.toFloat(), end.y.toFloat()) },
+        ))
+        // ドラッグの終了アニメーション後に Preference が再構築されます。
+        awaitSettingsDraw(withId(R.id.settings_content), "ドラッグ後の辞書行の再構築") {
+            fragment.preferenceScreen !== before
         }
     }
 }

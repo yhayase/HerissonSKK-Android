@@ -9,6 +9,8 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
 import android.webkit.WebView
+import android.webkit.WebChromeClient
+import android.webkit.ConsoleMessage
 import android.webkit.WebViewClient
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -16,6 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class WebInputTestActivity : Activity() {
     lateinit var webView: WebView
         private set
+    var onHostChanged: (() -> Unit)? = null
     var pageLoaded = false
         private set
     var connectionSerial = 0
@@ -35,6 +38,7 @@ class WebInputTestActivity : Activity() {
                 connectionSerial++
                 connectionSelectionStart = outAttrs.initialSelStart
                 connectionSelectionEnd = outAttrs.initialSelEnd
+                onHostChanged?.invoke()
                 val serial = connectionSerial
                 return object : InputConnectionWrapper(connection, false) {
                     override fun requestCursorUpdates(cursorUpdateMode: Int): Boolean {
@@ -56,6 +60,14 @@ class WebInputTestActivity : Activity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView, url: String) {
                     pageLoaded = true
+                    onHostChanged?.invoke()
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+                    if (message.message() != "skk-editor-changed") return super.onConsoleMessage(message)
+                    onHostChanged?.invoke()
+                    return true
                 }
             }
             isFocusableInTouchMode = true
@@ -70,6 +82,7 @@ class WebInputTestActivity : Activity() {
         if (cursorUpdateMode != 0) {
             // SKK がこの接続の開始処理を終え、座標監視を要求したことを記録します。
             monitoredConnection.updateAndGet { previous -> maxOf(previous, serial) }
+            webView.post { onHostChanged?.invoke() }
         }
     }
 
@@ -89,6 +102,12 @@ class WebInputTestActivity : Activity() {
               <div id="contenteditable" contenteditable="true" aria-label="contenteditable"></div>
             </form>
             <script>
+              function notifyHost() { console.debug('skk-editor-changed'); }
+              ['selectionchange','select','input','focusin','click'].forEach(function(name) {
+                document.addEventListener(name, function() { Promise.resolve().then(notifyHost); }, true);
+              });
+              new MutationObserver(notifyHost).observe(document.getElementById('form'),
+                  {subtree:true, childList:true, characterData:true});
               window.submits=0;
               window.skkClicks=0;
               window.skkLastClick='';

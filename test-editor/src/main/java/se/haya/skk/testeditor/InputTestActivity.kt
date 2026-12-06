@@ -1,10 +1,11 @@
 package se.haya.skk.testeditor
 
 import android.app.Activity
+import android.graphics.Rect
 import android.os.Bundle
 import android.text.InputType
-import android.view.MotionEvent
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
@@ -24,17 +25,28 @@ class InputTestActivity : Activity() {
         val imeConnectionReady: Boolean
     }
 
+    /** フォーカスと入力接続の変化を試験へ通知します。 */
+    interface EditorConnectionEvents {
+        var onEditorConnectionChanged: (() -> Unit)?
+    }
+
     val receivedTouchDowns = mutableListOf<Pair<Float, Float>>()
+    var onTouchDown: ((Float, Float) -> Unit)? = null
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) receivedTouchDowns.add(event.rawX to event.rawY)
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            receivedTouchDowns.add(event.rawX to event.rawY)
+            onTouchDown?.invoke(event.rawX, event.rawY)
+        }
         return super.dispatchTouchEvent(event)
     }
 
     var editorActionCount = 0
         private set
     val receivedKeys = mutableListOf<KeyEvent>()
+    var onKeyReceived: ((KeyEvent) -> Unit)? = null
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         receivedKeys.add(KeyEvent(event))
+        onKeyReceived?.invoke(event)
         return super.dispatchKeyEvent(event)
     }
 
@@ -47,20 +59,33 @@ class InputTestActivity : Activity() {
         val result = TextView(this).apply { text = getString(R.string.test_action_count, 0) }
         layout.addView(result)
         fun editor(label: Int, type: Int, options: Int = EditorInfo.IME_ACTION_NONE, initial: Boolean = false) {
-            layout.addView(object : EditText(this), ImeConnectionProbe {
+            layout.addView(object : EditText(this), ImeConnectionProbe, EditorConnectionEvents {
                 private val connectionSerial = AtomicInteger()
                 private val monitoredSerial = AtomicInteger()
                 override val imeConnectionReady: Boolean
                     get() = connectionSerial.get().let { it > 0 && monitoredSerial.get() == it }
+                override var onEditorConnectionChanged: (() -> Unit)? = null
+
+                override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+                    super.onFocusChanged(focused, direction, previouslyFocusedRect)
+                    onEditorConnectionChanged?.invoke()
+                }
+
+                override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                    super.onWindowFocusChanged(hasWindowFocus)
+                    onEditorConnectionChanged?.invoke()
+                }
 
                 override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
                     val base = super.onCreateInputConnection(outAttrs) ?: return null
                     val mode = if (initial) intent.getStringExtra(EXTRA_CONNECTION_MODE) else null
                     val serial = connectionSerial.incrementAndGet()
+                    onEditorConnectionChanged?.invoke()
                     return object : InputConnectionWrapper(base, false) {
                         override fun requestCursorUpdates(cursorUpdateMode: Int): Boolean {
                             if (cursorUpdateMode != 0 && connectionSerial.get() == serial) {
                                 monitoredSerial.set(serial)
+                                onEditorConnectionChanged?.invoke()
                             }
                             return if (mode == "no_anchor") false else super.requestCursorUpdates(cursorUpdateMode)
                         }
@@ -69,6 +94,7 @@ class InputTestActivity : Activity() {
                         override fun requestCursorUpdates(cursorUpdateMode: Int, cursorUpdateFilter: Int): Boolean {
                             if (cursorUpdateMode != 0 && connectionSerial.get() == serial) {
                                 monitoredSerial.set(serial)
+                                onEditorConnectionChanged?.invoke()
                             }
                             return if (mode == "no_anchor") false else super.requestCursorUpdates(cursorUpdateMode, cursorUpdateFilter)
                         }
@@ -76,6 +102,7 @@ class InputTestActivity : Activity() {
                         override fun closeConnection() {
                             monitoredSerial.compareAndSet(serial, 0)
                             super.closeConnection()
+                            onEditorConnectionChanged?.invoke()
                         }
 
                         override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText? =

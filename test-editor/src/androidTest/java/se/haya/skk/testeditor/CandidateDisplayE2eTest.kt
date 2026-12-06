@@ -3,6 +3,7 @@ package se.haya.skk.testeditor
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.UiAutomation
 import android.graphics.Rect
+import android.annotation.TargetApi
 import android.os.Build
 import android.os.SystemClock
 import android.view.InputDevice
@@ -11,7 +12,6 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
-import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.BaseInputConnection
@@ -21,21 +21,26 @@ import android.widget.ScrollView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.Condition
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.waitForStable
+import androidx.test.uiautomator.Until
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiScrollable
 import androidx.test.uiautomator.UiSelector
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Test
 import org.junit.runner.RunWith
-
-private typealias SettingsAction = (String, (AccessibilityNodeInfo) -> AccessibilityNodeInfo?) -> Unit
 
 /** 狭い画面と大きい文字で、候補領域の寸法と全文表示のキー配送を確認します。 */
 @RunWith(AndroidJUnit4::class)
 class CandidateDisplayE2eTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val device = UiDevice.getInstance(instrumentation)
     private val automation: UiAutomation = instrumentation.uiAutomation.apply {
         serviceInfo = serviceInfo.apply {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
@@ -44,7 +49,6 @@ class CandidateDisplayE2eTest {
     }
 
     @Test fun physicalPopupReservesNoBottomSpaceAndTapCommitsOnce() {
-        configurePhysicalCandidateDefaults()
         ActivityScenario.launch<InputTestActivity>(
             android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
                 .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true),
@@ -57,11 +61,8 @@ class CandidateDisplayE2eTest {
                 checkNotNull(editor.rootWindowInsets) { "入力先の表示領域を取得できません" }
                     .getInsets(WindowInsets.Type.ime() or WindowInsets.Type.navigationBars()).bottom
             } else 0
-            scenario.onActivity {
-                editor.requestFocus()
-                viewport = descendants(it.window.decorView).filterIsInstance<ScrollView>().first()
-            }
-            awaitImeReady(editor)
+            scenario.onActivity { viewport = descendants(it.window.decorView).filterIsInstance<ScrollView>().first() }
+            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
             instrumentation.runOnMainSync {
                 initialHeight = viewport.height
                 initialBottomInset = bottomInset()
@@ -70,7 +71,7 @@ class CandidateDisplayE2eTest {
             type("Tesuto   ")
             val tile = awaitCandidate("a: 候補")
             val selected = Regex("a: (候補[0-9]+)").find(tile.contentDescription.toString())!!.groupValues[1]
-            awaitCondition("候補一覧と入力先が一致しません") { editorText(editor) == selected }
+            awaitEditorText(editor, selected, UI_TIMEOUT_MS)
             assertCandidateBounds()
             instrumentation.runOnMainSync {
                 assertEquals("ポップアップで入力先が縮みました", initialHeight, viewport.height)
@@ -82,52 +83,69 @@ class CandidateDisplayE2eTest {
                     it.contentDescription?.toString() in listOf("10キーへ切替", "QWERTYへ切替") })
             assertTrue(editorHasFocus(editor))
             assertFalse(hasViewId("candidate_full_detail"))
-            UiDevice.getInstance(instrumentation).waitForIdle()
             val bounds = Rect().also(awaitCandidate("a: $selected")::getBoundsInScreen)
-            UiDevice.getInstance(instrumentation).click(bounds.centerX(), bounds.centerY())
-            awaitCondition("タップで候補を確定できません") {
-                editorText(editor) == selected && !hasViewId("candidate_status_container")
+            val commitAndContinue = {
+                awaitCommittedCandidate(editor, selected) { check(device.click(bounds.centerX(), bounds.centerY())) }
+                awaitEditorText(editor, selected + "x", UI_TIMEOUT_MS) { type("x") }
+                assertTrue(editorHasFocus(editor))
             }
-            type("x")
-            awaitCondition("確定後の文字が同じ入力欄へ届きません") { editorText(editor) == selected + "x" }
-            assertTrue(editorHasFocus(editor))
             if (Build.VERSION.SDK_INT in 30..32) {
-                awaitCondition("候補とモードが消えた後も IME の表示状態が残っています") {
-                    var imeVisible = true
-                    instrumentation.runOnMainSync {
-                        imeVisible = editor.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) ?: true
-                    }
-                    !imeVisible
-                }
+                awaitHiddenImeInset(editor, commitAndContinue)
                 instrumentation.runOnMainSync {
                     assertEquals("候補窓を閉じたときに後続の未確定文字が確定されました",
                         selected.length, BaseInputConnection.getComposingSpanStart(editor.text))
                 }
-                UiDevice.getInstance(instrumentation).pressBack()
-                awaitCondition("物理候補がないときに戻る操作が入力先へ届きません") { !editorHasFocus(editor) }
+                assertTrue("物理候補がないときに戻る操作が入力先へ届きません",
+                    awaitEditorState(editor, UI_TIMEOUT_MS, action = { key(KeyEvent.KEYCODE_BACK) }) {
+                        !editor.hasFocus() || !editor.hasWindowFocus()
+                    })
+            } else {
+                commitAndContinue()
             }
         }
     }
 
+    @TargetApi(30)
+    private fun awaitHiddenImeInset(editor: EditText, action: () -> Unit) {
+        val hidden = CountDownLatch(1)
+        var actionFinished = false
+        fun observe() {
+            if (actionFinished && editor.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == false) hidden.countDown()
+        }
+        try {
+            instrumentation.runOnMainSync {
+                editor.setOnApplyWindowInsetsListener { view, insets ->
+                    view.post(::observe)
+                    view.onApplyWindowInsets(insets)
+                }
+            }
+            action()
+            instrumentation.runOnMainSync {
+                actionFinished = true
+                observe()
+            }
+            assertTrue("候補とモードが消えた後も IME の表示状態が残っています", hidden.await(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+        } finally {
+            instrumentation.runOnMainSync { editor.setOnApplyWindowInsetsListener(null) }
+        }
+    }
+
     @Test fun physicalCandidateLongPressShowsAnnotationWithoutCommittingOrStealingFocus() {
-        configurePhysicalCandidateDefaults()
         ActivityScenario.launch<InputTestActivity>(
             android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
                 .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true),
         ).use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
             val password = scenario.editorStartingWith("パスワード")
-            scenario.onActivity { editor.requestFocus() }
-            awaitImeReady(editor)
+            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             type("Tesuto   ")
-            UiDevice.getInstance(instrumentation).waitForIdle()
             val tile = awaitCandidate("a: 候補")
             val selected = Regex("a: (候補[0-9]+)")
                 .find(tile.contentDescription.toString())!!.groupValues[1]
             assertTrue(tile.contentDescription.toString().contains("注釈:"))
             val box = Rect().also(tile::getBoundsInScreen)
-            UiDevice.getInstance(instrumentation).swipe(box.centerX(), box.centerY(),
+            device.swipe(box.centerX(), box.centerY(),
                 box.centerX(), box.centerY(), 140)
             awaitViewId("candidate_detail_close")
             assertEquals(selected, editorText(editor))
@@ -156,28 +174,24 @@ class CandidateDisplayE2eTest {
     }
 
     @Test fun menuPageShowsFirstAndLastLabelsWithoutScrolling() {
-        configurePhysicalCandidateDefaults()
         val fixtureWords = (1..10).map { "候補$it" }.toSet()
         ActivityScenario.launch<InputTestActivity>(
             android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
                 .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true),
         ).use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
-            scenario.onActivity { editor.requestFocus() }
-            awaitImeReady(editor)
+            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("Tesuto ")
-            awaitCondition("最初のインライン候補が入力先へ表示されません") {
-                editorText(editor) in fixtureWords
-            }
+            check(awaitEditorState(editor, UI_TIMEOUT_MS, action = { type("Tesuto ") }) {
+                editor.text.toString() in fixtureWords
+            }) { "最初のインライン候補が入力先へ表示されません" }
             val firstInline = editorText(editor)
             assertFalse("インライン候補を物理候補一覧へ表示しました",
                 hasViewId("candidate_status_container"))
-            key(KeyEvent.KEYCODE_SPACE)
-            awaitCondition("次のインライン候補へ進みません") {
-                val displayed = editorText(editor)
+            check(awaitEditorState(editor, UI_TIMEOUT_MS, action = { key(KeyEvent.KEYCODE_SPACE) }) {
+                val displayed = editor.text.toString()
                 displayed in fixtureWords && displayed != firstInline
-            }
+            }) { "次のインライン候補へ進みません" }
             val secondInline = editorText(editor)
             assertFalse("2番目のインライン候補を物理候補一覧へ表示しました",
                 hasViewId("candidate_status_container"))
@@ -225,29 +239,21 @@ class CandidateDisplayE2eTest {
                     if (registered) return@awaitCondition true
                     val current = readMenuPage(roots)
                     observedPage = current
-                    if (current == null || !current.hasFullyVisibleRows() || current.rows.first().word == lastHead) {
+                    if (current == null || current.rows.isEmpty() || current.rows.first().word == lastHead) {
                         return@awaitCondition false
                     }
                     page = current
                     true
                 }
                 if (registered) break
+                page = stableMenuPage()
             }
             assertTrue("末尾ページの次が登録になりません", registered)
             assertEquals("インラインで表示した2候補を除く8候補が一覧にそろいません",
                 fixtureWords - setOf(firstInline, secondInline), seen)
             key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON)
             awaitMenuPage("登録を中止しても元の候補ページへ戻りません") { it.rows.first().word == lastHead }
-            type("a")
-            awaitCondition("ラベルでページ先頭候補を確定できません") {
-                var committed = false
-                instrumentation.runOnMainSync {
-                    committed = editor.text.toString() == lastHead &&
-                        BaseInputConnection.getComposingSpanStart(editor.text) < 0 &&
-                        BaseInputConnection.getComposingSpanEnd(editor.text) < 0
-                }
-                committed && !hasViewId("candidate_status_container")
-            }
+            awaitCommittedCandidate(editor, lastHead) { type("a") }
         }
     }
 
@@ -297,43 +303,35 @@ class CandidateDisplayE2eTest {
     private fun awaitMenuPage(message: String, matches: (MenuPage) -> Boolean = { true }): MenuPage {
         var observedPage: MenuPage? = null
         awaitCondition({ "$message（候補一覧 $observedPage）" }) {
-            val current = readMenuPage(automation.windows.mapNotNull { it.root })
-            observedPage = current
-            current != null && current.hasFullyVisibleRows() && matches(current)
+            observedPage = readMenuPage(automation.windows.mapNotNull { it.root })
+            observedPage?.let { it.rows.isNotEmpty() && matches(it) } == true
         }
-        return checkNotNull(observedPage)
+        return stableMenuPage().also { assertTrue(message, matches(it)) }
     }
 
-    @Test fun keyboardOnlyCustomizationNavigationSaveDiscardAndReset() {
-        enableStatusDisplay()
-        openCandidateSettings(::focusAndPressEnter)
+    private fun stableMenuPage(): MenuPage {
+        val container = device.wait(Until.findObject(By.res(SKK_PACKAGE, "candidate_status_container")), UI_TIMEOUT_MS)
+            ?: error("候補一覧がありません")
+        val layout = container.waitForStable(UI_TIMEOUT_MS, requireStableScreenshot = false)
+        check(!layout.isTimeout) { "候補一覧の配置が安定しません" }
+        val page = checkNotNull(readMenuPage(automation.windows.mapNotNull { it.root })) { "候補一覧が閉じました" }
+        val scale = instrumentation.targetContext.resources.configuration.fontScale
+        assertTrue("全候補が表示領域内に収まりません: ${device.displayWidth}×${device.displayHeight}, 文字倍率=$scale, $page",
+            page.hasFullyVisibleRows())
+        return page
+    }
 
-        // 既存の有効なカスタム割当てが候補ラベルと競合しないよう、退避済み設定から
-        // 試験用の標準値へ物理キーだけで移してから変更・保存を確認します。
-        resetCustomization(::focusAndPressEnter)
-        openCandidateSettings(::focusAndPressEnter)
+    @Test fun savedCandidateLabelsSelectCandidatesAndResetRestoresDefaultSelection() {
+        openCandidateSettings()
+        clickSettingsRow("候補の選択キー") { root -> preferenceRow(root, "候補の選択キー") }
+        clickSettingsDialogItem("候補の選択キー", "1234567", "android.widget.CheckedTextView")
+        saveCustomization()
+        assertPhysicalSelection("1234567")
 
-        val original = selectedCandidateLabels()
-        assertEquals("標準候補ラベルを読み取れません", "asdfjkl", original)
-        val replacement = if (original == "asdfjkl") "1234567" else "asdfjkl"
-        setCandidateLabelsWithKeyboard(replacement)
-        saveCustomization(::focusAndPressEnter)
-
-        // 保存した値を別画面で読み直し、次の未保存変更が破棄されることを確認します。
-        openCandidateSettings(::focusAndPressEnter)
-        assertEquals("保存した候補ラベルを再読込できません", replacement, selectedCandidateLabels())
-        setCandidateLabelsWithKeyboard(original)
-        settingsKey(KeyEvent.KEYCODE_BACK)
-        pressSettingsDialogButton(::focusAndPressEnter, "変更を保存しますか？", "破棄")
-        awaitSettingsPage("設定")
-
-        openCandidateSettings(::focusAndPressEnter)
-        assertEquals("破棄した値が保存されてしまいました", replacement, selectedCandidateLabels())
-        assertPhysicalSelection(replacement)
-        openCandidateSettings(::focusAndPressEnter)
-        resetCustomization(::focusAndPressEnter)
-        openCandidateSettings(::focusAndPressEnter)
-        assertEquals("標準候補ラベルへ戻りません", "asdfjkl", selectedCandidateLabels())
+        openCandidateSettings()
+        clickSettingsControl("標準に戻す") { root -> settingsView(root, "settings_defaults") }
+        clickSettingsDialogItem("標準に戻しますか？", "標準に戻す", "android.widget.Button")
+        saveCustomization()
         assertPhysicalSelection("asdfjkl")
     }
 
@@ -342,8 +340,7 @@ class CandidateDisplayE2eTest {
             .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
         ActivityScenario.launch<InputTestActivity>(intent).use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
-            scenario.onActivity { editor.requestFocus() }
-            awaitImeReady(editor)
+            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             type("Tesuto   ")
             val rows = awaitMenuPage("物理候補の一覧が表示されません").rows
@@ -351,107 +348,39 @@ class CandidateDisplayE2eTest {
             assertEquals(labels.take(rows.size), rows.joinToString("") { it.label })
             // 2件以上あれば末尾を選び、先頭の確定や入力そのものと区別します。
             val selected = rows.last()
-            type(selected.label)
-            awaitCondition("選択キーで候補を確定できません: ${selected.label}") {
-                var committed = false
-                instrumentation.runOnMainSync {
-                    committed = editor.text.toString() == selected.word &&
-                        BaseInputConnection.getComposingSpanStart(editor.text) < 0
-                }
-                committed && !hasViewId("candidate_status_container")
-            }
+            awaitCommittedCandidate(editor, selected.word) { type(selected.label) }
         }
     }
 
-    private fun configurePhysicalCandidateDefaults() {
-        openCandidateSettings(::clickSettingsRow)
-        resetCustomization(::clickSettingsControl)
-        enableStatusDisplay()
+    private fun awaitCommittedCandidate(editor: EditText, expected: String, action: () -> Unit) {
+        check(awaitEditorState(editor, UI_TIMEOUT_MS, action = action) {
+            editor.text.toString() == expected && BaseInputConnection.getComposingSpanStart(editor.text) < 0 &&
+                BaseInputConnection.getComposingSpanEnd(editor.text) < 0
+        }) { "候補を確定できません: $expected" }
+        assertTrue("確定後も候補窓が残っています",
+            device.wait(Until.gone(By.res(SKK_PACKAGE, "candidate_status_container")), UI_TIMEOUT_MS))
     }
 
-    private fun resetCustomization(activate: SettingsAction) {
-        activate("標準に戻す") { root -> settingsView(root, "settings_defaults") }
-        pressSettingsDialogButton(
-            activate, "標準に戻しますか？", "標準に戻す",
-            "この画面の設定を標準値に戻します。保存するまでは反映されません。",
-        )
-        awaitSettingsNode("標準値が下書きに反映されません") { root ->
-            settingsView(root, "settings_status")?.takeIf {
-                it.isVisibleToUser && it.text?.toString() == "標準値を表示しています。保存すると反映します。"
-            }
-        }
-        saveCustomization(activate)
-    }
-
-    private fun saveCustomization(activate: SettingsAction) {
-        activate("保存") { root -> settingsView(root, "settings_save") }
+    private fun saveCustomization() {
+        clickSettingsControl("保存") { root -> settingsView(root, "settings_save") }
         awaitSettingsPage("設定")
     }
 
-    private fun pressSettingsDialogButton(activate: SettingsAction, title: String, label: String, message: String? = null) {
-        val target = { root: AccessibilityNodeInfo ->
-            root.takeIf { visibleText(it, title) != null && (message == null || visibleText(it, message) != null) }
-                ?.let { visibleText(it, label) }
-                ?.takeIf { it.className?.toString() == "android.widget.Button" }
+    private fun clickSettingsDialogItem(title: String, label: String, className: String) {
+        val item = awaitSettingsNode("確認画面の操作がありません: $title / $label") { root ->
+            root.takeIf { visibleText(it, title) != null }?.let { visibleText(it, label) }
+                ?.takeIf { it.isEnabled && it.className?.toString() == className }
         }
-        awaitSettingsNode("確認画面の操作がありません: $title / $label", target)
-        activate("$title / $label", target)
+        assertTrue("確認画面の操作を選べません: $title / $label", clickNodeOrParent(item))
     }
 
-    private fun openCandidateSettings(activate: SettingsAction) {
-        // 保存・破棄後の戻り先は別途確認し、次の操作は設定の起動完了後に始めます。
-        openSettings()
-        val title = "候補の表示と選び方"
-        activate(title) { root -> preferenceRow(root, title) }
-        awaitSettingsPage(title, editable = true)
-    }
-
-    private fun openSettings() {
+    private fun openCandidateSettings() {
         shell("am start -W -a android.intent.action.VIEW -f 0x14000000 -n $SKK_PACKAGE/.SettingsActivity")
         awaitSettingsPage("設定")
+        val title = "候補の表示と選び方"
+        clickSettingsRow(title) { root -> preferenceRow(root, title) }
+        awaitSettingsPage(title, editable = true)
     }
-
-    private fun setCandidateLabelsWithKeyboard(expected: String) {
-        val title = "候補の選択キー"
-        focusAndPressEnter(title) { root -> preferenceRow(root, title) }
-        val choices = { root: AccessibilityNodeInfo ->
-            root.takeIf { visibleText(it, title) != null }?.let { dialog ->
-                descendants(dialog).firstOrNull { list ->
-                    list.className?.toString() == "android.widget.ListView" && visibleText(list, expected) != null
-                }
-            }
-        }
-        awaitSettingsNode("候補ラベルの選択肢がありません: $expected", choices)
-        focusWithTab("候補ラベルの一覧", choices)
-        // Tab は一覧全体にフォーカスを移し、ラジオ項目間の移動には方向キーを使います。
-        fun selected(): Boolean {
-            val root = activeSettingsRoot() ?: return false
-            val list = choices(root) ?: return false
-            return hasSettingsFocus(list, settingsInputFocus(root)) && descendants(list).any {
-                it.isVisibleToUser && it.isEnabled && it.isSelected && it.text?.toString() == expected
-            }
-        }
-        val direction = if (expected == "1234567") KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
-        repeat(2) {
-            if (!selected()) {
-                settingsKey(direction)
-                UiDevice.getInstance(instrumentation).waitForIdle()
-            }
-        }
-        awaitCondition("方向キーで候補ラベルへ移動できません: $expected", ::selected)
-        settingsKey(KeyEvent.KEYCODE_ENTER)
-        awaitSettingsNode("候補ラベルの値が変わりません: $expected") { root ->
-            candidateLabels(root)?.takeIf { it.text?.toString() == expected }
-        }
-    }
-
-    private fun selectedCandidateLabels(): String =
-        awaitSettingsNode("候補ラベルの現在値が読めません", ::candidateLabels).text.toString()
-
-    private fun candidateLabels(root: AccessibilityNodeInfo): AccessibilityNodeInfo? =
-        descendants(preferenceRow(root, "候補の選択キー")).firstOrNull {
-            it.isVisibleToUser && (it.text?.toString() == "asdfjkl" || it.text?.toString() == "1234567")
-        }
 
     private fun preferenceRow(root: AccessibilityNodeInfo, title: String): AccessibilityNodeInfo? {
         val label = descendants(root).firstOrNull { it.text?.toString() == title } ?: return null
@@ -463,48 +392,12 @@ class CandidateDisplayE2eTest {
         return null
     }
 
-    private fun focusAndPressEnter(
-        description: String,
-        target: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
-    ) {
-        focusWithTab(description, target)
-        settingsKey(KeyEvent.KEYCODE_ENTER)
+    private fun settingsWindowState(): String = automation.windows.joinToString("\n") { window ->
+        val root = window.root
+        val labels = descendants(root).filter { it.isVisibleToUser }.mapNotNull { it.text ?: it.contentDescription }.take(16)
+        "窓=${window.id}, package=${root?.packageName}, active=${window.isActive}, focused=${window.isFocused}, " +
+            "入力フォーカス=${root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.text}, 表示=$labels"
     }
-
-    private fun focusWithTab(
-        description: String,
-        target: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
-    ) {
-        var previousFocus: AccessibilityNodeInfo? = null
-        var nextTabAt = 0L
-        var tabs = 0
-        awaitCondition("物理キーボードの Tab で移動できません: $description") {
-            val root = activeSettingsRoot() ?: return@awaitCondition false
-            val focused = settingsInputFocus(root)
-            val control = target(root)
-            if (control != null && hasSettingsFocus(control, focused)) {
-                return@awaitCondition true
-            }
-            // タッチモードを抜けるだけの Tab もあるため、入力フォーカスの変化は有限時間だけ待ちます。
-            val now = SystemClock.uptimeMillis()
-            if (tabs < 96 && (now >= nextTabAt || (focused != null && focused != previousFocus))) {
-                previousFocus = focused
-                settingsKey(KeyEvent.KEYCODE_TAB)
-                nextTabAt = SystemClock.uptimeMillis() + 1_000
-                tabs++
-            }
-            false
-        }
-    }
-
-    private fun settingsInputFocus(root: AccessibilityNodeInfo): AccessibilityNodeInfo? =
-        root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf {
-            it.windowId == root.windowId && it.refresh() && it.isFocused && it.isEnabled && it.isVisibleToUser
-        }
-
-    private fun hasSettingsFocus(control: AccessibilityNodeInfo, focused: AccessibilityNodeInfo?): Boolean =
-        control.refresh() && control.isEnabled && control.isVisibleToUser &&
-            generateSequence(focused) { it.parent }.any { it == control }
 
     private fun activeSettingsRoot(): AccessibilityNodeInfo? = automation.windows.asSequence()
         .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isActive && it.isFocused }
@@ -522,7 +415,7 @@ class CandidateDisplayE2eTest {
         find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
     ): AccessibilityNodeInfo {
         var result: AccessibilityNodeInfo? = null
-        awaitCondition(message) {
+        awaitCondition({ "$message\n${settingsWindowState()}" }) {
             result = activeSettingsRoot()?.let(find)
             result != null
         }
@@ -542,7 +435,6 @@ class CandidateDisplayE2eTest {
     private fun clickSettingsRow(title: String, target: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?) {
         val label = UiSelector().packageName(SKK_PACKAGE).text(title)
         if (activeSettingsRoot()?.let(target)?.isVisibleToUser != true) {
-            UiDevice.getInstance(instrumentation)
             val list = UiScrollable(UiSelector().packageName(SKK_PACKAGE).scrollable(true))
             assertTrue("設定一覧に項目がありません: $title", list.scrollIntoView(label))
         }
@@ -556,41 +448,13 @@ class CandidateDisplayE2eTest {
         assertTrue("設定項目を押せません: $description", clickNodeOrParent(control))
     }
 
-    private fun enableStatusDisplay() {
-        openSettings()
-        val title = "画面キーボードとモード表示"
-        clickSettingsRow(title) { root -> preferenceRow(root, title) }
-        awaitSettingsPage(title, editable = true)
-        val control = awaitSettingsNode("状態表示の設定がありません") { root ->
-            findPreferenceSwitch(root, "入力モードを表示する")?.takeIf { it.isVisibleToUser && it.isEnabled }
-        }
-        if (!control.isChecked) assertTrue("状態表示を有効にできません", clickNodeOrParent(control))
-        awaitSettingsNode("状態表示が有効になりません") { root ->
-            findPreferenceSwitch(root, "入力モードを表示する")?.takeIf { it.isChecked }
-        }
-        saveCustomization(::clickSettingsControl)
-    }
-
-    private fun findPreferenceSwitch(root: AccessibilityNodeInfo, title: String): AccessibilityNodeInfo? {
-        val label = descendants(root).firstOrNull { it.text?.toString() == title } ?: return null
-        var row: AccessibilityNodeInfo? = label
-        repeat(4) {
-            descendants(row).firstOrNull { it.isCheckable }?.let { return it }
-            row = row?.parent
-        }
-        return null
-    }
-
-    private fun awaitImeReady(editor: EditText) {
-        awaitCondition("入力欄または候補表示が準備できません") {
-            var served = false
-            instrumentation.runOnMainSync {
-                served = editor.hasFocus() && editor.isAttachedToWindow &&
-                    editor.context.getSystemService(InputMethodManager::class.java).isActive(editor)
-            }
-            served
-        }
-        UiDevice.getInstance(instrumentation).waitForIdle()
+    private fun awaitImeReady(editor: EditText, focus: () -> Unit) {
+        check(awaitEditorState(editor, UI_TIMEOUT_MS, action = focus) {
+            val manager = editor.context.getSystemService(InputMethodManager::class.java)
+            editor.hasFocus() && editor.hasWindowFocus() && editor.isAttachedToWindow &&
+                manager.isActive(editor) && manager.isAcceptingText
+        }) { "入力欄の接続が準備できません" }
+        device.waitForIdle()
     }
 
     private fun ActivityScenario<InputTestActivity>.editorStartingWith(hint: String): EditText {
@@ -618,17 +482,6 @@ class CandidateDisplayE2eTest {
         instrumentation.waitForIdleSync()
     }
 
-    /** 別アプリの公開設定画面へは UiAutomation の権限で物理キーを配送します。 */
-    private fun settingsKey(code: Int) {
-        val now = SystemClock.uptimeMillis()
-        val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, 0,
-            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD)
-        val up = KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0, 0,
-            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD)
-        assertTrue("設定画面へキー押下を配送できません: $code", automation.injectInputEvent(down, true))
-        assertTrue("設定画面へキー解放を配送できません: $code", automation.injectInputEvent(up, true))
-    }
-
     private fun awaitViewId(name: String): AccessibilityNodeInfo = awaitNode("表示がありません: $name") { root ->
         root.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/$name").firstOrNull()
     }
@@ -639,7 +492,7 @@ class CandidateDisplayE2eTest {
     private fun assertCandidateBounds(
         bounds: Rect = Rect().also(awaitViewId("candidate_status_container")::getBoundsInScreen),
     ) {
-        val display = UiDevice.getInstance(instrumentation)
+        val display = device
         assertTrue("候補領域が画面幅を超えています: $bounds", bounds.width() <= display.displayWidth)
         assertTrue("候補領域が画面高の40%を超えています: $bounds / ${display.displayHeight}",
             bounds.height() <= (display.displayHeight * .4f).toInt() + 2)
@@ -661,30 +514,17 @@ class CandidateDisplayE2eTest {
         awaitCondition({ message }, condition)
 
     private fun awaitCondition(message: () -> String, condition: () -> Boolean) {
-        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (condition()) return
-            SystemClock.sleep(25)
-        }
-        throw AssertionError(message())
+        check(device.waitForUiState(UI_TIMEOUT_MS, condition)) { message() }
     }
 
-    private fun awaitNode(message: String, find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?): AccessibilityNodeInfo {
-        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
-        while (SystemClock.uptimeMillis() < deadline) {
-            automation.windows.asSequence().mapNotNull { it.root }.mapNotNull(find).firstOrNull()?.let { return it }
-            SystemClock.sleep(25)
-        }
-        throw AssertionError(message)
-    }
+    private fun awaitNode(message: String, find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?): AccessibilityNodeInfo =
+        device.wait(Condition<UiDevice, AccessibilityNodeInfo?> {
+            automation.windows.asSequence().mapNotNull { it.root }.mapNotNull(find).firstOrNull()
+        }, UI_TIMEOUT_MS) ?: throw AssertionError(message)
 
     private fun clickNodeOrParent(node: AccessibilityNodeInfo): Boolean {
-        var current: AccessibilityNodeInfo? = node
-        while (current != null) {
-            if (current.isEnabled && current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-            current = current.parent
-        }
-        return false
+        val target = generateSequence(node) { it.parent }.firstOrNull { it.isEnabled && it.isClickable }
+        return target?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
     }
 
     private fun descendants(view: View?): List<View> = when (view) {

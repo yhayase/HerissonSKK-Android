@@ -9,19 +9,7 @@ import re
 import subprocess
 import time
 
-from emulator_instrumentation import run_instrumentation
-
-
-def instrumentation_succeeded(result):
-    """スキップや途中終了を成功件数へ含めません。"""
-    statuses = re.findall(r"^INSTRUMENTATION_STATUS_CODE: (-?\d+)\s*$", result, re.MULTILINE)
-    summary = re.search(r"^OK \((\d+) tests?\)\s*$", result, re.MULTILINE)
-    return (summary is not None and int(summary.group(1)) > 0
-            and statuses.count("0") == int(summary.group(1))
-            and statuses.count("1") == statuses.count("0")
-            and all(code in ("0", "1") for code in statuses)
-            and re.search(r"^INSTRUMENTATION_CODE: -1\s*$", result, re.MULTILINE) is not None
-            and "FAILURES!!!" not in result)
+from emulator_instrumentation import instrumentation_succeeded, run_instrumentation
 
 
 def main():

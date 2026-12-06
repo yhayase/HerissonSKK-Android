@@ -1,13 +1,17 @@
 package se.haya.skk.testeditor
 
-import android.os.SystemClock
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityEvent
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -15,23 +19,33 @@ import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.Condition
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 
 /** adb で本 IME を有効化した専用エミュレーターで実行します。外部送信はしません。 */
 @RunWith(AndroidJUnit4::class)
 class PhysicalInputTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val automation = instrumentation.uiAutomation.apply {
+        serviceInfo = serviceInfo.apply {
+            flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+        }
+    }
+    private val device = UiDevice.getInstance(instrumentation)
 
     /** 辞書検索の完了を待たずに送った確定・送り変換・候補ラベルを順序どおり適用します。 */
     @Test fun consecutiveConversionAndCommitKeysStayOrdered() {
         withSendEditor { editor, counter ->
-            type("Nihon ")
-            key(KeyEvent.KEYCODE_ENTER)
-            type("KakU")
-            key(KeyEvent.KEYCODE_ENTER)
-            type("Tesuto   a")
             // 既存の学習順位は保持し、検索を待たず送ったキー列の順序と一回確定を検証します。
             val expected = Regex("日本書く候補(?:10|[1-9])")
             val expectedCounter = "入力先への Enter／アクション: 2 回"
@@ -43,50 +57,42 @@ class PhysicalInputTest {
             )
 
             // 候補のプレビューと確定後の本文は同じなので、未確定範囲と配送回数も同じ時点で確認します。
-            val deadline = SystemClock.uptimeMillis() + 5000
             lateinit var snapshot: EditorSnapshot
-            do {
-                instrumentation.runOnMainSync {
-                    val editable = editor.text
-                    snapshot = EditorSnapshot(
-                        editable.toString(),
-                        BaseInputConnection.getComposingSpanStart(editable),
-                        BaseInputConnection.getComposingSpanEnd(editable),
-                        counter.text.toString(),
-                    )
-                }
-                if (expected.matches(snapshot.text) && snapshot.composingSpanStart == -1 &&
+            val ordered = awaitEditorState(editor, UI_TIMEOUT_MS, counter, action = {
+                type("Nihon ")
+                key(KeyEvent.KEYCODE_ENTER)
+                type("KakU")
+                key(KeyEvent.KEYCODE_ENTER)
+                type("Tesuto   a")
+            }) {
+                val editable = editor.text
+                snapshot = EditorSnapshot(
+                    editable.toString(),
+                    BaseInputConnection.getComposingSpanStart(editable),
+                    BaseInputConnection.getComposingSpanEnd(editable),
+                    counter.text.toString(),
+                )
+                expected.matches(snapshot.text) && snapshot.composingSpanStart == -1 &&
                     snapshot.composingSpanEnd == -1 && snapshot.counterText == expectedCounter
-                ) return@withSendEditor
-                SystemClock.sleep(20)
-            } while (SystemClock.uptimeMillis() < deadline)
-
-            fail("本文が $expected に一致し、未確定範囲の両端が -1 で、配送回数が 2 回になるまでに時間切れになりました。" +
+            }
+            assertTrue("本文が $expected に一致し、未確定範囲の両端が -1 で、配送回数が 2 回になるまでに時間切れになりました。" +
                 "最後の観測は本文「${snapshot.text}」、未確定範囲の開始位置 ${snapshot.composingSpanStart}、" +
-                "終了位置 ${snapshot.composingSpanEnd}、配送回数表示「${snapshot.counterText}」です。")
+                "終了位置 ${snapshot.composingSpanEnd}、配送回数表示「${snapshot.counterText}」です。", ordered)
         }
     }
 
     /** K14: TABは読みだけを補完し、取消で元へ戻り、受諾後のSpaceで変換します。 */
     @Test fun manualCompletionStaysInCompositionAndCancelRestoresPrefix() {
         withSendEditor { editor, counter ->
-            type("Ni")
-            awaitText(editor, "に")
-            key(KeyEvent.KEYCODE_TAB)
-            awaitText(editor, "にほん")
-            instrumentation.runOnMainSync {
-                assertEquals(0, BaseInputConnection.getComposingSpanStart(editor.text))
-                assertEquals(3, BaseInputConnection.getComposingSpanEnd(editor.text))
+            awaitText(editor, "に") { type("Ni") }
+            awaitComposition(editor, "にほん", 0, 3) { key(KeyEvent.KEYCODE_TAB) }
+            awaitText(editor, "にほん") { key(KeyEvent.KEYCODE_TAB, KeyEvent.META_SHIFT_ON) }
+            awaitText(editor, "に") { key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON) }
+            awaitText(editor, "日本") {
+                key(KeyEvent.KEYCODE_TAB)
+                key(KeyEvent.KEYCODE_SPACE)
             }
-            key(KeyEvent.KEYCODE_TAB, KeyEvent.META_SHIFT_ON)
-            awaitText(editor, "にほん")
-            key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON)
-            awaitText(editor, "に")
-            key(KeyEvent.KEYCODE_TAB)
-            key(KeyEvent.KEYCODE_SPACE)
-            awaitText(editor, "日本")
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            awaitText(editor, "日本")
+            awaitComposition(editor, "日本", -1, -1) { key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON) }
             assertEquals("入力先への Enter／アクション: 0 回", text(counter))
         }
     }
@@ -95,16 +101,8 @@ class PhysicalInputTest {
     @Test fun passwordEditorBypassesSkkAndKeepsLiteralText() {
         launchWithoutLearning().use { scenario ->
             val password = scenario.editorStartingWith("パスワード")
-            scenario.onActivity { password.requestFocus() }
-            awaitProtectedEditor(password)
-
-            type("Nihon ")
-
-            awaitText(password, "Nihon ")
-            instrumentation.runOnMainSync {
-                assertEquals(-1, BaseInputConnection.getComposingSpanStart(password.text))
-                assertEquals(-1, BaseInputConnection.getComposingSpanEnd(password.text))
-            }
+            awaitProtectedEditor(password) { scenario.onActivity { password.requestFocus() } }
+            awaitComposition(password, "Nihon ", -1, -1) { type("Nihon ") }
             assertFalse(statusViewIsVisible())
         }
     }
@@ -114,22 +112,13 @@ class PhysicalInputTest {
         launchWithoutLearning().use { scenario ->
             val normal = scenario.editorStartingWith("送信")
             val password = scenario.editorStartingWith("パスワード")
-            scenario.onActivity { normal.requestFocus() }
-            awaitIme(normal)
+            awaitIme(normal) { scenario.onActivity { normal.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("Nihon ")
-            awaitText(normal, "日本")
+            awaitText(normal, "日本") { type("Nihon ") }
 
-            scenario.onActivity { password.requestFocus() }
-            awaitProtectedEditor(password)
-            type("Nihon ")
-
+            awaitProtectedEditor(password) { scenario.onActivity { password.requestFocus() } }
+            awaitComposition(password, "Nihon ", -1, -1) { type("Nihon ") }
             assertEquals("日本", text(normal))
-            awaitText(password, "Nihon ")
-            instrumentation.runOnMainSync {
-                assertEquals(-1, BaseInputConnection.getComposingSpanStart(password.text))
-                assertEquals(-1, BaseInputConnection.getComposingSpanEnd(password.text))
-            }
             assertFalse(statusViewIsVisible())
         }
     }
@@ -137,18 +126,20 @@ class PhysicalInputTest {
     /** K01・K02・I02: Enterは残余確定後に入力先へ渡し、文字種切替は入力先へ渡しません。 */
     @Test fun terminalRomajiEnterReachesEditorAndPreservesKanaModes() {
         withSendEditor { editor, counter ->
-            type("n")
-            key(KeyEvent.KEYCODE_ENTER)
-            awaitText(editor, "ん")
-            type("q")
-            type("n")
-            key(KeyEvent.KEYCODE_ENTER)
-            awaitText(editor, "んン")
-            type("kana")
-            awaitText(editor, "んンカナ")
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("kitte")
-            awaitText(editor, "んンカナきって")
+            awaitText(editor, "ん") {
+                type("n")
+                key(KeyEvent.KEYCODE_ENTER)
+            }
+            awaitText(editor, "んン") {
+                type("q")
+                type("n")
+                key(KeyEvent.KEYCODE_ENTER)
+            }
+            awaitText(editor, "んンカナ") { type("kana") }
+            awaitText(editor, "んンカナきって") {
+                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+                type("kitte")
+            }
             awaitText(counter, "入力先への Enter／アクション: 2 回")
         }
     }
@@ -156,16 +147,16 @@ class PhysicalInputTest {
     /** K04・K07・K08: 送りや注釈が確定文字へ二重に付かないことを実配送で確認します。 */
     @Test fun okuriAbbrevAndPrefixSuffixCommitExactlyOnce() {
         withSendEditor { editor, counter ->
-            type("KaKu")
-            awaitText(editor, "書く")
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("/API ")
-            awaitText(editor, "書くエーピーアイ")
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("Dai>")
-            awaitText(editor, "書くエーピーアイ第")
-            type(">kai ")
-            awaitText(editor, "書くエーピーアイ第回")
+            awaitText(editor, "書く") { type("KaKu") }
+            awaitText(editor, "書くエーピーアイ") {
+                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+                type("/API ")
+            }
+            awaitText(editor, "書くエーピーアイ第") {
+                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+                type("Dai>")
+            }
+            awaitText(editor, "書くエーピーアイ第回") { type(">kai ") }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             assertEquals("入力先への Enter／アクション: 0 回", text(counter))
         }
@@ -174,10 +165,8 @@ class PhysicalInputTest {
     /** 子音の大文字を忘れても、母音の大文字で送りを開始します。 */
     @Test fun uppercaseVowelStartsPendingConsonantOkuri() {
         withSendEditor { editor, counter ->
-            type("KakU")
-            awaitText(editor, "書く")
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            awaitText(editor, "書く")
+            awaitText(editor, "書く") { type("KakU") }
+            awaitComposition(editor, "書く", -1, -1) { key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON) }
             assertEquals("入力先への Enter／アクション: 0 回", text(counter))
         }
     }
@@ -185,30 +174,25 @@ class PhysicalInputTest {
     /** F05・K02: 内部カーソルの編集は入力先の確定済み文字に触れません。 */
     @Test fun internalReadingEditPreservesCommittedPrefix() {
         withSendEditor { editor, _ ->
-            type("aNihon ")
-            awaitText(editor, "あ日本")
-            key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON)
-            key(KeyEvent.KEYCODE_DPAD_LEFT)
-            key(KeyEvent.KEYCODE_DPAD_LEFT)
-            type("a")
-            key(KeyEvent.KEYCODE_FORWARD_DEL)
-            type("q")
-            awaitText(editor, "あニアン")
+            awaitText(editor, "あ日本") { type("aNihon ") }
+            awaitText(editor, "あニアン") {
+                key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON)
+                key(KeyEvent.KEYCODE_DPAD_LEFT)
+                key(KeyEvent.KEYCODE_DPAD_LEFT)
+                type("a")
+                key(KeyEvent.KEYCODE_FORWARD_DEL)
+                type("q")
+            }
         }
     }
 
     @Test fun cancelEmptyLookupRegistrationRestoresEditableReading() {
         withSendEditor { editor, counter ->
             type("Mitorokupamyu ")
-            awaitRegistration("みとろくぱみゅ")
-            key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON)
-            awaitText(editor, "みとろくぱみゅ")
-            instrumentation.runOnMainSync {
-                assertEquals(0, BaseInputConnection.getComposingSpanStart(editor.text))
-                assertEquals(editor.text.length, BaseInputConnection.getComposingSpanEnd(editor.text))
-            }
-            key(KeyEvent.KEYCODE_DEL)
-            awaitText(editor, "みとろくぱみ")
+            awaitRegistration(editor, "みとろくぱみゅ")
+            val reading = "みとろくぱみゅ"
+            awaitComposition(editor, reading, 0, reading.length) { key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON) }
+            awaitText(editor, "みとろくぱみ") { key(KeyEvent.KEYCODE_DEL) }
             assertEquals("入力先への Enter／アクション: 0 回", text(counter))
         }
     }
@@ -216,9 +200,8 @@ class PhysicalInputTest {
     @Test fun cancelRegistrationRestoresLastSingleCandidate() {
         withSendEditor { editor, counter ->
             type("Nihon   ")
-            awaitRegistration("にほん")
-            key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON)
-            awaitText(editor, "二本")
+            awaitRegistration(editor, "にほん")
+            awaitText(editor, "二本") { key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON) }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             assertEquals("入力先への Enter／アクション: 0 回", text(counter))
         }
@@ -226,44 +209,41 @@ class PhysicalInputTest {
 
     @Test fun cancelRegistrationRestoresLastMenuAndItsLabel() {
         withSendEditor { editor, counter ->
-            type("Tesuto   ")
             val candidatePattern = Regex("候補(?:10|[1-9])")
-            val initialDeadline = SystemClock.uptimeMillis() + 5000
-            while (!candidatePattern.matches(text(editor)) && SystemClock.uptimeMillis() < initialDeadline) {
-                SystemClock.sleep(20)
-            }
-            var lastCandidate = text(editor)
-            assertTrue("候補メニューが表示されません", candidatePattern.matches(lastCandidate))
+            val reading = "てすと"
+            var lastCandidate = ""
+            assertTrue("候補メニューが表示されません", awaitEditorState(
+                editor, UI_TIMEOUT_MS, action = { type("Tesuto   ") },
+            ) {
+                lastCandidate = editor.text.toString()
+                candidatePattern.matches(lastCandidate)
+            })
             var registrationShown = false
-            repeat(12) {
-                if (!registrationShown) {
-                    key(KeyEvent.KEYCODE_SPACE)
-                    val deadline = SystemClock.uptimeMillis() + 5000
-                    while (SystemClock.uptimeMillis() < deadline) {
-                        registrationShown = configuredAutomation().windows.any { window ->
-                            window.root?.findAccessibilityNodeInfosByText("単語登録")?.isNotEmpty() == true
-                        }
-                        if (registrationShown) break
-                        val current = text(editor)
-                        if (candidatePattern.matches(current) && current != lastCandidate) {
-                            lastCandidate = current
-                            break
-                        }
-                        // 登録の読みが先に反映されても、元候補を上書きせず登録窓を待ちます。
-                        SystemClock.sleep(20)
-                    }
-                    assertTrue("次の候補または登録窓が表示されません",
-                        registrationShown || candidatePattern.matches(text(editor)))
+            for (step in 1..12) {
+                // ページ送りと登録開始は、IME が入力欄に反映した本文で判別します。
+                var current = lastCandidate
+                val advanced = awaitEditorState(editor, UI_TIMEOUT_MS, action = { key(KeyEvent.KEYCODE_SPACE) }) {
+                    current = editor.text.toString()
+                    current == reading || (candidatePattern.matches(current) && current != lastCandidate)
                 }
+                if (!advanced) {
+                    fail("Space の $step 回目で次の候補または「$reading」が入力欄に反映されません。" +
+                        "直前の候補「$lastCandidate」、待機中に観測した本文「$current」\n" +
+                        "入力欄 ${editorFailureState(editor)}\nSKK のアクセシビリティ窓 ${registrationWindowState()}")
+                }
+                if (current == reading) {
+                    // 登録窓の描画は入力欄への読みの反映と独立しているので、表示も確かめます。
+                    awaitRegistration(editor, reading)
+                    registrationShown = true
+                    break
+                }
+                lastCandidate = current
             }
             assertTrue("候補を使い切っても登録に移りません", registrationShown)
-            key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON)
-            awaitText(editor, lastCandidate)
-            type("a")
-            awaitText(editor, lastCandidate)
+            awaitText(editor, lastCandidate) { key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON) }
+            awaitComposition(editor, lastCandidate, -1, -1) { type("a") }
             assertEquals("入力先への Enter／アクション: 0 回", text(counter))
-            key(KeyEvent.KEYCODE_ENTER)
-            awaitText(counter, "入力先への Enter／アクション: 1 回")
+            awaitText(counter, "入力先への Enter／アクション: 1 回") { key(KeyEvent.KEYCODE_ENTER) }
         }
     }
 
@@ -271,48 +251,21 @@ class PhysicalInputTest {
     @Test fun fourthMenuLabelCommitsCandidateWithoutAnnotationOrLiteralKey() {
         withSendEditor { editor, counter ->
             type("Tesuto   ")
-            androidx.test.uiautomator.UiDevice.getInstance(instrumentation).waitForIdle()
-            val deadline = SystemClock.uptimeMillis() + 5000
-            var selected: String? = null
-            while (SystemClock.uptimeMillis() < deadline && selected == null) {
-                for (window in configuredAutomation().windows) {
-                    val root = window.root ?: continue
-                    if (root.packageName?.toString() != SKK_PACKAGE) continue
-                    val rows = descendants(root).filter {
-                        it.isVisibleToUser &&
-                            it.contentDescription?.toString()?.matches(Regex("[asdfjkl]: 候補(?:10|[1-9]).*")) == true
-                    }
-                    if (rows.size < 4) continue
-                    val tile = rows.firstOrNull {
-                        it.contentDescription?.toString()?.startsWith("f: 候補") == true
-                    } ?: continue
-                    val description = tile.contentDescription.toString()
-                    val candidate = Regex("^f: (候補(?:10|[1-9]))、").find(description)?.groupValues?.get(1)
-                        ?: continue
-                    if (description.contains("、注釈: 注釈${candidate.removePrefix("候補")}")) {
-                        selected = candidate
-                        break
-                    }
-                }
-                if (selected == null) SystemClock.sleep(20)
-            }
+            val candidateRows = By.pkg(SKK_PACKAGE).desc(Regex("[asdfjkl]: 候補(?:10|[1-9]).*").toPattern())
+            val selected = device.wait(Condition<UiDevice, String?> { ui ->
+                val rows = ui.findObjects(candidateRows)
+                if (rows.size < 4) return@Condition null
+                val description = rows.mapNotNull { it.contentDescription }
+                    .firstOrNull { it.startsWith("f: 候補") } ?: return@Condition null
+                val candidate = Regex("^f: (候補(?:10|[1-9]))、").find(description)?.groupValues?.get(1)
+                    ?: return@Condition null
+                candidate.takeIf { description.contains("、注釈: 注釈${candidate.removePrefix("候補")}") }
+            }, UI_TIMEOUT_MS)
             assertNotNull("十分な高さで4番目の候補・ラベル・注釈を表示できません", selected)
-            type("f")
-            awaitText(editor, checkNotNull(selected))
-            var confirmed = false
-            val commitDeadline = SystemClock.uptimeMillis() + 5000
-            while (SystemClock.uptimeMillis() < commitDeadline && !confirmed) {
-                instrumentation.runOnMainSync {
-                    confirmed = BaseInputConnection.getComposingSpanStart(editor.text) == -1 &&
-                        BaseInputConnection.getComposingSpanEnd(editor.text) == -1
-                }
-                if (!confirmed) SystemClock.sleep(20)
-            }
-            assertTrue("4番目の候補ラベルだけで確定されません", confirmed)
+            awaitComposition(editor, checkNotNull(selected), -1, -1) { type("f") }
             assertFalse("候補確定後にラベル文字 f を入力しました", text(editor).endsWith("f"))
             assertEquals("入力先への Enter／アクション: 0 回", text(counter))
-            key(KeyEvent.KEYCODE_ENTER)
-            awaitText(counter, "入力先への Enter／アクション: 1 回")
+            awaitText(counter, "入力先への Enter／アクション: 1 回") { key(KeyEvent.KEYCODE_ENTER) }
         }
     }
 
@@ -330,33 +283,19 @@ class PhysicalInputTest {
                 val views = descendants(activity.window.decorView)
                 editor = views.filterIsInstance<EditText>().first { it.hint.toString().startsWith("送信") }
                 counter = views.filterIsInstance<TextView>().first { it.text.toString().startsWith("入力先への") }
-                editor.requestFocus()
             }
-            awaitIme(editor)
+            awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             block(editor, counter)
         }
     }
 
     @Test fun candidateEnterConfirmsAndReachesEditorExactlyOnce() {
-        launchWithoutLearning().use { scenario ->
-            lateinit var editor: EditText
-            lateinit var counter: TextView
-            scenario.onActivity { activity ->
-                val views = descendants(activity.window.decorView)
-                editor = views.filterIsInstance<EditText>().first { it.hint.toString().startsWith("送信") }
-                counter = views.filterIsInstance<TextView>().first { it.text.toString().startsWith("入力先への") }
-                editor.requestFocus()
-            }
-            awaitIme(editor)
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("Nihon ")
-            awaitText(editor, "日本")
-            key(KeyEvent.KEYCODE_ENTER)
-            awaitText(editor, "日本")
+        withSendEditor { editor, counter ->
+            awaitText(editor, "日本") { type("Nihon ") }
+            awaitComposition(editor, "日本", -1, -1) { key(KeyEvent.KEYCODE_ENTER) }
             awaitText(counter, "入力先への Enter／アクション: 1 回")
-            key(KeyEvent.KEYCODE_ENTER)
-            awaitText(counter, "入力先への Enter／アクション: 2 回")
+            awaitText(counter, "入力先への Enter／アクション: 2 回") { key(KeyEvent.KEYCODE_ENTER) }
             assertEquals("日本", text(editor))
         }
     }
@@ -364,16 +303,10 @@ class PhysicalInputTest {
     @Test fun candidateEnterAddsOneNewlineToMultilineEditor() {
         launchWithoutLearning().use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
-            scenario.onActivity { editor.requestFocus() }
-            awaitIme(editor)
+            awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("Nihon ")
-            awaitText(editor, "日本")
-            key(KeyEvent.KEYCODE_ENTER)
-            awaitText(editor, "日本\n")
-            instrumentation.runOnMainSync {
-                assertEquals(-1, BaseInputConnection.getComposingSpanStart(editor.text))
-            }
+            awaitText(editor, "日本") { type("Nihon ") }
+            awaitComposition(editor, "日本\n", -1, -1) { key(KeyEvent.KEYCODE_ENTER) }
         }
     }
 
@@ -383,47 +316,33 @@ class PhysicalInputTest {
             lateinit var second: EditText
             scenario.onActivity { activity ->
                 val editors = descendants(activity.window.decorView).filterIsInstance<EditText>()
-                first = editors[0]; second = editors[1]
-                first.requestFocus()
+                first = editors[0]
+                second = editors[1]
             }
-            awaitIme(first)
+            awaitIme(first) { scenario.onActivity { first.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("Ni")
-            awaitText(first, "に")
-            scenario.onActivity { second.requestFocus() }
-            awaitIme(second)
+            awaitText(first, "に") { type("Ni") }
+            awaitIme(second) { scenario.onActivity { second.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("a")
-            awaitText(second, "あ")
+            awaitText(second, "あ") { type("a") }
             assertEquals("に", text(first))
         }
     }
 
     @Test fun externalCursorMovementDoesNotReplaceOldCandidate() {
         launchWithoutLearning().use { scenario ->
-            lateinit var editor: EditText
-            scenario.onActivity { activity ->
-                editor = descendants(activity.window.decorView).filterIsInstance<EditText>().first()
-                editor.requestFocus()
-            }
-            awaitIme(editor)
+            val editor = scenario.editorStartingWith("複数行 A")
+            awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("Nihon ")
-            awaitText(editor, "日本")
-            scenario.onActivity { editor.setSelection(0) }
+            awaitText(editor, "日本") { type("Nihon ") }
             // 別プロセスのIMEが外部移動を処理し、未確定範囲を解除するまで待ちます。
-            val deadline = SystemClock.uptimeMillis() + 5000
-            var preserved = false
-            while (SystemClock.uptimeMillis() < deadline && !preserved) {
-                instrumentation.runOnMainSync {
-                    preserved = editor.selectionStart == 0 && editor.selectionEnd == 0 &&
-                        BaseInputConnection.getComposingSpanStart(editor.text) == -1
-                }
-                if (!preserved) SystemClock.sleep(20)
-            }
-            assertTrue("外部カーソル移動の処理が完了しません", preserved)
-            type("a")
-            awaitText(editor, "あ日本")
+            assertTrue("外部カーソル移動の処理が完了しません", awaitEditorState(
+                editor, UI_TIMEOUT_MS, action = { scenario.onActivity { editor.setSelection(0) } },
+            ) {
+                editor.selectionStart == 0 && editor.selectionEnd == 0 &&
+                    BaseInputConnection.getComposingSpanStart(editor.text) == -1
+            })
+            awaitText(editor, "あ日本") { type("a") }
         }
     }
 
@@ -443,28 +362,24 @@ class PhysicalInputTest {
         return editor
     }
 
-    private fun awaitProtectedEditor(editor: EditText) {
-        val automation = configuredAutomation()
-        val deadline = SystemClock.uptimeMillis() + 5000
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (selectedIme(automation) == SKK_IME && isServedEditor(editor) && !statusViewIsVisible(automation)) return
-            SystemClock.sleep(20)
-        }
-        fail("パスワード欄が SKK に保護入力として提供されません。selected=${selectedIme(automation)}, " +
-            "served=${isServedEditor(editor)}, status=${statusViewIsVisible(automation)}")
+    private fun awaitProtectedEditor(editor: EditText, focus: () -> Unit) {
+        val selected = selectedIme()
+        val served = awaitEditorState(editor, UI_TIMEOUT_MS, action = focus) { isServedEditor(editor) }
+        // 保護欄では座標監視を開始しないため、入力先の接続と状態表示の消失を確認します。
+        val statusGone = served && device.wait(Until.gone(By.res(SKK_PACKAGE, "input_status")), UI_TIMEOUT_MS)
+        assertTrue("パスワード欄が SKK に保護入力として提供されません。selected=$selected, " +
+            "served=$served, status=${statusViewIsVisible()}", selected == SKK_IME && statusGone)
     }
 
-    private fun awaitIme(editor: EditText) {
-        instrumentation.waitForIdleSync()
-        val automation = configuredAutomation()
-        val deadline = SystemClock.uptimeMillis() + 5000
-        while (SystemClock.uptimeMillis() < deadline) {
-            // モードは短時間のポップアップなので、常設の状態ビューを準備条件にしません。
-            if (selectedIme(automation) == SKK_IME && isServedEditor(editor)) {
-                androidx.test.uiautomator.UiDevice.getInstance(instrumentation).waitForIdle()
-                return
-            }
-            SystemClock.sleep(20)
+    private fun awaitIme(editor: EditText, focus: () -> Unit) {
+        val selected = selectedIme()
+        // 座標通知の受付は入力先の切替時に失敗し得るため、Android の入力接続を確認します。
+        val ready = awaitEditorState(editor, UI_TIMEOUT_MS, action = focus) {
+            isServedEditor(editor)
+        }
+        if (selected == SKK_IME && ready) {
+            device.waitForIdle()
+            return
         }
         val diagnostic = android.os.ParcelFileDescriptor.AutoCloseInputStream(
             automation.executeShellCommand("dumpsys input_method")
@@ -474,45 +389,114 @@ class PhysicalInputTest {
                     "hintText=", "mCandidatesVisibility=", "mIsInputViewShown=").any { it in line }
             }.joinToString("\n")
         }
-        fail("SKK と入力欄の接続が準備できません。\n$diagnostic")
+        fail("SKK と入力欄の接続が準備できません。selected=$selected, ready=$ready\n$diagnostic")
     }
 
-    private fun awaitRegistration(reading: String) {
-        val automation = configuredAutomation()
+    private fun awaitRegistration(editor: EditText, reading: String) {
         val title = "単語登録：$reading"
-        val deadline = SystemClock.uptimeMillis() + 5000
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (automation.windows.mapNotNull { it.root }.any { root ->
-                    root.packageName?.toString() == SKK_PACKAGE &&
-                        root.findAccessibilityNodeInfosByText(title).any { it.isVisibleToUser && it.text?.toString() == title }
-                }) return
-            SystemClock.sleep(20)
+        val appeared = CompletableFuture<Unit>()
+        val lastEvent = AtomicReference<String?>(null)
+        fun titleIsVisible(): Boolean = automation.windows.any { window ->
+            val root = window.root
+            root?.packageName?.toString() == SKK_PACKAGE &&
+                root.findAccessibilityNodeInfosByViewId(REGISTRATION_TITLE_ID).any { node ->
+                    node.isVisibleToUser && node.text?.toString() == title
+                }
         }
-        fail("辞書検索が完了しても「$title」が表示されません")
+        automation.setOnAccessibilityEventListener { event ->
+            if (!appeared.isDone && (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+                    event.packageName?.toString() == SKK_PACKAGE)) {
+                lastEvent.set("${AccessibilityEvent.eventTypeToString(event.eventType)}, " +
+                    "package=${event.packageName}, windowId=${event.windowId}, uptimeMs=${event.eventTime}")
+                runCatching { if (titleIsVisible()) appeared.complete(Unit) }
+                    .onFailure { appeared.completeExceptionally(it) }
+            }
+        }
+        val visible = try {
+            if (titleIsVisible()) appeared.complete(Unit)
+            appeared.get(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            true
+        } catch (_: TimeoutException) {
+            titleIsVisible()
+        } finally {
+            automation.setOnAccessibilityEventListener(null)
+            appeared.cancel(false)
+        }
+        if (!visible) {
+            fail("「$title」が表示されません。最後のアクセシビリティ通知 ${lastEvent.get() ?: "なし"}\n" +
+                "入力欄 ${editorFailureState(editor)}\nSKK のアクセシビリティ窓 ${registrationWindowState()}\n" +
+                "WindowManager の SKK 物理表示窓 (API ${Build.VERSION.SDK_INT}) ${physicalWindowsState()}")
+        }
     }
 
-    private fun configuredAutomation() = instrumentation.uiAutomation.apply {
-        serviceInfo = serviceInfo.apply {
-            flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
-                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+    private fun editorFailureState(editor: EditText): String = diagnostic {
+        val state = CompletableFuture<String>()
+        val main = Handler(Looper.getMainLooper())
+        val capture = Runnable {
+            state.complete(diagnostic {
+                val editable = editor.text
+                "本文「$editable」、未確定範囲 ${BaseInputConnection.getComposingSpanStart(editable)}.." +
+                    "${BaseInputConnection.getComposingSpanEnd(editable)}、attached=${editor.isAttachedToWindow}、" +
+                    "editorFocused=${editor.hasFocus()}、windowFocused=${editor.hasWindowFocus()}、" +
+                    "served=${isServedEditor(editor)}"
+            })
+        }
+        check(main.post(capture))
+        try {
+            state.get(2, TimeUnit.SECONDS)
+        } finally {
+            main.removeCallbacks(capture)
         }
     }
 
-    private fun selectedIme(automation: android.app.UiAutomation): String =
+    private fun registrationWindowState(): String = diagnostic {
+        automation.windows.mapNotNull { window ->
+            val root = window.root
+            if (root?.packageName?.toString() != SKK_PACKAGE && window.title?.toString()?.startsWith("SKK") != true) {
+                return@mapNotNull null
+            }
+            val titles = root?.findAccessibilityNodeInfosByViewId(REGISTRATION_TITLE_ID)
+                ?.map { "${it.text} (visible=${it.isVisibleToUser})" }
+            "id=${window.id}, title=${window.title}, registration=$titles"
+        }.toString()
+    }
+
+    private fun physicalWindowsState(): String = diagnostic {
+        val windows = ParcelFileDescriptor.AutoCloseInputStream(
+            automation.executeShellCommand("dumpsys -t 2 window windows"),
+        ).bufferedReader().use { it.readText() }
+        if ("WINDOW MANAGER WINDOWS" !in windows || "DUMP TIMEOUT" in windows) {
+            return@diagnostic "窓一覧を取得できません"
+        }
+        // Android 12L 以前は独立したホストがないため、従来の IME 窓と物理入力ポップアップも記録します。
+        windows.split(Regex("(?m)^  Window #\\d+ ")).mapNotNull { block ->
+            val header = block.substringBefore('\n')
+            if ("package=$SKK_PACKAGE " !in block ||
+                listOf("SKK 物理候補ホスト", "SKK 入力ポップアップ", " InputMethod}:").none { it in header }) {
+                return@mapNotNull null
+            }
+            val visibility = block.lineSequence().map(String::trim).filter { line ->
+                listOf("mViewVisibility=", "mHasSurface=", "isOnScreen=", "isVisible=").any { line.startsWith(it) }
+            }.joinToString(", ")
+            "$header $visibility"
+        }.toString()
+    }
+
+    private fun diagnostic(read: () -> String): String =
+        runCatching(read).getOrElse { "取得失敗 (${it.javaClass.simpleName})" }
+
+    private fun selectedIme(): String =
         android.os.ParcelFileDescriptor.AutoCloseInputStream(
             automation.executeShellCommand("settings get secure default_input_method")
         ).bufferedReader().use { it.readText().trim() }
 
     private fun isServedEditor(editor: EditText): Boolean {
-        var served = false
-        instrumentation.runOnMainSync {
-            val manager = editor.context.getSystemService(InputMethodManager::class.java)
-            served = editor.hasFocus() && editor.isAttachedToWindow && manager.isActive(editor)
-        }
-        return served
+        if (!editor.hasFocus() || !editor.hasWindowFocus() || !editor.isAttachedToWindow) return false
+        val manager = editor.context.getSystemService(InputMethodManager::class.java)
+        return manager.isActive(editor) && manager.isAcceptingText
     }
 
-    private fun statusViewIsVisible(automation: android.app.UiAutomation = configuredAutomation()): Boolean =
+    private fun statusViewIsVisible(): Boolean =
         automation.windows.any { window ->
             val root = window.root
             root?.packageName?.toString() == SKK_PACKAGE &&
@@ -534,22 +518,36 @@ class PhysicalInputTest {
         return value
     }
 
-    private fun awaitText(view: TextView, expected: String) {
-        val deadline = SystemClock.uptimeMillis() + 5000
-        while (SystemClock.uptimeMillis() < deadline && text(view) != expected) SystemClock.sleep(20)
-        assertEquals(expected, text(view))
+    private fun awaitText(view: TextView, expected: String, action: () -> Unit = {}) =
+        awaitEditorText(view, expected, UI_TIMEOUT_MS, action)
+
+    private fun awaitComposition(
+        editor: EditText,
+        expected: String,
+        start: Int,
+        end: Int,
+        action: () -> Unit = {},
+    ) {
+        var actual = ""
+        var composingStart = 0
+        var composingEnd = 0
+        val reached = awaitEditorState(editor, UI_TIMEOUT_MS, action = action) {
+            actual = editor.text.toString()
+            composingStart = BaseInputConnection.getComposingSpanStart(editor.text)
+            composingEnd = BaseInputConnection.getComposingSpanEnd(editor.text)
+            actual == expected && composingStart == start && composingEnd == end
+        }
+        assertTrue("本文「$expected」の未確定範囲が $start..$end になりません。" +
+            "最後の観測は本文「$actual」、未確定範囲 $composingStart..$composingEnd です。", reached)
     }
 
     private fun descendants(view: View): List<View> = listOf(view) +
         if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
 
-    private fun descendants(node: AccessibilityNodeInfo?): List<AccessibilityNodeInfo> = when (node) {
-        null -> emptyList()
-        else -> listOf(node) + (0 until node.childCount).flatMap { descendants(node.getChild(it)) }
-    }
-
     private companion object {
         const val SKK_PACKAGE = "se.haya.skk"
         const val SKK_IME = "$SKK_PACKAGE/.SkkInputMethodService"
+        const val REGISTRATION_TITLE_ID = "$SKK_PACKAGE:id/registration_title"
+        const val UI_TIMEOUT_MS = 5000L
     }
 }

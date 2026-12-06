@@ -11,16 +11,20 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import android.view.accessibility.AccessibilityEvent
 import android.widget.EditText
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.UiDevice
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /** 合成入力だけを使用します。通常の結合試験では実行せず、専用スクリプトから起動します。 */
 @RunWith(AndroidJUnit4::class)
@@ -62,8 +66,7 @@ class PerformanceTest {
                         editor = descendants(activity.window.decorView).filterIsInstance<EditText>().first()
                     }
                     focus(activity, editor)
-                    awaitStatus(activity, editor)
-                    samples += (SystemClock.elapsedRealtimeNanos() - started) / 1e6
+                    samples += (awaitStatus(activity, editor) - started) / 1e6
                 }
             }
             report("startup_${name}_ms", samples)
@@ -122,14 +125,14 @@ class PerformanceTest {
     }
 
     private fun focus(activity: InputTestActivity, editor: EditText) {
-        instrumentation.runOnMainSync { editor.requestFocus() }
-        val deadline = SystemClock.uptimeMillis() + 10000
-        var state = editorState(activity, editor)
-        while (SystemClock.uptimeMillis() < deadline && !state.ready) {
-            SystemClock.sleep(10)
+        lateinit var state: EditorState
+        val ready = awaitEditorState(editor, UI_TIMEOUT_MS, action = {
+            instrumentation.runOnMainSync { editor.requestFocus() }
+        }) {
             state = editorState(activity, editor)
+            state.ready
         }
-        assertTrue("入力欄のウィンドウとフォーカスが準備できませんでした。$state", state.ready)
+        assertTrue("入力欄のウィンドウとフォーカスが準備できませんでした。$state", ready)
     }
 
     private data class EditorState(
@@ -147,16 +150,10 @@ class PerformanceTest {
                 !finishing && !destroyed
     }
 
-    private fun editorState(activity: InputTestActivity, editor: EditText): EditorState {
-        lateinit var state: EditorState
-        instrumentation.runOnMainSync {
-            state = EditorState(
-                activity.hasWindowFocus(), editor.isAttachedToWindow, editor.isShown, editor.hasFocus(),
-                editor.width, editor.height, activity.isFinishing, activity.isDestroyed,
-            )
-        }
-        return state
-    }
+    private fun editorState(activity: InputTestActivity, editor: EditText) = EditorState(
+        activity.hasWindowFocus(), editor.isAttachedToWindow, editor.isShown, editor.hasFocus(),
+        editor.width, editor.height, activity.isFinishing, activity.isDestroyed,
+    )
 
     private fun sampleCount(name: String, default: Int, maximum: Int): Int {
         val value = InstrumentationRegistry.getArguments().getString(name) ?: return default
@@ -171,9 +168,9 @@ class PerformanceTest {
         shell(command).lineSequence().filter { line -> keys.any { it in line } }.joinToString("\n")
 
     private fun awaitBoundIme(expected: String) {
-        val deadline = SystemClock.uptimeMillis() + 10000
         var state = ""
-        while (SystemClock.uptimeMillis() < deadline) {
+        // 待避先のサービスの bind 完了は dumpsys で確認してから起動時間を測り始めます。
+        val bound = UiDevice.getInstance(instrumentation).waitForUiState(UI_TIMEOUT_MS) {
             state = diagnostic("dumpsys input_method", listOf("mCurMethodId=", "mCurId=", "mCurMethod="))
             val lines = state.lineSequence().map(String::trim).toList()
             val selected = lines.any { it == "mCurMethodId=$expected" }
@@ -182,22 +179,39 @@ class PerformanceTest {
                     "mHaveConnection=true" in it && "mBoundToMethod=true" in it
             }
             val methodCreated = lines.any { it.startsWith("mCurMethod=") && !it.endsWith("=null") }
-            if (selected && connected && methodCreated) return
-            SystemClock.sleep(10)
+            selected && connected && methodCreated
         }
-        fail("待避用 IME の接続が確立しませんでした。\n$state")
+        assertTrue("待避用 IME の接続が確立しませんでした。\n$state", bound)
     }
 
-    private fun awaitStatus(activity: InputTestActivity, editor: EditText) {
-        val deadline = SystemClock.uptimeMillis() + 10000
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (automation.windows.any { window ->
+    private fun awaitStatus(activity: InputTestActivity, editor: EditText): Long {
+        val automation = automation
+        val observed = CompletableFuture<Long>()
+        fun observeStatus() {
+            if (!observed.isDone && automation.windows.any { window ->
                     val root = window.root
                     root?.packageName?.toString() == target &&
                         root.findAccessibilityNodeInfosByViewId("$target:id/input_status").isNotEmpty()
-                }) return
-            SystemClock.sleep(10)
+                }) {
+                observed.complete(SystemClock.elapsedRealtimeNanos())
+            }
         }
+        automation.setOnAccessibilityEventListener { event ->
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED || event.packageName?.toString() == target) {
+                runCatching { observeStatus() }.onFailure { observed.completeExceptionally(it) }
+            }
+        }
+        val ended = try {
+            // リスナーの登録時点ですでに表示されている場合も、実際に表示を観測した時刻を採用します。
+            observeStatus()
+            observed.get(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            null
+        } finally {
+            automation.setOnAccessibilityEventListener(null)
+            observed.cancel(false)
+        }
+        if (ended != null) return ended
         val windows = automation.windows.joinToString { window ->
             "type=${window.type}, package=${window.root?.packageName}, status=${window.root?.findAccessibilityNodeInfosByViewId("$target:id/input_status")?.size}"
         }
@@ -211,7 +225,9 @@ class PerformanceTest {
         val window = diagnostic("dumpsys window", listOf(
             "mCurrentFocus=", "mFocusedApp=", "mDreamingLockscreen=", "isStatusBarKeyguard=",
         ))
-        fail("測定用 IME の状態表示が現れませんでした。${editorState(activity, editor)}\n" +
+        lateinit var editorSnapshot: EditorState
+        instrumentation.runOnMainSync { editorSnapshot = editorState(activity, editor) }
+        throw AssertionError("測定用 IME の状態表示が現れませんでした。$editorSnapshot\n" +
             "$windows\n$inputMethod\n$activities\n$window")
     }
 
@@ -249,4 +265,8 @@ class PerformanceTest {
 
     private fun descendants(view: View): List<View> = listOf(view) +
         if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
+
+    private companion object {
+        const val UI_TIMEOUT_MS = 10_000L
+    }
 }

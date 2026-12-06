@@ -6,6 +6,7 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.webkit.WebView
 import android.view.MotionEvent
 import android.view.inputmethod.InputMethodManager
 import androidx.test.core.app.ActivityScenario
@@ -26,25 +27,17 @@ object WebEditorAssertions {
             web.awaitPage()
             for (field in listOf("textarea", "contenteditable")) {
                 web.prepare(field, "abc", 2)
-                web.key(KeyEvent.KEYCODE_B)
-                web.await(field, "abc", 1)
-                web.key(KeyEvent.KEYCODE_F)
-                web.await(field, "abc", 2)
-                web.key(KeyEvent.KEYCODE_H)
-                web.await(field, "ac", 1)
-                web.key(KeyEvent.KEYCODE_D)
-                web.await(field, "a", 1)
-                web.key(KeyEvent.KEYCODE_M)
+                web.await(field, "abc", 1) { web.key(KeyEvent.KEYCODE_B) }
+                web.await(field, "abc", 2) { web.key(KeyEvent.KEYCODE_F) }
+                web.await(field, "ac", 1) { web.key(KeyEvent.KEYCODE_H) }
+                web.await(field, "a", 1) { web.key(KeyEvent.KEYCODE_D) }
                 if (field == "textarea") {
-                    web.await(field, "a\n", 2)
-                    web.key(KeyEvent.KEYCODE_B)
-                    web.await(field, "a\n", 1)
-                    web.key(KeyEvent.KEYCODE_F)
-                    web.await(field, "a\n", 2)
+                    web.await(field, "a\n", 2) { web.key(KeyEvent.KEYCODE_M) }
+                    web.await(field, "a\n", 1) { web.key(KeyEvent.KEYCODE_B) }
+                    web.await(field, "a\n", 2) { web.key(KeyEvent.KEYCODE_F) }
                 } else {
-                    web.awaitChangedHtml(field, "a")
-                    web.key(KeyEvent.KEYCODE_H)
-                    web.awaitBackspaceAfterNewline(field)
+                    web.awaitChangedHtml(field, "a") { web.key(KeyEvent.KEYCODE_M) }
+                    web.awaitBackspaceAfterNewline(field) { web.key(KeyEvent.KEYCODE_H) }
                 }
                 assertEquals("C-m がフォームを送信しました: $field", 0, web.snapshot(field).getInt("submits"))
             }
@@ -57,10 +50,8 @@ object WebEditorAssertions {
     ) {
         private var htmlAfterNewline = ""
 
-        fun awaitPage() = poll("WebView のローカルページを読み込めません") {
-            var loaded = false
-            scenario.onActivity { loaded = it.pageLoaded }
-            loaded
+        fun awaitPage() = awaitHost("WebView のローカルページを読み込めません") { activity, ready ->
+            if (activity.pageLoaded) ready()
         }
 
         fun prepare(field: String, text: String, cursor: Int) {
@@ -81,75 +72,54 @@ object WebEditorAssertions {
             val time = SystemClock.uptimeMillis()
             val down = MotionEvent.obtain(time, time, MotionEvent.ACTION_DOWN, x, y, 0)
             val up = MotionEvent.obtain(time, time + 30, MotionEvent.ACTION_UP, x, y, 0)
-            instrumentation.sendPointerSync(down)
-            instrumentation.sendPointerSync(up)
-            down.recycle()
-            up.recycle()
-            poll("WebView の入力欄へのタップが反映されません: $field", {
-                js("JSON.stringify({clicks:window.skkClicks,last:window.skkLastClick,active:document.activeElement.id})")
-            }) {
-                val click = JSONObject(js("""JSON.stringify({clicks:window.skkClicks,
-                    last:window.skkLastClick,active:document.activeElement.id})"""))
-                click.getInt("clicks") > previousClicks && click.getString("last") == field &&
-                    click.getString("active") == field
-            }
-            poll("WebView の入力欄が IME に接続されません: $field") {
-                var active = false
-                scenario.onActivity { activity ->
-                    active = activity.webView.hasFocus() &&
-                        activity.getSystemService(InputMethodManager::class.java).isActive(activity.webView)
+            try {
+                awaitDom(field, "WebView の入力欄へのタップが反映されません", {
+                    instrumentation.sendPointerSync(down)
+                    instrumentation.sendPointerSync(up)
+                }) { state ->
+                    state.getInt("clicks") > previousClicks && state.getString("last") == field && state.getBoolean("focused")
                 }
-                active
+            } finally {
+                down.recycle()
+                up.recycle()
             }
-            js(if (field == "textarea") {
-                "document.getElementById('$field').setSelectionRange($cursor,$cursor);true"
-            } else {
-                """(function(){const e=document.getElementById('$field'),r=document.createRange();
-                    r.setStart(e.firstChild,$cursor);r.collapse(true);const s=window.getSelection();
-                    s.removeAllRanges();s.addRange(r);return true})()"""
-            })
-            await(field, text, cursor)
-            var previousConnection = -1
-            var restartAttempts = 0
-            fun restartForPreparedCaret() {
+            awaitHost("WebView の入力欄が IME に接続されません: $field") { activity, ready ->
+                if (activity.webView.hasFocus() &&
+                    activity.getSystemService(InputMethodManager::class.java).isActive(activity.webView)) ready()
+            }
+            await(field, text, cursor) {
+                js(if (field == "textarea") {
+                    "document.getElementById('$field').setSelectionRange($cursor,$cursor);true"
+                } else {
+                    """(function(){const e=document.getElementById('$field'),r=document.createRange();
+                        r.setStart(e.firstChild,$cursor);r.collapse(true);const s=window.getSelection();
+                        s.removeAllRanges();s.addRange(r);return true})()"""
+                })
+            }
+            // 選択を反映した描画が Chromium に届いてから、新しい入力接続を一度だけ作成します。
+            val drawn = CountDownLatch(1)
+            scenario.onActivity { activity ->
+                activity.webView.postVisualStateCallback(0, object : WebView.VisualStateCallback() {
+                    override fun onComplete(requestId: Long) { drawn.countDown() }
+                })
+            }
+            check(drawn.await(8, TimeUnit.SECONDS)) { "WebView の選択描画が完了しません: $field" }
+            var previousConnection = Int.MAX_VALUE
+            awaitHost("WebView の新しい入力接続が準備されません: $field", {
                 scenario.onActivity { activity ->
                     previousConnection = activity.connectionSerial
                     activity.getSystemService(InputMethodManager::class.java).restartInput(activity.webView)
                 }
-                restartAttempts++
+            }) { activity, ready ->
+                if (activity.connectionSerial > previousConnection && activity.monitoredConnectionSerial == activity.connectionSerial &&
+                    activity.getSystemService(InputMethodManager::class.java).isActive(activity.webView)) ready()
             }
-            restartForPreparedCaret()
-            poll("WebView の新しい入力接続が準備されません: $field", {
-                var detail = ""
-                scenario.onActivity { activity ->
-                    detail = "serial=${activity.connectionSerial}, " +
-                        "monitoredSerial=${activity.monitoredConnectionSerial}, " +
-                        "initialSelection=[${activity.connectionSelectionStart}, ${activity.connectionSelectionEnd}]"
-                }
-                "$detail; restartAttempts=$restartAttempts; dom=${snapshot(field)}"
-            }) {
-                var ready = false
-                var newConnection = false
-                var selectionMatches = false
-                scenario.onActivity { activity ->
-                    val currentSerial = activity.connectionSerial
-                    newConnection = currentSerial > previousConnection
-                    selectionMatches =
-                        (activity.connectionSelectionStart < 0 || activity.connectionSelectionStart == cursor) &&
-                        (activity.connectionSelectionEnd < 0 || activity.connectionSelectionEnd == cursor)
-                    val imeProcessedConnection = activity.monitoredConnectionSerial == currentSerial
-                    ready = newConnection && selectionMatches && imeProcessedConnection &&
-                        activity.getSystemService(InputMethodManager::class.java).isActive(activity.webView)
-                }
-                val current = snapshot(field)
-                val domMatches = current.getBoolean("focused") && current.getString("text") == text &&
-                    current.getInt("start") == cursor && current.getInt("end") == cursor
-                if (newConnection && !selectionMatches && domMatches && restartAttempts < 8) {
-                    // WebView が古い EditorInfo を返したときだけ、設定中の接続を作り直します。
-                    restartForPreparedCaret()
-                }
-                ready && domMatches
+            scenario.onActivity { activity ->
+                assertTrue("WebView の接続開始時の選択が違います: $field / ${activity.connectionSelectionStart}, ${activity.connectionSelectionEnd}",
+                    (activity.connectionSelectionStart < 0 || activity.connectionSelectionStart == cursor) &&
+                        (activity.connectionSelectionEnd < 0 || activity.connectionSelectionEnd == cursor))
             }
+            await(field, text, cursor)
         }
 
         fun key(code: Int) {
@@ -161,41 +131,34 @@ object WebEditorAssertions {
                 code, 0, meta, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, InputDevice.SOURCE_KEYBOARD))
         }
 
-        fun await(field: String, text: String, cursor: Int) = poll(
-            "WebView 編集結果が一致しません: $field / $text / $cursor",
-            { snapshot(field).toString() },
-        ) {
-            val value = snapshot(field)
-            value.getString("text") == text && value.getInt("start") == cursor &&
-                value.getInt("end") == cursor && value.getBoolean("focused")
-        }
-
-        fun awaitChangedHtml(field: String, previous: String) = poll(
-            "contenteditable の C-m が改行を挿入しません",
-            { snapshot(field).toString() },
-        ) {
-            val value = snapshot(field)
-            val text = value.getString("text")
-            val html = value.getString("html")
-            val lineBreak = text.contains('\n') || value.getString("innerText").contains('\n') ||
-                Regex("<(br|div|p)(?=[\\s>])", RegexOption.IGNORE_CASE).containsMatchIn(html)
-            (lineBreak && html != previous && value.getBoolean("focused") && value.getBoolean("collapsed") &&
-                value.getBoolean("within")).also {
-                if (it) htmlAfterNewline = value.getString("html")
+        fun await(field: String, text: String, cursor: Int, action: () -> Unit = {}) =
+            awaitDom(field, "WebView 編集結果が一致しません: $text / $cursor", action) { value ->
+                value.getString("text") == text && value.getInt("start") == cursor &&
+                    value.getInt("end") == cursor && value.getBoolean("focused")
             }
-        }
 
-        fun awaitBackspaceAfterNewline(field: String) = poll(
-            "contenteditable の C-m 後に編集を継続できません",
-            { snapshot(field).toString() },
-        ) {
-            val value = snapshot(field)
-            value.getString("html") != htmlAfterNewline && value.getString("text") == "a" &&
-                value.getString("innerText") == "a" && value.getInt("logicalCursor") == 1 &&
-                value.getBoolean("focused") && value.getBoolean("collapsed") && value.getBoolean("within")
-        }
+        fun awaitChangedHtml(field: String, previous: String, action: () -> Unit) =
+            awaitDom(field, "contenteditable の C-m が改行を挿入しません", action) { value ->
+                val text = value.getString("text")
+                val html = value.getString("html")
+                val lineBreak = text.contains('\n') || value.getString("innerText").contains('\n') ||
+                    Regex("<(br|div|p)(?=[\\s>])", RegexOption.IGNORE_CASE).containsMatchIn(html)
+                (lineBreak && html != previous && value.getBoolean("focused") && value.getBoolean("collapsed") &&
+                    value.getBoolean("within")).also {
+                    if (it) htmlAfterNewline = value.getString("html")
+                }
+            }
 
-        fun snapshot(field: String): JSONObject = JSONObject(js("""(function(){
+        fun awaitBackspaceAfterNewline(field: String, action: () -> Unit) =
+            awaitDom(field, "contenteditable の C-m 後に編集を継続できません", action) { value ->
+                value.getString("html") != htmlAfterNewline && value.getString("text") == "a" &&
+                    value.getString("innerText") == "a" && value.getInt("logicalCursor") == 1 &&
+                    value.getBoolean("focused") && value.getBoolean("collapsed") && value.getBoolean("within")
+            }
+
+        fun snapshot(field: String): JSONObject = JSONObject(js(snapshotScript(field)))
+
+        private fun snapshotScript(field: String) = """(function(){
             const e=document.getElementById('$field'),s=window.getSelection(),r=s.rangeCount?s.getRangeAt(0):null;
             const start='$field'==='textarea'?e.selectionStart:(r&&r.startContainer===e.firstChild?r.startOffset:-1);
             const end='$field'==='textarea'?e.selectionEnd:(r&&r.endContainer===e.firstChild?r.endOffset:-1);
@@ -206,7 +169,7 @@ object WebEditorAssertions {
                 logicalCursor:before?before.toString().length:-1,
                 focused:document.activeElement===e,collapsed:s?s.isCollapsed:false,
                 within:s?e.contains(s.anchorNode):false,
-                submits:window.submits})})()"""))
+                submits:window.submits,clicks:window.skkClicks,last:window.skkLastClick})})()"""
 
         private fun js(script: String): String {
             val latch = CountDownLatch(1)
@@ -218,13 +181,28 @@ object WebEditorAssertions {
             return JSONTokener(checkNotNull(result)).nextValue().toString()
         }
 
-        private fun poll(message: String, detail: () -> String = { "" }, condition: () -> Boolean) {
-            val deadline = SystemClock.uptimeMillis() + 8_000
-            while (SystemClock.uptimeMillis() < deadline) {
-                if (condition()) return
-                SystemClock.sleep(50)
+        private fun awaitDom(field: String, message: String, action: () -> Unit, matches: (JSONObject) -> Boolean) {
+            awaitHost("$message ($field)", action, detail = { snapshot(field).toString() }) { activity, ready ->
+                activity.webView.evaluateJavascript(snapshotScript(field)) { value ->
+                    val decoded = JSONTokener(value).nextValue()
+                    if (decoded is String && matches(JSONObject(decoded))) ready()
+                }
             }
-            throw AssertionError("$message; actual=${detail()}")
+        }
+
+        private fun awaitHost(message: String, action: () -> Unit = {}, detail: () -> String = { "" },
+            inspect: (WebInputTestActivity, () -> Unit) -> Unit) {
+            val reached = CountDownLatch(1)
+            try {
+                scenario.onActivity { activity ->
+                    activity.onHostChanged = { inspect(activity, reached::countDown) }
+                }
+                action()
+                scenario.onActivity { it.onHostChanged?.invoke() }
+                check(reached.await(8, TimeUnit.SECONDS)) { "$message ${detail()}" }
+            } finally {
+                scenario.onActivity { it.onHostChanged = null }
+            }
         }
     }
 }

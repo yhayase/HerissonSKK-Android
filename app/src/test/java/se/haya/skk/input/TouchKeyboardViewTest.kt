@@ -20,7 +20,9 @@ import android.widget.TextView
 import se.haya.skk.SkkInputMethodService
 import se.haya.skk.TouchCandidateOverlay
 import se.haya.skk.core.BasicSkkAction
+import se.haya.skk.core.BasicSkkEngine
 import se.haya.skk.core.InputMode
+import se.haya.skk.core.InputPhase
 import se.haya.skk.core.editing.EditCommand
 import se.haya.skk.settings.ScreenKeyboardLayout
 import se.haya.skk.settings.TouchKeyboardSettings
@@ -1122,28 +1124,62 @@ class TouchKeyboardViewTest {
     }
 
     @Test @Config(qualifiers = "land-hdpi") fun `固定距離の小さな揺れはキー寸法を変えてもタップになる`() {
-        for ((width, height) in listOf(24 to 28, 80 to 120, 120 to 48)) {
-            val commands = mutableListOf<TouchKeyboardCommand>()
-            val keyboard = view(commands)
-            val q = key(keyboard, "q")
-            q.layout(0, 0, width, height)
-            val density = q.resources.displayMetrics.density
-            event(q, MotionEvent.ACTION_DOWN)
-            event(q, MotionEvent.ACTION_MOVE, y = 10f - 12f * density)
-            event(q, MotionEvent.ACTION_UP, y = 10f - 20f * density)
-            assertEquals(listOf(TouchKeyboardCommand.Skk(BasicSkkAction.Text("q"))), commands)
-        }
-    }
-    @Test fun `離す座標だけの上移動と横移動は文字を送らない`() {
         val commands = mutableListOf<TouchKeyboardCommand>()
         val keyboard = view(commands)
-        val q = key(keyboard, "q")
-        event(q, MotionEvent.ACTION_DOWN)
-        event(q, MotionEvent.ACTION_UP, y = -80f)
-        event(q, MotionEvent.ACTION_DOWN)
-        event(q, MotionEvent.ACTION_MOVE, x = 90f)
-        event(q, MotionEvent.ACTION_UP, x = 90f)
+        for ((width, height) in listOf(24 to 28, 80 to 120, 120 to 48)) {
+            for ((label, moveDp) in listOf("q" to -12f, "a" to 12f)) {
+                val source = key(keyboard, label)
+                source.layout(0, 0, width, height)
+                val density = source.resources.displayMetrics.density
+                event(source, MotionEvent.ACTION_DOWN)
+                event(source, MotionEvent.ACTION_MOVE, y = 10f + moveDp * density)
+                event(source, MotionEvent.ACTION_UP, y = 10f - 20f * density)
+                assertEquals(TouchKeyboardCommand.Skk(BasicSkkAction.Text(label)), commands.single())
+                commands.clear()
+            }
+        }
+    }
+    @Test fun `離す位置だけの上移動と横移動と距離上限からの復帰は文字を送らない`() {
+        val commands = mutableListOf<TouchKeyboardCommand>()
+        val keyboard = view(commands)
+        val a = key(keyboard, "a")
+        val density = a.resources.displayMetrics.density
+        event(a, MotionEvent.ACTION_DOWN)
+        event(a, MotionEvent.ACTION_UP, y = 10f - 32f * density)
         assertTrue(commands.isEmpty())
+
+        event(a, MotionEvent.ACTION_DOWN)
+        event(a, MotionEvent.ACTION_MOVE, x = 10f + 32f * density)
+        event(a, MotionEvent.ACTION_UP, x = 10f + 32f * density)
+        assertTrue(commands.isEmpty())
+
+        event(a, MotionEvent.ACTION_DOWN)
+        event(a, MotionEvent.ACTION_MOVE, y = 10f - 260f * density)
+        event(a, MotionEvent.ACTION_MOVE)
+        event(a, MotionEvent.ACTION_UP)
+        assertTrue(commands.isEmpty())
+    }
+
+    @Test fun `確定した上方向は反対側で離しても大文字を送り下方向は数字を送る`() {
+        val commands = mutableListOf<TouchKeyboardCommand>()
+        val keyboard = view(commands)
+        val a = key(keyboard, "a")
+        val density = a.resources.displayMetrics.density
+        event(a, MotionEvent.ACTION_DOWN)
+        event(a, MotionEvent.ACTION_MOVE, y = 10f - 32f * density)
+        event(a, MotionEvent.ACTION_UP, y = 10f + 20f * density)
+        val uppercase = (commands.single() as TouchKeyboardCommand.Skk).action
+        assertEquals(BasicSkkAction.Text("A"), uppercase)
+        val engine = BasicSkkEngine { emptyList() }
+        engine.dispatch(uppercase)
+        assertEquals(InputPhase.READING, engine.state.phase)
+        assertEquals("あ", engine.dispatch(BasicSkkAction.Enter).commit)
+        commands.clear()
+
+        flick(key(keyboard, "q"), 32f * density)
+        val digit = (commands.single() as TouchKeyboardCommand.Skk).action
+        assertEquals(BasicSkkAction.Text("1"), digit)
+        assertEquals("1", engine.dispatch(digit).commit)
     }
 
     @Test fun `離すイベントの接触履歴で確定した方向は最後の揺れで変わらない`() {
