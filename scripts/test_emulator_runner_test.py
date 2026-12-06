@@ -54,6 +54,10 @@ class InstrumentationLogTest(unittest.TestCase):
         run = subprocess.run
 
         def run_child(command, **kwargs):
+            if command[3:] == ["exec-out", "screencap", "-p"]:
+                return subprocess.CompletedProcess(command, 0, b"screenshot")
+            if command[3:] == ["shell", "dumpsys", "window", "windows"]:
+                return subprocess.CompletedProcess(command, 0, b"windows")
             self.assertEqual(["adb", "-s", "emulator-5584", "shell", "am", "instrument", "-w", "-r",
                               "-e", "class", self.TARGET, self.RUNNER], command)
             return run([sys.executable, "-c", program], **kwargs)
@@ -71,6 +75,7 @@ class InstrumentationLogTest(unittest.TestCase):
             path = Path(directory) / "instrumentation.txt"
             self.assertEqual(result, self.run_with_child(f"import os; os.write(1, {raw_result!r})", path))
             self.assertEqual(raw_result, path.read_bytes())
+            self.assertFalse(path.with_suffix(".failure.png").exists())
 
     def test_instrumentation_timeout_keeps_partial_output_written_while_running(self):
         partial = b"status from stdout\r\npartial from stderr"
@@ -88,6 +93,8 @@ class InstrumentationLogTest(unittest.TestCase):
                 self.run_with_child(program, path, timeout=1)
             self.assertEqual(124, error.exception.code)
             self.assertEqual(partial, path.read_bytes())
+            self.assertEqual(b"screenshot", path.with_suffix(".failure.png").read_bytes())
+            self.assertEqual(b"windows", path.with_suffix(".failure-windows.txt").read_bytes())
             self.assertIn("タイムアウト", stderr.getvalue())
             self.assertIn(self.TARGET, stderr.getvalue())
 
