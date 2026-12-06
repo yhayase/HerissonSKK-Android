@@ -103,9 +103,7 @@ class PhysicalPopupLifecycleTest {
         ActivityScenario.launch(StableEditorActivity::class.java).use { scenario ->
             lateinit var editor: EditText
             scenario.onActivity { editor = it.editor }
-            awaitEditorConnection(editor)
-            type("Mitorokupamyu ")
-            waitUntil { imeContains("単語登録") }
+            openPhysicalRegistration(editor)
             block(scenario, editor)
         }
     }
@@ -160,9 +158,7 @@ class PhysicalPopupLifecycleTest {
         ActivityScenario.launch(StableEditorActivity::class.java).use { scenario ->
             lateinit var editor: EditText
             scenario.onActivity { editor = it.editor }
-            awaitEditorConnection(editor)
-            type("Mitorokupamyu ")
-            waitUntil { imeContains("単語登録：みとろくぱみゅ") }
+            openPhysicalRegistration(editor)
             type("Goropazu ")
             waitUntil { imeContains("単語登録：ごろぱず") }
             var before = ""
@@ -186,9 +182,7 @@ class PhysicalPopupLifecycleTest {
         ActivityScenario.launch(StableEditorActivity::class.java).use { scenario ->
             lateinit var first: EditText
             scenario.onActivity { first = it.editor }
-            awaitEditorConnection(first)
-            type("Mitorokupamyu ")
-            waitUntil { imeContains("単語登録：みとろくぱみゅ") }
+            openPhysicalRegistration(first)
             lateinit var second: EditText
             scenario.onActivity {
                 it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
@@ -209,11 +203,23 @@ class PhysicalPopupLifecycleTest {
         }
     }
 
+    private fun openPhysicalRegistration(editor: EditText) {
+        awaitEditorConnection(editor)
+        awaitEditorText(editor, "みとろくぱみゅ", 10_000) { type("Mitorokupamyu") }
+        type(" ")
+        waitUntil(message = { "読みを送ったあと単語登録が開きませんでした。登録欄=[${registrationText()}]" }) {
+            imeContains("単語登録：みとろくぱみゅ")
+        }
+    }
+
     private fun awaitEditorConnection(editor: EditText) {
         assertTrue("入力先へ接続しません", awaitEditorState(editor, 10_000) {
-            editor.hasWindowFocus() &&
-                editor.context.getSystemService(InputMethodManager::class.java).isActive(editor)
+            val manager = editor.context.getSystemService(InputMethodManager::class.java)
+            editor.isAttachedToWindow && editor.hasFocus() && editor.hasWindowFocus() &&
+                manager.isActive(editor) && manager.isAcceptingText
         })
+        // 入力先がテキストを受け取れるようになってから、OS のウィンドウ遷移を同期します。
+        device.waitForIdle()
     }
 
     private fun registrationText(): String? = automation.windows.mapNotNull { it.root }
