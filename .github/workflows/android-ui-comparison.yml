@@ -15,10 +15,10 @@ jobs:
     env:
       SKK_CI_CENTRAL_MIRROR: '1'
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551e30af803
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551e30af803
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: 7ae76bd5bd7d4aa4ec90347aa191cd141b5f27e4
           path: before
