@@ -216,7 +216,7 @@ class EditorSession(
     }
 
     private fun dictionaryOperation(attempt: Int = 0, scope: DictionaryReadScope? = null,
-        operation: () -> Boolean): Boolean {
+        immediate: (() -> Boolean)? = null, operation: () -> Boolean): Boolean {
         if (dictionaryReadPending) {
             enqueueDictionaryOperation(operation)
             return true
@@ -224,7 +224,7 @@ class EditorSession(
         val readScope = scope ?: DictionaryReadScope()
         var deferred = false
         return try {
-            readScope.run(operation)
+            readScope.run(immediate ?: operation)
         } catch (pending: DeferredDictionaryReadException) {
             if (attempt >= MAX_DICTIONARY_RETRIES) {
                 failDictionaryRead("辞書の検索を完了できませんでした。入力をやり直してください")
@@ -251,7 +251,7 @@ class EditorSession(
                             onStateChanged()
                             return@callback
                         }
-                        dictionaryOperation(attempt + 1, readScope, operation)
+                        dictionaryOperation(attempt + 1, readScope, operation = operation)
                         while (!dictionaryReadPending && queuedDictionaryOperations.isNotEmpty()) {
                             dictionaryOperation(operation = queuedDictionaryOperations.removeFirst())
                         }
@@ -495,7 +495,12 @@ class EditorSession(
 
     // 物理キーの通常入力は独立した入力として保留中の外部編集を無効化します。
     // タッチ入力同士の順序保証は handleTouch の待機列で行います。
-    fun handle(action: BasicSkkAction): Boolean {
+    fun handle(action: BasicSkkAction): Boolean = handle(action, null)
+
+    internal fun handlePhysicalKey(action: BasicSkkAction, afterAcknowledgment: (() -> Unit) -> Unit): Boolean =
+        handle(action, afterAcknowledgment.takeUnless { action == BasicSkkAction.Enter })
+
+    private fun handle(action: BasicSkkAction, afterAcknowledgment: ((() -> Unit) -> Unit)?): Boolean {
         if (action != BasicSkkAction.Edit(EditCommand.KILL_LINE) && action != BasicSkkAction.RefreshPrediction) editPort.breakKillChain()
         if (!active || protectedInput || failed) return false
         if (action is BasicSkkAction.Edit && !acceptsEmacsEdit()) return false
@@ -503,7 +508,9 @@ class EditorSession(
             if (releaseChangedDictionaryComposition()) return true
             invalidateDictionaryRead()
         }
-        return dictionaryOperation { handleReady(action) }
+        // 辞書待ちの再試行には、現在の物理キーの応答に属する処理を引き継ぎません。
+        val immediate = afterAcknowledgment?.let { { handleReady(action, it) } }
+        return dictionaryOperation(immediate = immediate) { handleReady(action) }
     }
 
     /** 通常入力の確定後だけ、同じ Enter を入力欄の改行・アクションとして続けます。 */
@@ -635,6 +642,8 @@ class EditorSession(
             try { handleTouchReady(action, forwardConfirmedEnter) } finally { dispatchingTouch = false }
         }
     }
+
+    internal fun usesTouchCandidatePresentation(enabled: Boolean): Boolean = touchCandidatePresentation == enabled
 
     /** 画面候補では入力先に読みを残し、物理候補では従来どおり選択候補を表示します。 */
     fun setTouchCandidatePresentation(enabled: Boolean): Boolean {
@@ -832,7 +841,7 @@ class EditorSession(
             view.deletion == null && !confirmOnlyEnter &&
             (engine.state.phase != InputPhase.IDLE || engine.state.pendingRomaji.isNotEmpty())
 
-    private fun handleReady(action: BasicSkkAction): Boolean {
+    private fun handleReady(action: BasicSkkAction, afterAcknowledgment: ((() -> Unit) -> Unit)? = null): Boolean {
         if (action != BasicSkkAction.Edit(EditCommand.KILL_LINE) && action != BasicSkkAction.RefreshPrediction) {
             editPort.breakKillChain()
         }
@@ -871,7 +880,8 @@ class EditorSession(
         val deleteCommittedCandidate = action == BasicSkkAction.Backspace &&
             engine.state.registrationDepth == 0 && view.candidate?.menu?.isEmpty() == true
         val result = engine.dispatch(action)
-        val handled = applyResult(result)
+        val handled = applyResult(result,
+            afterAcknowledgment?.takeIf { result.commit == null || action is BasicSkkAction.Text })
         if (handled && deleteCommittedCandidate && active && !failed) {
             result.commit?.let { committed ->
                 val plan = se.haya.skk.core.editing.Editing.plan(
@@ -1035,7 +1045,7 @@ class EditorSession(
         }
     }
 
-    private fun applyResult(result: BasicSkkResult): Boolean {
+    private fun applyResult(result: BasicSkkResult, afterAcknowledgment: ((() -> Unit) -> Unit)? = null): Boolean {
         if (!result.handled) return false
         clearTouchComposition()
         cachedConfigurationCheckpoint = null
@@ -1074,7 +1084,16 @@ class EditorSession(
         } finally {
             connection.endBatchEdit()
         }
-        refreshConfigurationCheckpoint()
+        val canRefreshAfterAcknowledgment = if (result.commit == null) canCacheConfigurationCheckpoint()
+            else !hasEditorComposition && !hasComposition
+        if (afterAcknowledgment != null && result.effects.isEmpty() &&
+            result.view.prediction?.hasMore != true && canRefreshAfterAcknowledgment) {
+            // 本文の更新は済んでいます。構成変更用の取得と描画をキー応答の直後へ移します。
+            // 効果や予測候補の追加がある場合は、通知より先に取得する順序を保ちます。
+            afterAcknowledgment(::refreshConfigurationCheckpoint)
+        } else {
+            refreshConfigurationCheckpoint()
+        }
         result.effects.forEach { effect ->
             when (effect) {
                 is BasicSkkEffect.SaveRegistration -> {

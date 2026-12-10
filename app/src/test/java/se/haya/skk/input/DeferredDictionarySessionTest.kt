@@ -276,10 +276,10 @@ class DeferredDictionarySessionTest {
 
     private fun serviceKey(session: EditorSession, code: Int, service: se.haya.skk.SkkInputMethodService, meta: Int = 0): Boolean {
         val method = service.javaClass.getDeclaredMethod("handleConfiguredKey", EditorSession::class.java,
-            KeyEvent::class.java, Boolean::class.javaPrimitiveType)
+            KeyEvent::class.java, Boolean::class.javaPrimitiveType, Function1::class.java)
         method.isAccessible = true
         return method.invoke(service, session, KeyEvent(1, 1, KeyEvent.ACTION_DOWN, code, 0, meta,
-            android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0), false) as Boolean
+            android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0), false, null) as Boolean
     }
 
     private fun service(): se.haya.skk.SkkInputMethodService {

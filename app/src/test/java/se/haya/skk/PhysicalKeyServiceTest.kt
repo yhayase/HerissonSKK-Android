@@ -1,8 +1,12 @@
 package se.haya.skk
 
+import android.content.res.Configuration
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.text.Editable
 import android.text.Selection
+import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
@@ -10,25 +14,178 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.ExtractedText
 import android.view.inputmethod.ExtractedTextRequest
 import java.time.Duration
+import java.util.concurrent.Executor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import se.haya.skk.core.BasicSkkAction
+import se.haya.skk.core.BasicSkkDictionary
+import se.haya.skk.core.DictionaryCandidate
+import se.haya.skk.core.dictionary.DeferredDictionaryReadException
 import se.haya.skk.input.EditorSession
 import se.haya.skk.input.TouchKeyboardCommand
 import se.haya.skk.settings.CustomizationSettings
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [30])
+@Config(sdk = [30, 35], shadows = [CandidateStatusServiceTest.ConnectedPhysicalKeyboard::class])
 class PhysicalKeyServiceTest {
+    @Test fun `物理キーの本文更新と応答の後で構成変更用の本文全体を取得して描画する`() {
+        val events = mutableListOf<String>()
+        withEditor(events, initialText = "末尾") { service, connection ->
+            val current = ReflectionHelpers.getField<EditorSession>(service, "session")
+            Handler(Looper.getMainLooper()).post { events += "queued" }
+            service.onCreateInputMethodSessionInterface().dispatchKeyEvent(42, key(KeyEvent.KEYCODE_N, physical = true)) { seq, handled ->
+                assertEquals(42, seq)
+                assertTrue(handled)
+                assertEquals("n末尾", connection.editable.toString())
+                assertNull(current.configurationCheckpoint())
+                events += "ack"
+            }
+
+            assertEquals(listOf("compose:n", "ack"), events)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf("compose:n", "ack", "snapshot", "render", "queued"), events)
+            assertEquals("n末尾", requireNotNull(current.configurationCheckpoint()).snapshotText)
+        }
+    }
+
+    @Test fun `表示切替で発行する合成更新もキーの応答前に完了する`() {
+        val events = mutableListOf<String>()
+        withEditor(events) { service, connection ->
+            val current = ReflectionHelpers.getField<EditorSession>(service, "session")
+            assertTrue(current.setTouchCandidatePresentation(true))
+            events.clear()
+            service.onCreateInputMethodSessionInterface().dispatchKeyEvent(1, key(KeyEvent.KEYCODE_N, physical = true)) { _, handled ->
+                assertTrue(handled)
+                events += "ack"
+            }
+
+            val expected = listOf("compose:n", "snapshot", "compose:n", "snapshot", "render", "ack")
+            assertEquals(expected, events)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(expected, events)
+            assertEquals("n", connection.editable.toString())
+        }
+    }
+
+    @Test fun `同じ配送で次のキーが届いた場合は前の取得と文字確定を次の応答より先に行う`() {
+        val events = mutableListOf<String>()
+        withEditor(events) { service, connection ->
+            val dispatch = service.onCreateInputMethodSessionInterface()
+            dispatch.dispatchKeyEvent(1, key(KeyEvent.KEYCODE_M, physical = true)) { _, handled ->
+                assertTrue(handled)
+                events += "ack:1"
+            }
+            dispatch.dispatchKeyEvent(2, key(KeyEvent.KEYCODE_I, physical = true)) { _, handled ->
+                assertTrue(handled)
+                assertEquals("み", connection.editable.toString())
+                events += "ack:2"
+            }
+
+            val throughAcknowledgment = listOf("compose:m", "ack:1", "snapshot", "render", "commit:み", "ack:2")
+            assertEquals(throughAcknowledgment, events)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(throughAcknowledgment + "render", events)
+        }
+    }
+
+    @Test fun `選択通知と構成変更は応答済みのキーの取得を先に完了する`() {
+        for (rotate in listOf(false, true)) {
+            val events = mutableListOf<String>()
+            withEditor(events) { service, _ ->
+                val current = ReflectionHelpers.getField<EditorSession>(service, "session")
+                service.onCreateInputMethodSessionInterface().dispatchKeyEvent(1, key(KeyEvent.KEYCODE_N, physical = true)) { _, handled ->
+                    assertTrue(handled)
+                    events += "ack"
+                }
+                assertNull(current.configurationCheckpoint())
+
+                if (rotate) service.onConfigurationChanged(Configuration(service.resources.configuration))
+                else service.onUpdateSelection(0, 0, 1, 1, 0, 1)
+
+                assertEquals(listOf("compose:n", "ack", "snapshot", "render"), events.take(4))
+                assertEquals("n", requireNotNull(current.configurationCheckpoint()).snapshotText)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(1, events.count { it == "snapshot" })
+            }
+        }
+    }
+
+    @Test fun `未処理と期限超過のキーは編集せず一度だけ未処理と応答する`() {
+        val events = mutableListOf<String>()
+        withEditor(events) { service, connection ->
+            val dispatch = service.onCreateInputMethodSessionInterface()
+            dispatch.dispatchKeyEvent(1, key(KeyEvent.KEYCODE_SHIFT_LEFT, physical = true)) { seq, handled ->
+                assertEquals(1, seq)
+                assertFalse(handled)
+                events += "ack"
+            }
+            assertEquals(listOf("render", "ack"), events)
+            assertEquals("", connection.editable.toString())
+            events.clear()
+
+            val expired = key(KeyEvent.KEYCODE_N, physical = true)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(2_500))
+            dispatch.dispatchKeyEvent(2, expired) { seq, handled ->
+                assertEquals(2, seq)
+                assertFalse(handled)
+                events += "ack"
+            }
+            assertEquals(listOf("ack"), events)
+            assertEquals("", connection.editable.toString())
+        }
+    }
+
+    @Test fun `辞書検索の再試行は同期通知と遅延通知のどちらでも元の応答に処理を残さない`() {
+        for (completeInline in listOf(false, true)) {
+            val events = mutableListOf<String>()
+            val tasks = ArrayDeque<Runnable>()
+            var loaded = false
+            val createSession: (BaseInputConnection) -> EditorSession = { connection ->
+                EditorSession(0, connection, false, false, 0, 0,
+                    dictionary = BasicSkkDictionary {
+                        if (!loaded) throw DeferredDictionaryReadException { loaded = true }
+                        listOf(DictionaryCandidate("日本"))
+                    }, onStateChanged = { events += "session render" },
+                    callbackExecutor = Executor { it.run() },
+                    dictionaryExecutor = Executor { if (completeInline) it.run() else tasks.addLast(it) })
+            }
+            withEditor(events, createSession = createSession) { service, connection ->
+                val current = ReflectionHelpers.getField<EditorSession>(service, "session")
+                assertTrue(current.handle(BasicSkkAction.Text("Nihon")))
+                events.clear()
+                service.onCreateInputMethodSessionInterface().dispatchKeyEvent(3, key(KeyEvent.KEYCODE_SPACE, physical = true)) { seq, handled ->
+                    assertEquals(3, seq)
+                    assertTrue(handled)
+                    events += "ack"
+                }
+
+                val retry = listOf("compose:日本", "snapshot", "session render")
+                if (completeInline) {
+                    assertEquals(retry + listOf("render", "ack"), events)
+                } else {
+                    assertEquals(listOf("render", "ack"), events)
+                    assertTrue(current.dictionaryReadPending)
+                    tasks.removeFirst().run()
+                    assertEquals(listOf("render", "ack") + retry, events)
+                }
+                assertFalse(current.dictionaryReadPending)
+                assertEquals("日本", connection.editable.toString())
+                assertEquals("日本", requireNotNull(current.configurationCheckpoint()).snapshotText)
+            }
+        }
+    }
+
     @Test fun `配送が遅れた押下と同じ長押しは入力先へ渡し次の押下で変換を再開する`() =
         withEditor { service, connection ->
             val m = key(KeyEvent.KEYCODE_M)
@@ -151,22 +308,47 @@ class PhysicalKeyServiceTest {
         return text
     }
 
-    private fun withEditor(block: (SkkInputMethodService, BaseInputConnection) -> Unit) {
+    private fun withEditor(
+        events: MutableList<String>? = null,
+        initialText: String = "",
+        createSession: (BaseInputConnection) -> EditorSession = { EditorSession(0, it, false, false, 0, 0) },
+        block: (SkkInputMethodService, BaseInputConnection) -> Unit,
+    ) {
         val controller = Robolectric.buildService(SkkInputMethodService::class.java).create()
         val service = controller.get()
         val connection = object : BaseInputConnection(View(RuntimeEnvironment.getApplication()), true) {
-            override fun getExtractedText(request: ExtractedTextRequest?, flags: Int) = ExtractedText().apply {
-                text = editable.toString()
-                selectionStart = Selection.getSelectionStart(editable)
-                selectionEnd = Selection.getSelectionEnd(editable)
-                partialStartOffset = -1
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                events?.add("commit:$text")
+                return super.commitText(text, newCursorPosition)
+            }
+
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                events?.add("compose:$text")
+                return super.setComposingText(text, newCursorPosition)
+            }
+
+            override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText {
+                events?.add("snapshot")
+                return ExtractedText().apply {
+                    text = editable.toString()
+                    selectionStart = Selection.getSelectionStart(editable)
+                    selectionEnd = Selection.getSelectionEnd(editable)
+                    partialStartOffset = -1
+                }
             }
         }
-        Selection.setSelection(connection.editable, 0)
+        val editable = requireNotNull(connection.editable)
+        editable.append(initialText)
+        Selection.setSelection(editable, 0)
         try {
-            ReflectionHelpers.setField(service, "session",
-                EditorSession(0, connection, false, false, 0, 0))
+            val current = createSession(connection)
+            ReflectionHelpers.setField(service, "session", current)
             ReflectionHelpers.setField(service, "sessionCustomization", CustomizationSettings(0, emacsEnabled = true))
+            if (events != null) ReflectionHelpers.setField(service, "physicalHostVisibility", {
+                events += "render"
+                false
+            })
+            events?.clear()
             block(service, connection)
         } finally {
             controller.destroy()
@@ -174,6 +356,8 @@ class PhysicalKeyServiceTest {
     }
 
     private fun key(code: Int, downTime: Long = SystemClock.uptimeMillis(), repeat: Int = 0, meta: Int = 0,
-                    deviceId: Int = KeyCharacterMap.VIRTUAL_KEYBOARD) =
-        KeyEvent(downTime, SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN, code, repeat, meta, deviceId, 0)
+                    deviceId: Int = KeyCharacterMap.VIRTUAL_KEYBOARD, physical: Boolean = false) =
+        if (physical) KeyEvent(downTime, SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN, code, repeat, meta,
+            deviceId, 0, KeyEvent.FLAG_FROM_SYSTEM, InputDevice.SOURCE_KEYBOARD)
+        else KeyEvent(downTime, SystemClock.uptimeMillis(), KeyEvent.ACTION_DOWN, code, repeat, meta, deviceId, 0)
 }
