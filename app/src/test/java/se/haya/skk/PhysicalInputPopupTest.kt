@@ -134,6 +134,119 @@ class PhysicalInputPopupTest {
 
     @Test
     @Config(sdk = [30], shadows = [RecordingAccessibilityManager::class])
+    fun `候補から登録へ移ると窓の高さが変わっても移動先を読み上げ側に通知する`() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val parent = View(activity)
+            activity.setContentView(parent)
+            val accessibility = recordingAccessibilityManager(activity).apply { setEnabled(true) }
+            val popup = PhysicalInputPopup(activity) {}
+            val main = shadowOf(Looper.getMainLooper())
+            val menu = CandidateStatusPresentation("", menuItems = listOf(CandidateMenuItem('a', "候補")))
+            val registration = CandidateStatusPresentation("", expandedStatus = true,
+                registration = RegistrationPresentation(
+                    titleReading = "よみ", parentReading = null, text = "登録する本文", cursor = 6,
+                    composingStart = null, composingEnd = null, completionStart = null, completionEnd = null,
+                    canEdit = true, canRegister = true, saving = false,
+                ))
+            try {
+                val anchor = visibleCursor(PhysicalInputPopup.viewport(parent).top + 100)
+                popup.show(parent, menu, "あ", anchor, true)
+                main.idle()
+                val window = checkNotNull(popup.content.parent)
+                val menuBounds = popup.content.layoutParams as LayoutParams
+                accessibility.windowChanges.clear()
+
+                popup.show(parent, registration, "あ", null, true)
+                popup.show(parent, registration, "あ", null, true)
+                main.idle()
+
+                val fallbackBounds = popup.content.layoutParams as LayoutParams
+                assertNotEquals(menuBounds.height, fallbackBounds.height)
+                assertNotEquals(menuBounds.y, fallbackBounds.y)
+                assertSame(window, popup.content.parent)
+                assertEquals(1, accessibility.windowChanges.size)
+                assertSame(popup.content, shadowOf(accessibility.windowChanges.single()).sourceRoot)
+
+                accessibility.windowChanges.clear()
+                popup.show(parent, registration, "あ", anchor, true)
+                main.idle()
+
+                val anchoredBounds = popup.content.layoutParams as LayoutParams
+                assertEquals(fallbackBounds.height, anchoredBounds.height)
+                assertNotEquals(fallbackBounds.y, anchoredBounds.y)
+                assertSame(window, popup.content.parent)
+                assertEquals(1, accessibility.windowChanges.size)
+                assertSame(popup.content, shadowOf(accessibility.windowChanges.single()).sourceRoot)
+                val title = popup.content.registrationEditor.titleView
+                val body = popup.content.registrationEditor.editorView
+                assertEquals("単語登録：よみ", title.text.toString())
+                assertEquals("登録する本文", body.text.toString())
+                assertTrue(title.getGlobalVisibleRect(Rect()))
+                assertTrue(body.getGlobalVisibleRect(Rect()))
+            } finally {
+                popup.dismiss()
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [30], shadows = [RecordingAccessibilityManager::class])
+    fun `注釈を開いた候補から登録へ移っても移動先を読み上げ側に一度通知する`() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
+            val activity = controller.get()
+            val parent = View(activity)
+            activity.setContentView(parent)
+            val accessibility = recordingAccessibilityManager(activity).apply { setEnabled(true) }
+            val popup = PhysicalInputPopup(activity) {}
+            val main = shadowOf(Looper.getMainLooper())
+            val menu = CandidateStatusPresentation("", menuItems = listOf(CandidateMenuItem(
+                'a', "候補", "説明", CandidateTapTarget(1, 1, 0, Any(), 0),
+            )))
+            val registration = CandidateStatusPresentation("", expandedStatus = true,
+                registration = RegistrationPresentation(
+                    titleReading = "よみ", parentReading = null, text = "登録する本文", cursor = 6,
+                    composingStart = null, composingEnd = null, completionStart = null, completionEnd = null,
+                    canEdit = true, canRegister = true, saving = false,
+                ))
+            try {
+                val anchor = visibleCursor(PhysicalInputPopup.viewport(parent).top + 100)
+                popup.show(parent, menu, "あ", anchor, true)
+                main.idle()
+                val menuHeight = (popup.content.layoutParams as LayoutParams).height
+                val candidates = arrayListOf<View>()
+                popup.content.findViewsWithText(candidates, "a: 候補、注釈: 説明", View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION)
+                assertTrue(candidates.single().performLongClick())
+                main.idle()
+                assertTrue(popup.content.isDetailOpen)
+                val window = checkNotNull(popup.content.parent)
+                val detailBounds = popup.content.layoutParams as LayoutParams
+                assertTrue(detailBounds.height > menuHeight)
+                accessibility.windowChanges.clear()
+
+                popup.show(parent, registration, "あ", null, true)
+                assertTrue(accessibility.windowChanges.isEmpty())
+                main.idle()
+
+                assertFalse(popup.content.isDetailOpen)
+                assertNotEquals(detailBounds.y, (popup.content.layoutParams as LayoutParams).y)
+                assertSame(window, popup.content.parent)
+                assertEquals(1, accessibility.windowChanges.size)
+                assertSame(popup.content, shadowOf(accessibility.windowChanges.single()).sourceRoot)
+                val title = popup.content.registrationEditor.titleView
+                val body = popup.content.registrationEditor.editorView
+                assertEquals("単語登録：よみ", title.text.toString())
+                assertEquals("登録する本文", body.text.toString())
+                assertTrue(title.getGlobalVisibleRect(Rect()))
+                assertTrue(body.getGlobalVisibleRect(Rect()))
+            } finally {
+                popup.dismiss()
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [30], shadows = [RecordingAccessibilityManager::class])
     fun `移動後の再配置と読み上げ通知は途中で表示内容が変わると取り消す`() {
         Robolectric.buildActivity(Activity::class.java).setup().use { controller ->
             val activity = controller.get()

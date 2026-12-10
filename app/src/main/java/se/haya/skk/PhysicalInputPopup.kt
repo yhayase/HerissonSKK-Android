@@ -46,8 +46,11 @@ internal class PhysicalInputPopup(
     private var lastMode: String? = null
     private var currentParent: View? = null
     private var currentAnchor: CursorAnchorInfo? = null
+    private var updatingContent = false
     init {
-        content.onContentSizeChanged = { currentParent?.let { layoutContent(it, currentAnchor) } }
+        content.onContentSizeChanged = {
+            if (!updatingContent) currentParent?.let { layoutContent(it, currentAnchor) }
+        }
     }
 
     fun hasOrNeedsMode(modeText: String): Boolean = mode in attached || lastMode != modeText
@@ -67,12 +70,20 @@ internal class PhysicalInputPopup(
         currentParent = parent
         currentAnchor = info
         if (showContent) {
-            content.show(presentation)
-            content.showRegistrationMode(modeText, presentation.expandedStatus)
+            // 注釈を閉じると同期でサイズ変更が届きます。登録の描画をそろえてから一度だけ配置します。
+            updatingContent = true
+            try {
+                content.show(presentation)
+                content.showRegistrationMode(modeText, presentation.expandedStatus)
+            } finally {
+                updatingContent = false
+            }
             val refreshMenuOnMove = Build.VERSION.SDK_INT == Build.VERSION_CODES.R &&
                 presentation.menuItems.isNotEmpty() && presentation.registration == null &&
                 !presentation.expandedStatus && !content.isDetailOpen
-            layoutContent(parent, info, refreshMenuOnMove)
+            val refreshRegistrationOnMove = Build.VERSION.SDK_INT == Build.VERSION_CODES.R &&
+                presentation.registration != null
+            layoutContent(parent, info, refreshMenuOnMove, refreshRegistrationOnMove)
         } else remove(content)
         if (presentation.expandedStatus) {
             remove(mode)
@@ -96,7 +107,12 @@ internal class PhysicalInputPopup(
         }
     }
 
-    private fun layoutContent(parent: View, info: CursorAnchorInfo?, refreshMenuOnMove: Boolean = false) {
+    private fun layoutContent(
+        parent: View,
+        info: CursorAnchorInfo?,
+        refreshMenuOnMove: Boolean = false,
+        refreshRegistrationOnMove: Boolean = false,
+    ) {
         val viewport = viewport(parent)
         val width = minOf(viewport.width(),
             (CandidateStatusView.PHYSICAL_POPUP_WIDTH_DP * parent.resources.displayMetrics.density).toInt())
@@ -105,10 +121,13 @@ internal class PhysicalInputPopup(
         val previous = attached[content]
         val box = place(anchor(info, viewport), viewport, width, content.measuredHeight)
         attach(parent, content, box)
-        if (!refreshMenuOnMove || previous != box || attached[content] != box) cancelPositionRefresh()
-        if (refreshMenuOnMove && previous != null && previous != box && attached[content] == box &&
-            previous.width() == box.width() && previous.height() == box.height()) {
-            // Android 11 では移動後に古い座標が届くことがあります。最初の描画後に同じ窓の配置を一度更新します。
+        val refreshOnMove = refreshMenuOnMove || refreshRegistrationOnMove
+        if (!refreshOnMove || previous != box || attached[content] != box) cancelPositionRefresh()
+        if (refreshOnMove && previous != null && attached[content] == box &&
+            (previous.left != box.left || previous.top != box.top) &&
+            (refreshRegistrationOnMove || previous.width() == box.width() && previous.height() == box.height())) {
+            // Android 11 では移動後に古い座標が届くことがあります。登録の開始時は移動と高さの変更が重なります。
+            // 最初の描画後に同じ窓の配置を一度更新し、読み上げ側にも通知します。
             val root = content.parent ?: return
             afterNextContentLayout {
                 val task = Runnable {
