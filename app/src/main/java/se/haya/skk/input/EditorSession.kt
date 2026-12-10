@@ -113,12 +113,56 @@ class EditorSession(
     var dictionaryReadPending = false
         private set
     private val queuedDictionaryOperations = ArrayDeque<() -> Boolean>()
+    private var expiredPhysicalKeyPassed = false
+    internal var expiredPhysicalKeyAwaitingDictionary = false
+        private set
 
     /** 未処理のキーは辞書の到着後に最新の候補状態で解釈します。 */
     fun deferKey(operation: () -> Boolean): Boolean {
         if (!dictionaryReadPending) return false
         enqueueDictionaryOperation(operation)
         return true
+    }
+
+    internal fun noteExpiredPhysicalKey() {
+        if (!active || failed || protectedInput) return
+        // Android へ渡すキーで本文に触れず、受付済みのキーがあればその処理後に引き継ぎます。
+        if (dictionaryReadPending) {
+            if (expiredPhysicalKeyAwaitingDictionary) return
+            expiredPhysicalKeyAwaitingDictionary = true
+            queuedDictionaryOperations.addLast {
+                expiredPhysicalKeyAwaitingDictionary = false
+                expiredPhysicalKeyPassed = true
+                true
+            }
+        } else {
+            expiredPhysicalKeyPassed = true
+        }
+    }
+
+    internal fun finishCompositionAfterExpiredPhysicalKey(invalidateQueuedInput: Boolean = false): Boolean {
+        if (!expiredPhysicalKeyPassed && !(invalidateQueuedInput && expiredPhysicalKeyAwaitingDictionary)) return false
+        // 選択通知より次のキーが先に届いても、古い合成範囲で入力先の変更を置換しません。
+        preserveTextInternal(invalidateQueuedInput)
+        return true
+    }
+
+    /** 辞書待ち中に入力先が本文を変更した場合、古い読みへの操作を打ち切ります。 */
+    private fun releaseChangedDictionaryComposition(): Boolean {
+        if (!expiredPhysicalKeyAwaitingDictionary) return false
+        val snapshot = configurationExtractedText(connection)
+        val checkpoint = configurationCheckpoint()
+        val unchanged = snapshot != null && if (checkpoint != null) {
+            matchesCheckpointSnapshot(checkpoint, snapshot)
+        } else checkpointFrom(snapshot) != null
+        if (unchanged) return false
+        preserveTextInternal(invalidateQueuedInput = true, snapshot = snapshot)
+        return true
+    }
+
+    private fun updateSelectionFrom(snapshot: ExtractedText?) {
+        selectionStart = snapshot?.let { it.startOffset + it.selectionStart } ?: -1
+        selectionEnd = snapshot?.let { it.startOffset + it.selectionEnd } ?: -1
     }
 
     /** 待機中に先行操作が入力段階を変えるため、画面操作の意味を実行時に決め直します。 */
@@ -138,7 +182,7 @@ class EditorSession(
     /** 既に受け取った待機キーが確定後に素通しとなる場合、同じ入力接続へ配送します。 */
     fun replayUnhandledKey(event: KeyEvent): Boolean {
         if (!active || failed) return true
-        preserveTextInternal(invalidateQueuedInput = false)
+        if (!preserveTextInternal(invalidateQueuedInput = false)) return true
         connection.sendKeyEvent(event)
         connection.sendKeyEvent(KeyEvent.changeAction(event, KeyEvent.ACTION_UP))
         return true
@@ -154,6 +198,7 @@ class EditorSession(
     }
 
     private fun invalidateDictionaryRead() {
+        expiredPhysicalKeyAwaitingDictionary = false
         dictionaryRevision++
         pendingReadScope?.close()
         pendingReadScope = null
@@ -162,7 +207,7 @@ class EditorSession(
     }
 
     private fun failDictionaryRead(message: String) {
-        invalidateDictionaryRead()
+        if (expiredPhysicalKeyAwaitingDictionary) preserveText() else invalidateDictionaryRead()
         notice = message
         // 入力版の更新で中断した予測を、公開済みの候補と要求範囲を保って再開します。
         if (active && !failed && view.prediction != null) refreshPredictionStateOnly()
@@ -199,6 +244,11 @@ class EditorSession(
                         if (failure != null) {
                             readScope.close()
                             failDictionaryRead("辞書の検索に失敗しました。入力をやり直してください")
+                            return@callback
+                        }
+                        if (releaseChangedDictionaryComposition()) {
+                            readScope.close()
+                            onStateChanged()
                             return@callback
                         }
                         dictionaryOperation(attempt + 1, readScope, operation)
@@ -449,7 +499,10 @@ class EditorSession(
         if (action != BasicSkkAction.Edit(EditCommand.KILL_LINE) && action != BasicSkkAction.RefreshPrediction) editPort.breakKillChain()
         if (!active || protectedInput || failed) return false
         if (action is BasicSkkAction.Edit && !acceptsEmacsEdit()) return false
-        if (action == BasicSkkAction.Cancel) invalidateDictionaryRead()
+        if (action == BasicSkkAction.Cancel) {
+            if (releaseChangedDictionaryComposition()) return true
+            invalidateDictionaryRead()
+        }
         return dictionaryOperation { handleReady(action) }
     }
 
@@ -573,7 +626,10 @@ class EditorSession(
             }
             return true
         }
-        if (action == BasicSkkAction.Cancel) invalidateDictionaryRead()
+        if (action == BasicSkkAction.Cancel) {
+            if (releaseChangedDictionaryComposition()) return true
+            invalidateDictionaryRead()
+        }
         return dictionaryOperation {
             dispatchingTouch = true
             try { handleTouchReady(action, forwardConfirmedEnter) } finally { dispatchingTouch = false }
@@ -1228,11 +1284,19 @@ class EditorSession(
 
     fun breakKillChain() = editPort.breakKillChain()
 
-    fun preserveText() = preserveTextInternal(invalidateQueuedInput = true)
+    fun preserveText() {
+        preserveTextInternal(invalidateQueuedInput = true)
+    }
 
-    private fun preserveTextInternal(invalidateQueuedInput: Boolean) {
+    private fun preserveTextInternal(invalidateQueuedInput: Boolean, snapshot: ExtractedText? =
+        if (expiredPhysicalKeyPassed || (invalidateQueuedInput && expiredPhysicalKeyAwaitingDictionary))
+            configurationExtractedText(connection) else null): Boolean {
+        if (expiredPhysicalKeyPassed || (invalidateQueuedInput && expiredPhysicalKeyAwaitingDictionary)) {
+            updateSelectionFrom(snapshot)
+        }
+        expiredPhysicalKeyPassed = false
         if (invalidateQueuedInput) invalidateDictionaryRead()
-        if (!active) return
+        if (!active) return false
         cachedConfigurationCheckpoint = null
         clearTouchComposition()
         publishEditState(invalidate = true)
@@ -1246,14 +1310,16 @@ class EditorSession(
         hasEditorComposition = false
         lastEditorText = ""
         lastEditorMarkerLength = 0
-        if (finish) {
+        val finished = if (finish) {
             val expected = if (!failed && selectionStart >= 0 && selectionEnd >= 0) {
                 Selection(selectionStart, selectionEnd, -1, -1, blocksExternalEditing = false,
                     finishesComposition = true).also(expectedSelections::addLast)
             } else null
-            if (!connection.finishComposingText() && expected != null) expectedSelections.remove(expected)
-        }
+            connection.finishComposingText().also { if (!it && expected != null) expectedSelections.remove(expected) }
+        } else true
+        if (!finished) failed = true
         publishEditState()
+        return finished
     }
 
     /** 終了済みの composing span へ本文を再挿入せず、照合できた表示記号だけを除きます。 */
