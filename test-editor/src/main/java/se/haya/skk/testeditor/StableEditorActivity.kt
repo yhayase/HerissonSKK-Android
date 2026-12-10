@@ -6,7 +6,10 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedText
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputConnectionWrapper
 import android.widget.EditText
 
 /** 構成変更時も同じ入力欄を保持し、IME のビュー再生成だけを検証する入力先です。 */
@@ -15,6 +18,8 @@ class StableEditorActivity : Activity() {
         private set
     var inputConnectionStarts = 0
         private set
+    internal enum class EditorRequest { SNAPSHOT, FINISH_COMPOSITION }
+    internal var onEditorRequest: ((EditorRequest) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -32,11 +37,18 @@ class StableEditorActivity : Activity() {
     internal fun newEditor(): EditText = object : EditText(this), InputTestActivity.EditorConnectionEvents {
         override var onEditorConnectionChanged: (() -> Unit)? = null
 
-        override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? =
-            super.onCreateInputConnection(outAttrs)?.also {
-                inputConnectionStarts++
-                onEditorConnectionChanged?.invoke()
+        override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+            val base = super.onCreateInputConnection(outAttrs) ?: return null
+            inputConnectionStarts++
+            onEditorConnectionChanged?.invoke()
+            return object : InputConnectionWrapper(base, false) {
+                override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText? =
+                    super.getExtractedText(request, flags).also { onEditorRequest?.invoke(EditorRequest.SNAPSHOT) }
+
+                override fun finishComposingText(): Boolean =
+                    super.finishComposingText().also { onEditorRequest?.invoke(EditorRequest.FINISH_COMPOSITION) }
             }
+        }
 
         override fun onFocusChanged(focused: Boolean, direction: Int, previous: Rect?) {
             super.onFocusChanged(focused, direction, previous)

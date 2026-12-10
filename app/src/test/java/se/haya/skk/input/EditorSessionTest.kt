@@ -936,6 +936,71 @@ class EditorSessionTest {
         assertEquals("日本", session.displayedComposition)
     }
 
+    private fun readingWithDelayedSelections(): Pair<EditorSession, HandoffConnection> {
+        val connection = HandoffConnection()
+        val current = EditorSession(1, connection, false, true, 0, 0)
+        current.type("M")
+        // IME より先に入力先が同じ I の既定処理を実行した状態を作ります。
+        connection.editable!!.append("i")
+        Selection.setSelection(connection.editable, 2)
+        current.type("ito")
+        assertEquals("みとi", connection.editable.toString())
+        assertEquals(2, Selection.getSelectionStart(connection.editable))
+        assertEquals(2, BaseInputConnection.getComposingSpanEnd(connection.editable!!))
+        return current to connection
+    }
+
+    @Test fun `遅延した三つの選択通知が読みと次の子音を消さない`() {
+        val (current, connection) = readingWithDelayedSelections()
+        assertFalse(current.onSelection(2, 2, 0, 1, oldStart = 1, oldEnd = 1))
+        assertFalse(current.onSelection(1, 1, 0, 1, oldStart = 2, oldEnd = 2))
+
+        current.type("r")
+        assertEquals("みとri", connection.editable.toString())
+        assertEquals(0, BaseInputConnection.getComposingSpanStart(connection.editable!!))
+        assertEquals(3, BaseInputConnection.getComposingSpanEnd(connection.editable!!))
+        assertFalse(current.onSelection(2, 2, 0, 2, oldStart = 1, oldEnd = 1))
+
+        current.type("o")
+        assertEquals("みとろi", connection.editable.toString())
+        assertEquals("みとろ", current.displayedComposition)
+        val queriesAfterWrite = connection.extractionCalls
+        assertFalse(current.onSelection(3, 3, 0, 3, oldStart = 2, oldEnd = 2))
+        assertEquals(queriesAfterWrite, connection.extractionCalls)
+    }
+
+    @Test fun `選択が同じでも外部で本文が変わった場合は遅延通知として扱わない`() {
+        val (current, connection) = readingWithDelayedSelections()
+        connection.editable!!.replace(2, 3, "x")
+        Selection.setSelection(connection.editable, 2)
+        assertTrue(current.onSelection(2, 2, 0, 1, oldStart = 1, oldEnd = 1))
+        assertFalse(current.hasComposition)
+        current.type("ro")
+        assertEquals("みとろx", connection.editable.toString())
+        assertEquals(-1, BaseInputConnection.getComposingSpanStart(connection.editable!!))
+    }
+
+    @Test fun `選択の移動と同じ位置での外部合成範囲変更を反映する`() {
+        for ((position, spanStart, spanEnd) in listOf(Triple(1, 0, 2), Triple(2, 0, 1), Triple(2, -1, -1))) {
+            val (current, connection) = readingWithDelayedSelections()
+            Selection.setSelection(connection.editable, position)
+            if (spanStart >= 0) connection.setComposingRegion(spanStart, spanEnd)
+            else connection.finishComposingText()
+            assertTrue(current.onSelection(position, position, spanStart, spanEnd, oldStart = 2, oldEnd = 2))
+            assertFalse(current.hasComposition)
+            assertEquals("みとi", connection.editable.toString())
+            assertEquals(position, Selection.getSelectionStart(connection.editable))
+        }
+    }
+
+    @Test fun `本文を照合できない場合は過去と同じ合成範囲でも外部通知を採用する`() {
+        val (current, connection) = readingWithDelayedSelections()
+        connection.extractionAvailable = false
+        assertTrue(current.onSelection(2, 2, 0, 1, oldStart = 1, oldEnd = 1))
+        assertFalse(current.hasComposition)
+        assertEquals("みとi", connection.editable.toString())
+    }
+
     @Test fun delayedFinishCompositionNotificationAfterStartingAnotherSyllable() {
         val connection = HandoffConnection()
         val current = EditorSession(1, connection, false, true, 0, 0)
@@ -956,6 +1021,78 @@ class EditorSessionTest {
 
         assertEquals("かた", connection.editable.toString())
         assertFalse(moved)
+    }
+
+    private fun pendingFinishWithoutCheckpoint(prefix: String): Pair<EditorSession, HandoffConnection> {
+        val connection = HandoffConnection()
+        connection.editable!!.append(prefix)
+        Selection.setSelection(connection.editable, prefix.length)
+        val current = EditorSession(1, connection, false, true, prefix.length, prefix.length)
+        current.type("Ka")
+        current.onSelection(prefix.length + 1, prefix.length + 1, prefix.length, prefix.length + 1)
+        current.preserveText()
+        connection.extractionAvailable = prefix.isNotEmpty()
+        current.type("t")
+        assertNull(current.configurationCheckpoint())
+        connection.extractionAvailable = true
+        return current to connection
+    }
+
+    @Test @Config(sdk = [26, 30, 35])
+    fun `長い本文と一時的な取得失敗でも古い終了通知が次の子音を消さない`() {
+        for (prefix in listOf("長".repeat(16_385), "")) {
+            val (current, connection) = pendingFinishWithoutCheckpoint(prefix)
+            val old = prefix.length + 1
+            val queries = connection.extractionCalls
+            assertFalse(current.onSelection(old, old, -1, -1))
+            assertEquals(queries + 1, connection.extractionCalls)
+            assertEquals(old to "t", current.expectedCursorComposition)
+            current.type("a")
+            assertEquals(prefix + "かた", connection.editable.toString())
+        }
+    }
+
+    @Test @Config(sdk = [26, 30, 35])
+    fun `本文を保持できなくても実際の移動や合成文字列の置換を反映する`() {
+        for (moved in listOf(false, true)) {
+            val (current, connection) = pendingFinishWithoutCheckpoint("")
+            if (moved) Selection.setSelection(connection.editable, 0)
+            else connection.editable!!.replace(1, 2, "外")
+            val position = if (moved) 0 else 2
+            assertTrue(current.onSelection(1, 1, -1, -1))
+            assertFalse(current.hasComposition)
+            assertEquals(position to position, current.expectedCursorSelection)
+            current.type("a")
+            assertEquals(if (moved) "あかt" else "か外あ", connection.editable.toString())
+        }
+    }
+
+    @Test fun `本文の外部変更を検出したとき遅延した終了通知で選択を戻さない`() {
+        val connection = HandoffConnection()
+        val current = EditorSession(1, connection, false, true, 0, 0)
+        current.type("Ka")
+        current.onSelection(1, 1, 0, 1)
+        current.preserveText()
+        current.type("t")
+        connection.editable!!.replace(0, 1, "が")
+        assertEquals(2, Selection.getSelectionStart(connection.editable))
+
+        val originalQueries = connection.extractionCalls
+        assertTrue(current.onSelection(1, 1, -1, -1))
+        assertEquals(originalQueries + 1, connection.extractionCalls)
+        assertFalse(current.hasComposition)
+        assertEquals(2 to 2, current.expectedCursorSelection)
+        assertEquals(2, Selection.getSelectionStart(connection.editable))
+        assertEquals(-1, BaseInputConnection.getComposingSpanStart(connection.editable!!))
+
+        current.type("Ro")
+        assertEquals("がtろ", connection.editable.toString())
+        assertEquals(2 to "ろ", current.expectedCursorComposition)
+        val checkpoint = requireNotNull(current.configurationCheckpoint())
+        assertEquals(3, checkpoint.selectionStart)
+        assertEquals(3, checkpoint.selectionEnd)
+        assertEquals(2, checkpoint.composingStart)
+        assertEquals(3, checkpoint.composingEnd)
     }
 
     @Test fun `外部での選択移動とspan消失は直前の終了通知を待っていても反映する`() {

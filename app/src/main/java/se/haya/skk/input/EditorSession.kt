@@ -228,8 +228,8 @@ class EditorSession(
         }
     }
 
-    private fun readEditorSnapshot(): ExtractedText? =
-        connection.getExtractedText(ExtractedTextRequest().apply { hintMaxChars = 8192 }, 0)
+    private fun readEditorSnapshot(input: InputConnection = connection, maxChars: Int = 8192): ExtractedText? =
+        input.getExtractedText(ExtractedTextRequest().apply { hintMaxChars = maxChars }, 0)
             ?.takeIf { it.text != null && it.startOffset >= 0 && it.partialStartOffset < 0 &&
                 it.selectionStart in 0..it.text.length && it.selectionEnd in 0..it.text.length &&
                 it.startOffset.toLong() + it.text.length <= Int.MAX_VALUE }
@@ -387,18 +387,11 @@ class EditorSession(
             lastEditorText == checkpoint.composingText
 
     private fun configurationExtractedText(input: InputConnection): ExtractedText? {
-        val extracted = try {
-            input.getExtractedText(ExtractedTextRequest().apply { hintMaxChars = MAX_REBIND_TEXT_CHARS }, 0)
+        return try {
+            readEditorSnapshot(input, MAX_REBIND_TEXT_CHARS)?.takeIf { it.text.length <= MAX_REBIND_TEXT_CHARS }
         } catch (_: RuntimeException) {
             null
-        } ?: return null
-        val text = extracted.text ?: return null
-        if (text.length > MAX_REBIND_TEXT_CHARS || extracted.startOffset < 0 ||
-            extracted.partialStartOffset >= 0 || extracted.selectionStart !in 0..text.length ||
-            extracted.selectionEnd !in 0..text.length ||
-            extracted.startOffset.toLong() + text.length > Int.MAX_VALUE
-        ) return null
-        return extracted
+        }
     }
 
     private fun publishEditState(invalidate: Boolean = false) {
@@ -1082,7 +1075,8 @@ class EditorSession(
     fun acceptsResult(token: Long, reading: String): Boolean =
         active && !failed && token == generation && displayedComposition == reading
 
-    fun onSelection(start: Int, end: Int, candidatesStart: Int, candidatesEnd: Int): Boolean {
+    fun onSelection(start: Int, end: Int, candidatesStart: Int, candidatesEnd: Int,
+                    oldStart: Int = -1, oldEnd: Int = -1): Boolean {
         if (!active || failed) return false
         val observed = Selection(start, end, candidatesStart, candidatesEnd)
         val confirmedIndex = expectedSelections.indexOfFirst {
@@ -1156,8 +1150,9 @@ class EditorSession(
             candidatesEnd == -1 && readEditorSnapshot()?.let {
                 it.startOffset + it.selectionStart == start && it.startOffset + it.selectionEnd == end
             } == true
+        var live: ExtractedText? = null
         val index = if (markerFinishedExternally) -1 else expectedSelections.indexOfFirst {
-            it.samePosition(observed) && (!it.finishesComposition || matchesCompositionFinish(observed))
+            it.samePosition(observed) && (!it.finishesComposition || matchesCompositionFinish(observed) { live = it })
         }
         if (index >= 0) {
             val hasNewerExpectedSelection = index < expectedSelections.lastIndex
@@ -1174,24 +1169,62 @@ class EditorSession(
             return false
         }
         if (observed == Selection(selectionStart, selectionEnd, composingStart, composingEnd)) return false
+        val checkpoint = configurationCheckpoint()
+        // 抽出本文からは合成範囲を取得できません。同じ選択位置の通知には、以前の自前更新を示す
+        // 旧選択と合成範囲の組も必要です。範囲だけが変わった通知は通常どおり反映します。
+        val replacesOlderComposition = candidatesStart >= 0 && candidatesEnd > candidatesStart &&
+            (start != selectionStart || end != selectionEnd ||
+                (oldStart != start || oldEnd != end) && expectedSelections.any {
+                    it.start == oldStart && it.end == oldEnd &&
+                        it.composingStart == candidatesStart && it.composingEnd == candidatesEnd
+                })
+        // 連続入力中は自前更新の間に別の通知が挟まります。最後に照合した本文と選択が残る場合は、
+        // 過去の通知で保持位置を戻したり合成を終了したりしません。
+        if (checkpoint != null && replacesOlderComposition) {
+            val current = configurationExtractedText(connection)
+            if (current != null && matchesCheckpointSnapshot(checkpoint, current)) return false
+            live = current
+        }
         // 外部移動時は実際の本文を照合して表示記号だけを除き、本文と移動先を保持します。
         cachedConfigurationCheckpoint = null
-        selectionStart = start
-        selectionEnd = end
+        selectionStart = live?.let { it.startOffset + it.selectionStart } ?: start
+        selectionEnd = live?.let { it.startOffset + it.selectionEnd } ?: end
         preserveText()
         publishEditState()
         return true
     }
 
-    private fun matchesCompositionFinish(observed: Selection): Boolean {
+    private fun matchesCompositionFinish(observed: Selection, useLiveSelection: (ExtractedText) -> Unit): Boolean {
         if (observed.start == selectionStart && observed.end == selectionEnd) {
             return !hasEditorComposition && composingStart < 0
         }
-        // 終了の通知と実際の外部移動は同じ座標になり得るため、現在の選択が後続入力と一致する場合だけ遅延通知として扱います。
+        // 終了通知の座標が古い場合は、現在の本文と選択を照合します。本文が変わっていれば実際の選択で終了します。
+        if (hasEditorComposition) {
+            if (!canCacheConfigurationCheckpoint()) return false
+            val current = try {
+                readEditorSnapshot(maxChars = MAX_REBIND_TEXT_CHARS)
+            } catch (_: RuntimeException) {
+                null
+            } ?: return false
+            useLiveSelection(current)
+            configurationCheckpoint()?.let { return matchesCheckpointSnapshot(it, current) }
+            // 保存した本文がなければ、現在の選択と合成文字列だけを照合できます。
+            // 合成範囲外の変更は識別できないため、この判定は過去の終了通知にだけ使います。
+            val offset = composingStart - current.startOffset
+            return current.startOffset + current.selectionStart == selectionStart &&
+                current.startOffset + current.selectionEnd == selectionEnd && offset >= 0 &&
+                offset <= current.text.length - lastEditorText.length &&
+                lastEditorText.regionMatches(0, current.text, offset, lastEditorText.length)
+        }
         val current = readEditorSnapshot() ?: return false
         return current.startOffset + current.selectionStart == selectionStart &&
             current.startOffset + current.selectionEnd == selectionEnd
     }
+
+    private fun matchesCheckpointSnapshot(checkpoint: ConfigurationCheckpoint, extracted: ExtractedText): Boolean =
+        extracted.startOffset == checkpoint.snapshotStart && checkpoint.snapshotText.contentEquals(extracted.text) &&
+            extracted.startOffset + extracted.selectionStart == checkpoint.selectionStart &&
+            extracted.startOffset + extracted.selectionEnd == checkpoint.selectionEnd
 
     fun breakKillChain() = editPort.breakKillChain()
 

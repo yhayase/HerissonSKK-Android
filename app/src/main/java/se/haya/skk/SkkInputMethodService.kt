@@ -929,7 +929,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             return
         }
         configurationRestart = null
-        if (session?.onSelection(newSelStart, newSelEnd, candidatesStart, candidatesEnd) == true) {
+        if (session?.onSelection(newSelStart, newSelEnd, candidatesStart, candidatesEnd,
+                oldStart = oldSelStart, oldEnd = oldSelEnd) == true) {
             mapper.reset()
             quoteNext.reset()
             generation++
