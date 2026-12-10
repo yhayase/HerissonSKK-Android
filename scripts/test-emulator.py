@@ -54,7 +54,8 @@ def main():
             args.serial,
             "se.haya.skk.testeditor.PhysicalInputTest,se.haya.skk.testeditor.CoreUnicodeTest",
             "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
-            timeout=180,
+            # CPU が制限された環境では全 17 件に約 410 秒かかります。
+            timeout=600,
         )
         report = root / "test-editor/build/reports/emulator-instrumentation.txt"
         report.parent.mkdir(parents=True, exist_ok=True)
