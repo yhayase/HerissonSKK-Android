@@ -2,6 +2,9 @@ package se.haya.skk.testeditor
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Rect
+import android.os.SystemClock
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityWindowInfo
@@ -129,9 +132,11 @@ class KeyboardVisibilityTest {
     }
 
     private fun type(value: String) {
-        val events = android.view.KeyCharacterMap.load(android.view.KeyCharacterMap.VIRTUAL_KEYBOARD)
+        val events = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
             .getEvents(value.toCharArray()) ?: throw AssertionError("入力イベントを作成できません")
-        events.forEach { instrumentation.sendKeySync(it) }
+        events.forEach {
+            instrumentation.sendKeySync(KeyEvent.changeTimeRepeat(it, SystemClock.uptimeMillis(), it.repeatCount))
+        }
     }
 
     private fun ActivityScenario<InputTestActivity>.editorStartingWith(hint: String): EditText {

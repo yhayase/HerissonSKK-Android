@@ -347,8 +347,8 @@ class PhysicalInputTest {
     }
 
     private fun type(value: String) {
-        val events = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(value.toCharArray())!!
-        events.forEach { instrumentation.sendKeySync(it) }
+        // getEvents が全イベントに設定した同じイベント時刻を、各送信の直前に付け直します。
+        instrumentation.sendStringSync(value)
         instrumentation.waitForIdleSync()
     }
 
