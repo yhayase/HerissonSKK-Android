@@ -1300,7 +1300,7 @@ class TenKeyInputTest {
 
         private fun configureOperation(holdMillis: Int?, operation: String = "ホールド＋往復") {
             device.executeShellCommand("am start -W -a android.intent.action.VIEW -f 0x14000000 -n se.haya.skk/.SettingsActivity")
-            settingsButton("画面キーボード", scroll = true)
+            openTouchKeyboardSettings()
             settingsButton("10キーの操作")
             settingsButton("操作方式")
             settingsButton(operation)
@@ -1309,18 +1309,37 @@ class TenKeyInputTest {
             key("10キーの大きさと位置", windowType = AccessibilityWindowInfo.TYPE_APPLICATION)
         }
 
-        private fun settingsButton(label: String, scroll: Boolean = false, className: String? = null) {
+        private fun openTouchKeyboardSettings() {
+            val label = "画面キーボード"
+            val titleId = "android:id/title"
+            val selector = UiSelector().packageName("se.haya.skk").text(label).resourceId(titleId).enabled(true)
+            if (!device.findObject(selector).waitForExists(1000)) {
+                val list = UiSelector().packageName("se.haya.skk").scrollable(true)
+                val started = SystemClock.elapsedRealtime()
+                if (!device.findObject(list).waitForExists(UI_TIMEOUT_MS)) {
+                    throw AssertionError(stepTimeout("設定一覧の表示", "スクロール可能な設定一覧",
+                        automation.windowObservation(), started, UI_TIMEOUT_MS))
+                }
+                UiScrollable(list).scrollIntoView(selector)
+            }
+            val bounds = Rect()
+            key(label, windowType = AccessibilityWindowInfo.TYPE_APPLICATION, ready = { row ->
+                row.getBoundsInScreen(bounds)
+                row.viewIdResourceName == titleId && row.isEnabled && !bounds.isEmpty && row.window?.isFocused == true
+            }, timeoutMessage = { "フォーカスのある設定窓で「$label」の行が操作可能になる" })
+            // タップの配送を確認し、クリック通知の代わりに遷移先の窓を待ちます。
+            assertTrue("設定の「$label」のタップを配送できません: ${bounds.toShortString()}",
+                device.click(bounds.centerX(), bounds.centerY()))
+            key("10キーの大きさと位置", windowType = AccessibilityWindowInfo.TYPE_APPLICATION,
+                ready = { it.isEnabled && it.window?.isFocused == true },
+                timeoutMessage = { "フォーカスのある設定窓に「10キーの大きさと位置」が表示される" })
+        }
+
+        private fun settingsButton(label: String, className: String? = null) {
             val selector = UiSelector().packageName("se.haya.skk").text(label).enabled(true).let {
                 if (className == null) it else it.className(className)
             }
             val button = device.findObject(selector)
-            if (scroll && !button.waitForExists(1000)) {
-                val list = device.findObject(UiSelector().packageName("se.haya.skk").scrollable(true))
-                val started = SystemClock.elapsedRealtime()
-                assertTrue(stepTimeout("設定一覧の表示", "スクロール可能な設定一覧", automation.windowObservation(),
-                    started, UI_TIMEOUT_MS), list.waitForExists(UI_TIMEOUT_MS))
-                UiScrollable(UiSelector().packageName("se.haya.skk").scrollable(true)).scrollIntoView(selector)
-            }
             awaitUi("設定の「$label」が有効になる") { button.exists() }
             assertTrue("設定の「$label」を操作できません", button.click())
         }
