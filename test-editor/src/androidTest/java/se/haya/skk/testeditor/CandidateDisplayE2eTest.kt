@@ -87,9 +87,14 @@ class CandidateDisplayE2eTest {
             }
             if (Build.VERSION.SDK_INT in 30..32) {
                 awaitHiddenImeInset(editor, commitAndContinue)
+                // 本文更新直後は x の選択通知が IME に届く前に戻るキーを送ってしまうことがあります。
+                awaitStablePhysicalEditor(editor, UI_TIMEOUT_MS)
                 instrumentation.runOnMainSync {
+                    assertEquals("候補確定後の本文", selected + "x", editor.text.toString())
                     assertEquals("候補窓を閉じたときに後続の未確定文字が確定されました",
                         selected.length, BaseInputConnection.getComposingSpanStart(editor.text))
+                    assertEquals("後続の未確定文字の終端", selected.length + 1,
+                        BaseInputConnection.getComposingSpanEnd(editor.text))
                 }
                 expectEditorState(editor, UI_TIMEOUT_MS, "物理候補がない状態で戻る", "入力先からフォーカスが外れる",
                     action = { key(KeyEvent.KEYCODE_BACK) }) {
