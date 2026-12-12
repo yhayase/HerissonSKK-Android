@@ -13,7 +13,6 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.BaseInputConnection
-import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.Switch
 import android.widget.TextView
@@ -198,7 +197,7 @@ class CustomizationE2eTest {
                     .putExtra(InputTestActivity.EXTRA_INITIAL_SELECTION, if (composing) 0 else 2),
             ).use { scenario ->
                 val editor = scenario.editorStartingWith("複数行 A")
-                awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
+                awaitPhysicalEditorReady(editor, UI_TIMEOUT_MS) { scenario.onActivity { editor.requestFocus() } }
                 key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
                 if (composing) {
                     awaitComposition(editor, "か", start = 0) { type("Ka") }
@@ -227,7 +226,7 @@ class CustomizationE2eTest {
                 .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true),
         ).use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
-            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
+            awaitPhysicalEditorReady(editor, UI_TIMEOUT_MS) { scenario.onActivity { editor.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             awaitText(editor, expected) { type("ka.") }
         }
@@ -254,7 +253,7 @@ class CustomizationE2eTest {
                 .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true),
         ).use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
-            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
+            awaitPhysicalEditorReady(editor, UI_TIMEOUT_MS) { scenario.onActivity { editor.requestFocus() } }
             val forwarded = awaitForwardedKeyUp(scenario, KeyEvent.KEYCODE_N) {
                 repeatKey(KeyEvent.KEYCODE_Q, KeyEvent.META_CTRL_ON)
                 repeatKey(KeyEvent.KEYCODE_N, KeyEvent.META_CTRL_ON)
@@ -272,7 +271,7 @@ class CustomizationE2eTest {
         for (hint in listOf("検索", "送信")) {
             ActivityScenario.launch<InputTestActivity>(InputTestActivity::class.java).use { scenario ->
                 val editor = scenario.editorStartingWith(hint)
-                awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
+                awaitPhysicalEditorReady(editor, UI_TIMEOUT_MS) { scenario.onActivity { editor.requestFocus() } }
                 type("l")
                 awaitText(editor, "abc") { type("abc") }
                 lateinit var counter: TextView
@@ -439,7 +438,7 @@ class CustomizationE2eTest {
                 .putExtra(InputTestActivity.EXTRA_CONNECTION_MODE, connectionMode),
         ).use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
-            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
+            awaitPhysicalEditorReady(editor, UI_TIMEOUT_MS) { scenario.onActivity { editor.requestFocus() } }
             afterLaunch(editor, scenario)
         }
     }
@@ -615,23 +614,6 @@ class CustomizationE2eTest {
         }
         return "serviceFlags=${automation.serviceInfo.flags}, active=[$active], listed=[$listed]"
     }
-
-    private fun awaitImeReady(editor: EditText, focus: () -> Unit = {}) {
-        assertEquals("選択された入力方法", SKK_IME, selectedIme())
-        awaitEditorReady(editor, UI_TIMEOUT_MS, action = focus)
-        // 物理入力の試験では、SKK が現在の接続に対してセッションを開始した通知を待ちます。
-        val probe = editor as InputTestActivity.ImeConnectionProbe
-        val manager = editor.context.getSystemService(InputMethodManager::class.java)
-        expectEditorState(editor, UI_TIMEOUT_MS, "SKK の入力セッション",
-            "現在フォーカスしている欄の接続で SKK が座標監視を要求") {
-            probe.imeConnectionReady && editor.hasFocus() && editor.hasWindowFocus() &&
-                manager.isActive(editor) && manager.isAcceptingText
-        }
-    }
-
-    private fun selectedIme(): String = android.os.ParcelFileDescriptor.AutoCloseInputStream(
-        automation.executeShellCommand("settings get secure default_input_method"),
-    ).bufferedReader().use { it.readText().trim() }
 
     private fun ActivityScenario<InputTestActivity>.editorStartingWith(hint: String): EditText {
         lateinit var editor: EditText
@@ -821,7 +803,6 @@ class CustomizationE2eTest {
 
     private companion object {
         const val SKK_PACKAGE = "se.haya.skk"
-        const val SKK_IME = "$SKK_PACKAGE/.SkkInputMethodService"
         const val SETTINGS_INDEX_TITLE = "設定"
         const val UI_TIMEOUT_MS = 10_000L
     }

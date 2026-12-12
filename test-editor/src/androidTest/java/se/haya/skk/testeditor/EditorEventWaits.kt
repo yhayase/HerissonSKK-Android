@@ -109,6 +109,22 @@ internal fun awaitEditorReady(
         (connection == null || connection.inputConnectionSerial > 0)
 }
 
+internal fun awaitPhysicalEditorReady(editor: EditText, timeoutMs: Long, focus: () -> Unit) {
+    awaitEditorReady(editor, timeoutMs, action = focus)
+    val selectedIme = android.provider.Settings.Secure.getString(
+        editor.context.contentResolver, android.provider.Settings.Secure.DEFAULT_INPUT_METHOD,
+    )
+    org.junit.Assert.assertEquals("物理入力を受け取る IME", "se.haya.skk/.SkkInputMethodService", selectedIme)
+    // 物理入力の試験では、SKK が現在の接続に対してセッションを開始した通知を待ちます。
+    val probe = editor as InputTestActivity.ImeConnectionProbe
+    val manager = editor.context.getSystemService(InputMethodManager::class.java)
+    expectEditorState(editor, timeoutMs, "SKK の入力セッション",
+        "現在フォーカスしている欄の接続で SKK が座標監視を要求") {
+        probe.imeConnectionReady && editor.hasFocus() && editor.hasWindowFocus() &&
+            manager.isActive(editor) && manager.isAcceptingText
+    }
+}
+
 internal fun restartEditorConnection(editor: EditText, timeoutMs: Long) {
     val instrumentation = InstrumentationRegistry.getInstrumentation()
     val probe = editor as InputTestActivity.EditorConnectionEvents

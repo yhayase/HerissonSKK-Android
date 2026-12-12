@@ -134,7 +134,7 @@
 | `PhysicalPopupLifecycleTest.backHidesPhysicalPopupUntilNextKeyWithoutLeavingEditor`、`physicalPopupDoesNotRemainOnHomeOrFullscreenNonEditor` | 物理登録の準備では各キーを一度送り、読みと未確定範囲の一致を確認して次へ進みます。Back 後の再接続は新規番号を待ち、元の本文を保持したまま次の読みを入力します。Home のフォーカス移動、全画面 TYPE_NULL 接続、物理窓・透明ホストの非表示を検証します。非表示を観測する期間は維持します。 |
 | `PhysicalPopupLifecycleTest.delayedSelectionKeepsPhysicalReadingAndActualCursorMoveEndsIt` | スナップショット要求と未確定解除の実通知、実カーソル、組み立てた本文を待ちます。遅延を作る選択通知の順番は変更しません。 |
 | `PhysicalPopupLifecycleTest.nestedRegistrationKeepsInlineCandidateInPhysicalPopupAndConfirmsIntoBody`、`registrationEditsAndConvertsAtOneInlineCursor`、`recursiveRegistrationSurvivesSameEditorRotation`、`configurationDoesNotMoveRegistrationToAnotherEditor` | 登録先と本文、候補確定と非表示、回転後の方向とフォーカス、同じ編集欄と別の編集欄の実接続を観測します。 |
-| `CandidateDisplayE2eTest` 全4件 | 物理候補の可視座標・入力先の Insets・確定範囲、注釈を閉じた後の確定、ページ境界とラベル、保存後の設定を確認します。設定の復元は途中の失敗時にも行います。 |
+| `CandidateDisplayE2eTest` 全4件 | 現在の接続で SKK の座標監視要求を確認します。読み「てすと」、異なるインライン候補2件、一覧の先頭を未確定範囲とともに順に確認します。物理候補の可視座標・入力先の Insets・確定範囲、注釈を閉じた後の確定、ページ境界とラベル、保存後の設定を確認します。設定の復元は途中の失敗時にも行います。 |
 | `RegistrationModalTest` 全5件 | 登録前に外側の読みを待ち、階層ごとの見出し・本文・有効な操作・座標を観測します。取消後はモーダル消失とアプリ本文／選択の復元を別々に待ちます。新規入力欄へのフォーカスと再回転、削除確認の読みと表記、成功時と失敗時の後始末を確認します。 |
 | `KeyboardVisibilityTest` 全3件 | 正の表示は IME 窓で文字キー操作が可能になるまで待ち、Back 直後、再接続、通知、Home、TYPE_NULL の編集可否変更では別々の条件を検証します。非表示を観測する750msは維持します。 |
 | `PerformanceTest.measure` | 待避 IME の bind と対象プロセスの終了を計測前に確認します。ベンチマーク用キーボードの表示条件を一時設定し、終了時に復旧します。起動時間の終点は表示要求後に測定用 IME の操作可能なかなモードキーを見た時点です。打鍵の終点は期待した本文と一致した `OnDraw` の開始時刻です。 |
@@ -146,3 +146,9 @@
 - `UiAutomationStartupTest` は仮想時計を使い、接続復帰、期限までの継続失敗、期限後の成功、無関係な例外を検証します。通常の `physical-unicode` スイートでも毎回この4件を実行します。
 - 物理ポップアップでは、最初の M が直接入力された例と、未確定の m の後に「み」の代わりに「mい」になった例を別々に観測しました。設定済みのポップアップを試すシナリオでは、欄の接続・フォーカス・レイアウトの安定を待ち、準備用の各打鍵に対応する読み・未確定範囲・入力接続からの読み取りを確認します。修正後、専用エミュレーターの7件が成功しました。
 - 計測試験は Android 11 で冷間起動2回、温間起動2回、準備入力後の打鍵8回を実行しました。起動の終点を操作可能なかなモードキーの初回観測に変更したため、以前の起動サンプルとは計測境界が異なります。 [計測条件](performance.md)
+
+### PR #29 で再現した候補一覧の準備失敗
+
+`51315cb` の端末ジョブを5回再実行すると、通常幅・狭幅を合わせて4回で候補一覧の表示待ちが失敗しました。内訳は長押し3件、選択キーの変更1件、タップ確定1件です。いずれも候補を操作する前に失敗しました。従来のログにはキー配送時の本文が残っていないため、各試行の配送状況は特定できません。 [Actions の実行](https://github.com/yhayase/HerissonSKK-Android/actions/runs/48944976508)
+
+Android が入力先の接続を有効にした後も、SKK は設定の読み込みなどでセッション開始を待つ場合があります。API 30 の検証専用ビルドで新規接続のセッション開始を1秒遅らせ、入力確認アプリが受け取ったキーを記録しました。修正前の3ケースではセッション開始前に英字と空白3個が直接届き、終了時の本文は `Tesuto   ` でした。セッションが始まってから候補窓を待ち続けても、このキー列は再処理されません。修正後は同じ遅延条件でページ送りを含む4件が成功しました。

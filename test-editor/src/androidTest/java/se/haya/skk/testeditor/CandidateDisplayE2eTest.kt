@@ -43,6 +43,7 @@ class CandidateDisplayE2eTest {
         }
     }
     private val device = UiDevice.getInstance(instrumentation)
+    private val fixtureWords = (1..10).map { "候補$it" }.toSet()
 
     @Test fun physicalPopupReservesNoBottomSpaceAndTapCommitsOnce() {
         ActivityScenario.launch<InputTestActivity>(
@@ -58,13 +59,12 @@ class CandidateDisplayE2eTest {
                     .getInsets(WindowInsets.Type.ime() or WindowInsets.Type.navigationBars()).bottom
             } else 0
             scenario.onActivity { viewport = descendants(it.window.decorView).filterIsInstance<ScrollView>().first() }
-            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
+            awaitPhysicalEditorReady(editor, UI_TIMEOUT_MS) { scenario.onActivity { editor.requestFocus() } }
             instrumentation.runOnMainSync {
                 initialHeight = viewport.height
                 initialBottomInset = bottomInset()
             }
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("Tesuto   ")
+            openCandidateMenu(editor)
             val tile = awaitCandidate("a: 候補")
             val selected = Regex("a: (候補[0-9]+)").find(tile.contentDescription.toString())!!.groupValues[1]
             awaitEditorText(editor, selected, UI_TIMEOUT_MS)
@@ -121,9 +121,8 @@ class CandidateDisplayE2eTest {
         ).use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
             val password = scenario.editorStartingWith("パスワード")
-            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("Tesuto   ")
+            awaitPhysicalEditorReady(editor, UI_TIMEOUT_MS) { scenario.onActivity { editor.requestFocus() } }
+            openCandidateMenu(editor)
             val tile = awaitCandidate("a: 候補")
             val selected = Regex("a: (候補[0-9]+)")
                 .find(tile.contentDescription.toString())!!.groupValues[1]
@@ -141,7 +140,7 @@ class CandidateDisplayE2eTest {
             assertTrue("注釈を閉じる操作を配送できません", clickNodeOrParent(awaitViewId("candidate_detail_close")))
             awaitCondition("注釈を閉じた後に注釈の操作が消える") { !hasViewId("candidate_detail_close") }
             awaitCommittedCandidate(editor, selected) { key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON) }
-            type("Tesuto   ")
+            openCandidateMenu(editor, prefix = selected)
             awaitCandidate("a: 候補")
             awaitEditorReady(password, UI_TIMEOUT_MS) { scenario.onActivity { password.requestFocus() } }
             awaitCondition("保護欄への切替後に以前の候補窓が消える") { !hasViewId("candidate_status_container") }
@@ -158,30 +157,13 @@ class CandidateDisplayE2eTest {
     }
 
     @Test fun menuPageShowsFirstAndLastLabelsWithoutScrolling() {
-        val fixtureWords = (1..10).map { "候補$it" }.toSet()
         ActivityScenario.launch<InputTestActivity>(
             android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
                 .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true),
         ).use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
-            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            expectEditorState(editor, UI_TIMEOUT_MS, "最初の変換", "本文に最初のインライン候補を表示",
-                action = { type("Tesuto ") }) {
-                editor.text.toString() in fixtureWords
-            }
-            val firstInline = editorText(editor)
-            assertFalse("インライン候補を物理候補一覧へ表示しました",
-                hasViewId("candidate_status_container"))
-            expectEditorState(editor, UI_TIMEOUT_MS, "次のインライン候補", "本文に「$firstInline」と異なる候補を表示",
-                action = { key(KeyEvent.KEYCODE_SPACE) }) {
-                val displayed = editor.text.toString()
-                displayed in fixtureWords && displayed != firstInline
-            }
-            val secondInline = editorText(editor)
-            assertFalse("2番目のインライン候補を物理候補一覧へ表示しました",
-                hasViewId("candidate_status_container"))
-            key(KeyEvent.KEYCODE_SPACE)
+            awaitPhysicalEditorReady(editor, UI_TIMEOUT_MS) { scenario.onActivity { editor.requestFocus() } }
+            val (firstInline, secondInline) = openCandidateMenu(editor)
             val firstPage = awaitMenuPage("候補一覧の全行がスクロールなしで可視になりません")
             val initialHead = firstPage.rows.first().word
             assertCandidateBounds(firstPage.bounds)
@@ -328,9 +310,8 @@ class CandidateDisplayE2eTest {
             .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
         ActivityScenario.launch<InputTestActivity>(intent).use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
-            awaitImeReady(editor) { scenario.onActivity { editor.requestFocus() } }
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("Tesuto   ")
+            awaitPhysicalEditorReady(editor, UI_TIMEOUT_MS) { scenario.onActivity { editor.requestFocus() } }
+            openCandidateMenu(editor)
             val rows = awaitMenuPage("物理候補の一覧が表示されません").rows
             assertTrue("物理候補が7件を超えました", rows.size <= 7)
             assertEquals(labels.take(rows.size), rows.joinToString("") { it.label })
@@ -435,8 +416,53 @@ class CandidateDisplayE2eTest {
         assertTrue("設定項目を押せません: $description", clickNodeOrParent(control))
     }
 
-    private fun awaitImeReady(editor: EditText, focus: () -> Unit) =
-        awaitEditorReady(editor, UI_TIMEOUT_MS, action = focus)
+    private fun openCandidateMenu(editor: EditText, prefix: String = ""): Pair<String, String> {
+        // 2回目の変換では長押しの後に確定した本文を残し、その末尾から新しい読みを作ります。
+        awaitConversion(editor, prefix, "物理候補の読み入力", setOf("てすと")) {
+            if (prefix.isEmpty()) key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+            type("Tesuto")
+        }
+        val first = awaitConversion(editor, prefix, "最初のインライン候補", fixtureWords) {
+            key(KeyEvent.KEYCODE_SPACE)
+        }
+        assertFalse("インライン候補を物理候補一覧へ表示しました", hasViewId("candidate_status_container"))
+        val second = awaitConversion(editor, prefix, "次のインライン候補", fixtureWords - first) {
+            key(KeyEvent.KEYCODE_SPACE)
+        }
+        assertFalse("2番目のインライン候補を物理候補一覧へ表示しました", hasViewId("candidate_status_container"))
+        awaitConversion(editor, prefix, "物理候補一覧の先頭", fixtureWords - first - second) {
+            key(KeyEvent.KEYCODE_SPACE)
+        }
+        return first to second
+    }
+
+    private fun awaitConversion(
+        editor: EditText,
+        prefix: String,
+        step: String,
+        expected: Set<String>,
+        action: () -> Unit,
+    ): String {
+        var observed = ""
+        val activity = editor.context as InputTestActivity
+        var keyStart = 0
+        instrumentation.runOnMainSync { keyStart = activity.receivedKeys.size }
+        try {
+            expectEditorState(editor, UI_TIMEOUT_MS, step, "確定済みの「$prefix」に続く未確定文字列が $expected のいずれか",
+                action = action) {
+                val text = editor.text
+                observed = text.toString().removePrefix(prefix)
+                text.startsWith(prefix) && observed in expected &&
+                    BaseInputConnection.getComposingSpanStart(text) == prefix.length &&
+                    BaseInputConnection.getComposingSpanEnd(text) == text.length
+            }
+        } catch (failure: AssertionError) {
+            var keys = emptyList<KeyEvent>()
+            instrumentation.runOnMainSync { keys = activity.receivedKeys.drop(keyStart) }
+            throw AssertionError("${failure.message}、入力先に届いたキー=$keys、窓=${automation.windowObservation()}", failure)
+        }
+        return observed
+    }
 
     private fun ActivityScenario<InputTestActivity>.editorStartingWith(hint: String): EditText {
         lateinit var result: EditText
