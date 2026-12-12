@@ -73,7 +73,8 @@ class SafDictionaryE2eTest {
             applyDictionaryChanges()
 
             withPhysicalEditor { editor ->
-                awaitComposingText(editor, "", "に") { type("Ni") }
+                awaitComposingText(editor, "", "n") { type("N") }
+                awaitComposingText(editor, "", "に") { type("i") }
                 awaitTextVisible("補完候補: に【ほん】")
                 awaitComposingText(editor, "", "にほん") { key(KeyEvent.KEYCODE_DPAD_RIGHT) }
                 awaitComposingText(editor, "", "日本") { key(KeyEvent.KEYCODE_SPACE) }
@@ -161,7 +162,7 @@ class SafDictionaryE2eTest {
             .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, suppressLearning)
         ActivityScenario.launch<InputTestActivity>(intent).use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
-            awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
+            awaitPhysicalEditorReady(editor, UI_TIMEOUT_MS) { scenario.onActivity { editor.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             action(editor)
         }
