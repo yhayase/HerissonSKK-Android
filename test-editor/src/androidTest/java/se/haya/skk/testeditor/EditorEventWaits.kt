@@ -115,7 +115,9 @@ internal fun awaitPhysicalEditorReady(editor: EditText, timeoutMs: Long, focus: 
         editor.context.contentResolver, android.provider.Settings.Secure.DEFAULT_INPUT_METHOD,
     )
     org.junit.Assert.assertEquals("物理入力を受け取る IME", "se.haya.skk/.SkkInputMethodService", selectedIme)
-    // 物理入力の試験では、SKK が現在の接続に対してセッションを開始した通知を待ちます。
+    // 初回のフォーカス移動中は旧接続へ監視要求が届くことがあります。
+    // 入力先が決まった後で試験用の接続を一度作り、打鍵前にその接続への要求を確認します。
+    restartEditorConnection(editor, timeoutMs)
     val probe = editor as InputTestActivity.ImeConnectionProbe
     val manager = editor.context.getSystemService(InputMethodManager::class.java)
     expectEditorState(editor, timeoutMs, "SKK の入力セッション",
