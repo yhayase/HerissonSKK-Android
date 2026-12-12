@@ -35,10 +35,14 @@ class StableEditorActivity : Activity() {
     }
 
     internal fun newEditor(): EditText = object : EditText(this), InputTestActivity.EditorConnectionEvents {
+        @Volatile
+        override var inputConnectionSerial: Int = 0
+            private set
         override var onEditorConnectionChanged: (() -> Unit)? = null
 
         override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
             val base = super.onCreateInputConnection(outAttrs) ?: return null
+            inputConnectionSerial++
             inputConnectionStarts++
             onEditorConnectionChanged?.invoke()
             return object : InputConnectionWrapper(base, false) {

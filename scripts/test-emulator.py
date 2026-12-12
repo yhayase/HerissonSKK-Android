@@ -47,9 +47,10 @@ def main():
         select_test_ime(adb, ime)
         result = run_instrumentation(
             args.serial,
-            "se.haya.skk.testeditor.PhysicalInputTest,se.haya.skk.testeditor.CoreUnicodeTest",
+            ("se.haya.skk.testeditor.PhysicalInputTest,se.haya.skk.testeditor.CoreUnicodeTest,"
+             "se.haya.skk.testeditor.UiAutomationStartupTest"),
             "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
-            # CPU が制限された環境では全 17 件に約 410 秒かかります。
+            # CPU が制限された環境では物理入力と Unicode の 17 件に約 410 秒かかります。
             timeout=600,
         )
         report = root / "test-editor/build/reports/emulator-instrumentation.txt"
