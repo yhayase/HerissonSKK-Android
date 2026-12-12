@@ -91,6 +91,8 @@ class CustomizationRunnerTest(unittest.TestCase):
                     mock.patch.object(RUNNER, "__file__", str(Path(directory) / "scripts" / SCRIPT.name)), \
                     mock.patch.object(RUNNER, "load_completion_parser"), \
                     mock.patch.object(RUNNER.subprocess, "run", side_effect=run_adb) as adb, \
+                    mock.patch.object(RUNNER, "select_test_ime"), \
+                    mock.patch.object(RUNNER, "wait_for_process_exit"), \
                     mock.patch.object(RUNNER, "quiesce_ime") as quiesce, \
                     mock.patch.object(RUNNER, "capture_state", return_value=backup), \
                     mock.patch.object(RUNNER, "reset_dictionary") as reset, \
@@ -308,8 +310,7 @@ class CustomizationRunnerTest(unittest.TestCase):
                 enabled.discard(arguments[3])
             return ""
 
-        with mock.patch.object(RUNNER.time, "sleep"):
-            RUNNER.quiesce_ime(adb, "com.example/.FallbackIme")
+        RUNNER.quiesce_ime(adb, "com.example/.FallbackIme")
         self.assertLess(calls.index(("shell", "ime", "set", "com.example/.FallbackIme")),
                         calls.index(("shell", "ime", "disable", RUNNER.IME)))
 

@@ -100,7 +100,10 @@ runner["run_suite"](Path(sys.argv[2]), "active", [sys.executable, "-c", sys.argv
                 deadline = time.monotonic() + 5
                 while not pid_file.exists() and time.monotonic() < deadline and process.poll() is None:
                     time.sleep(0.01)
-                process.terminate()
+                try:
+                    self.assertTrue(pid_file.exists(), f"子スイートが PID を記録しませんでした: 終了={process.poll()}")
+                finally:
+                    process.terminate()
                 self.assertEqual(process.wait(timeout=5), 143)
             self.assertEqual((report / "active.log").read_text(), "runner output\n")
             self.assertEqual(json.loads((report / "active.json").read_text())["status"], "interrupted")

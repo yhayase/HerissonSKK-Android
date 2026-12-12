@@ -62,9 +62,16 @@ def run_instrumentation(serial, test_target, runner, *, timeout, extras=None):
         if not instrumentation_succeeded(result):
             capture_ui_failure(serial, path)
         return result
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as failure:
         if path is not None:
             capture_ui_failure(serial, path)
+            partial = path.read_text(errors="replace") if path.is_file() else ""
+        else:
+            partial = failure.output or ""
+            if isinstance(partial, bytes):
+                partial = partial.decode(errors="replace")
+        tests = re.findall(r"^INSTRUMENTATION_STATUS: test=(.+)$", partial, re.MULTILINE)
+        print(f"最後に報告された試験: {tests[-1].strip() if tests else '未報告'}", file=sys.stderr)
         print(f"instrumentation がタイムアウトしました（{timeout} 秒）: {test_target}", file=sys.stderr, flush=True)
         raise SystemExit(TIMEOUT_EXIT_CODE) from None
     except subprocess.CalledProcessError:

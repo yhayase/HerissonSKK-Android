@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 from datetime import datetime, timezone
 
+from emulator_state import select_test_ime, wait_for_ime_state
+
 
 def bounded_count(name, maximum):
     def parse(value):
@@ -18,6 +20,7 @@ def bounded_count(name, maximum):
             raise argparse.ArgumentTypeError(f"{name} は 1 以上 {maximum} 以下で指定します")
         return count
     return parse
+
 
 
 def main():
@@ -83,10 +86,7 @@ def main():
         if "DEBUGGABLE" in info:
             raise RuntimeError("測定用 IME がデバッグ可能になっています")
         selection_changed = True
-        print(adb("shell", "ime", "enable", ime), end="", flush=True)
-        print(adb("shell", "ime", "set", ime), end="", flush=True)
-        if adb("shell", "settings", "get", "secure", "default_input_method").strip() != ime:
-            raise RuntimeError("測定用 IME が選択されていません")
+        select_test_ime(adb, ime)
         measurement_started = True
         result = adb("shell", "am", "instrument", "-w", "-r", "-e", "class",
                      "se.haya.skk.testeditor.PerformanceTest", "-e", "performance", "true",
@@ -110,6 +110,7 @@ def main():
                 finally:
                     if not enabled:
                         adb("shell", "ime", "disable", ime)
+                    wait_for_ime_state(adb, ime, previous if previous and previous != "null" else None, enabled)
     print(f"測定結果: {report_dir}")
 
 

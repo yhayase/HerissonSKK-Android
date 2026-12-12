@@ -11,13 +11,13 @@ import re
 import shlex
 import subprocess
 import sys
-import time
 from uuid import uuid4
 
 
 sys.dont_write_bytecode = True
 
 from emulator_instrumentation import run_instrumentation
+from emulator_state import select_test_ime, wait_for_ime_state, wait_for_process_exit, wait_for_selected_ime
 
 PACKAGE = "se.haya.skk"
 IME = f"{PACKAGE}/.SkkInputMethodService"
@@ -134,6 +134,7 @@ def main():
         if not app_local_fixture:
             # 読出し前にプロセスを停止し、JSON と AtomicFile の補助ファイルの組を固定します。
             adb("shell", "am", "force-stop", PACKAGE)
+            wait_for_process_exit(adb, PACKAGE)
             backup = capture_state(adb_bytes, backup_dir)
             write_json(backup_dir / "manifest.json", backup)
             # 候補順位と使用履歴を端末に残った辞書に依存させません。
@@ -143,8 +144,7 @@ def main():
                 for path in INPUT_SETTINGS_PATHS:
                     remote(adb_bytes, "run-as", PACKAGE, "rm", "-f", "--", path)
 
-            print(adb("shell", "ime", "enable", IME), end="")
-            print(adb("shell", "ime", "set", IME), end="")
+            select_test_ime(adb, IME)
         # 同じ API 30 の物理入力 E2E が GitHub Actions でローカルの約 2.4 倍かかったため、長時間のクラス全体試験には余裕を持たせます。
         hosted = os.environ.get("GITHUB_ACTIONS") == "true"
         timeout = 300
@@ -194,6 +194,7 @@ def main():
             try:
                 quiesce_ime(adb, fallback)
                 adb("shell", "am", "force-stop", PACKAGE)
+                wait_for_process_exit(adb, PACKAGE)
                 restore_state(adb_bytes, backup_dir, backup)
                 write_json(history / "recovery.json", {"restored": True})
             except BaseException as error:
@@ -324,9 +325,10 @@ def quiesce_ime(adb, fallback):
     selected = adb("shell", "settings", "get", "secure", "default_input_method").strip()
     if selected == IME:
         adb("shell", "ime", "set", fallback)
+        wait_for_selected_ime(adb, fallback)
     if IME in adb("shell", "ime", "list", "-s").splitlines():
         adb("shell", "ime", "disable", IME)
-    wait_for_ime_state(adb, fallback, False)
+    wait_for_ime_state(adb, IME, fallback, False)
 
 
 def restore_ime_state(adb, previous, enabled):
@@ -336,17 +338,7 @@ def restore_ime_state(adb, previous, enabled):
         adb("shell", "ime", "set", previous)
     if not enabled:
         adb("shell", "ime", "disable", IME)
-    wait_for_ime_state(adb, previous if previous and previous != "null" else None, enabled)
-
-
-def wait_for_ime_state(adb, selected, enabled):
-    for _ in range(30):
-        actual_selected = adb("shell", "settings", "get", "secure", "default_input_method").strip()
-        actual_enabled = IME in adb("shell", "ime", "list", "-s").splitlines()
-        if (selected is None or actual_selected == selected) and actual_enabled == enabled:
-            return
-        time.sleep(0.1)
-    raise RuntimeError("IME の選択・有効状態が安定しませんでした")
+    wait_for_ime_state(adb, IME, previous if previous and previous != "null" else None, enabled)
 
 
 def write_json(path, value):

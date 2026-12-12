@@ -14,6 +14,7 @@ import sys
 sys.dont_write_bytecode = True
 
 from emulator_instrumentation import run_instrumentation
+from emulator_state import select_test_ime, wait_for_ime_state
 
 
 def load_completion_parser(root):
@@ -22,20 +23,6 @@ def load_completion_parser(root):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.instrumentation_succeeded
-
-
-def select_test_ime(adb, ime):
-    if ime not in adb("shell", "ime", "list", "-a", "-s").splitlines():
-        # APK のインストール後、InputMethodManager がパッケージ追加の通知を処理するまで待ちます。
-        print(adb("shell", "am", "wait-for-broadcast-idle", timeout=30), end="")
-        registered = adb("shell", "ime", "list", "-a", "-s").splitlines()
-        if ime not in registered:
-            raise RuntimeError(f"試験用 IME が登録されていません: {ime}（端末の登録: {registered}）")
-    print(adb("shell", "ime", "enable", ime), end="")
-    print(adb("shell", "ime", "set", ime), end="")
-    selected = adb("shell", "settings", "get", "secure", "default_input_method").strip()
-    if selected != ime:
-        raise RuntimeError(f"試験用 IME を選択できませんでした: {selected}")
 
 
 def main():
@@ -95,6 +82,7 @@ def main():
         finally:
             if not enabled:
                 adb("shell", "ime", "disable", ime)
+            wait_for_ime_state(adb, ime, previous if previous and previous != "null" else None, enabled)
 
 
 if __name__ == "__main__":

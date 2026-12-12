@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 
 import emulator_instrumentation
+import emulator_state
 
 spec = importlib.util.spec_from_file_location("emulator_runner", Path(__file__).with_name("test-emulator.py"))
 runner = importlib.util.module_from_spec(spec)
@@ -22,51 +23,43 @@ saf_spec.loader.exec_module(saf_runner)
 
 
 class SafImeSetupTest(unittest.TestCase):
-    def test_install_broadcast_precedes_selecting_a_previously_unknown_ime(self):
+    def test_registration_enable_and_selection_can_be_published_late(self):
         ime = "se.haya.skk/.SkkInputMethodService"
-        adb = mock.Mock(side_effect=["", "All broadcast queues are idle!", ime + "\n", "", "", ime + "\n"])
-        with redirect_stdout(StringIO()):
+        adb = mock.Mock(side_effect=["", ime, "", "", ime, "", "old", ime, ime, ime])
+        with redirect_stdout(StringIO()), mock.patch.object(emulator_state.time, "sleep"):
             saf_runner.select_test_ime(adb, ime)
-        self.assertEqual(adb.call_args_list, [
-            mock.call("shell", "ime", "list", "-a", "-s"),
-            mock.call("shell", "am", "wait-for-broadcast-idle", timeout=30),
-            mock.call("shell", "ime", "list", "-a", "-s"),
-            mock.call("shell", "ime", "enable", ime),
-            mock.call("shell", "ime", "set", ime),
+        self.assertEqual([call for call in adb.call_args_list if call.args[1] == "ime" and
+                          call.args[2] in ("enable", "set")],
+                         [mock.call("shell", "ime", "enable", ime), mock.call("shell", "ime", "set", ime)])
+        self.assertEqual(adb.call_args_list[-2:], [
             mock.call("shell", "settings", "get", "secure", "default_input_method"),
+            mock.call("shell", "ime", "list", "-s"),
         ])
 
-    def test_missing_or_unselected_ime_stops_setup(self):
-        ime = "se.haya.skk/.SkkInputMethodService"
-        for responses in (["", "", ""], [ime, "", "", "com.example/.DefaultIme"]):
-            with self.subTest(responses=responses), redirect_stdout(StringIO()):
-                with self.assertRaises(RuntimeError):
-                    saf_runner.select_test_ime(mock.Mock(side_effect=responses), ime)
+    def test_missing_registration_reports_last_observation_and_does_not_select(self):
+        adb = mock.Mock(return_value="other-ime")
+        with mock.patch.object(emulator_state.time, "monotonic", side_effect=[0, 16, 16]):
+            with self.assertRaisesRegex(RuntimeError, "IME の登録.*期待=target.*other-ime"):
+                saf_runner.select_test_ime(adb, "target")
+        adb.assert_called_once_with("shell", "ime", "list", "-a", "-s")
 
-    def test_registration_timeout_uses_adb_deadline_and_restores_ime_without_instrumentation(self):
+    def test_registration_failure_restores_original_settings_before_exit(self):
         ime = "se.haya.skk/.SkkInputMethodService"
         previous = "com.example/.DefaultIme"
-        wait_command = ["adb", "-s", "emulator-5584", "shell", "am", "wait-for-broadcast-idle"]
-
-        def run(command, *, timeout, **_):
-            if command == wait_command:
-                raise subprocess.TimeoutExpired(command, timeout)
-            if command[3:] == ["shell", "settings", "get", "secure", "default_input_method"]:
-                return subprocess.CompletedProcess(command, 0, previous + "\n")
-            return subprocess.CompletedProcess(command, 0, "")
+        def run(command, **_):
+            selected = command[3:] == ["shell", "settings", "get", "secure", "default_input_method"]
+            return subprocess.CompletedProcess(command, 0, previous if selected else "")
 
         with mock.patch("sys.argv", ["test-saf-dictionary-emulator.py", "--serial", "emulator-5584"]), \
                 mock.patch.object(saf_runner.subprocess, "run", side_effect=run) as adb, \
+                mock.patch.object(saf_runner, "select_test_ime", side_effect=RuntimeError("登録待機失敗")), \
                 mock.patch.object(saf_runner, "run_instrumentation") as instrument, redirect_stdout(StringIO()):
-            with self.assertRaises(subprocess.TimeoutExpired) as failure:
+            with self.assertRaisesRegex(RuntimeError, "登録待機失敗"):
                 saf_runner.main()
-
-        self.assertEqual(wait_command, failure.exception.cmd)
-        self.assertEqual(30, failure.exception.timeout)
         instrument.assert_not_called()
-        self.assertEqual([call.args[0][3:] for call in adb.call_args_list[-2:]], [
-            ["shell", "ime", "set", previous],
-            ["shell", "ime", "disable", ime],
+        self.assertEqual([call.args[0][3:] for call in adb.call_args_list[-4:]], [
+            ["shell", "ime", "set", previous], ["shell", "ime", "disable", ime],
+            ["shell", "settings", "get", "secure", "default_input_method"], ["shell", "ime", "list", "-s"],
         ])
 
 
@@ -132,13 +125,13 @@ class InstrumentationLogTest(unittest.TestCase):
             self.assertFalse(path.with_suffix(".failure.png").exists())
 
     def test_instrumentation_timeout_keeps_partial_output_written_while_running(self):
-        partial = b"status from stdout\r\npartial from stderr"
+        partial = b"INSTRUMENTATION_STATUS: test=delayedTest\r\npartial from stderr"
         with TemporaryDirectory() as directory, redirect_stdout(StringIO()), redirect_stderr(StringIO()) as stderr:
             path = Path(directory) / "instrumentation.txt"
             program = (
                 "import os, time\n"
                 "from pathlib import Path\n"
-                "os.write(1, b'status from stdout\\r\\n')\n"
+                "os.write(1, b'INSTRUMENTATION_STATUS: test=delayedTest\\r\\n')\n"
                 "os.write(2, b'partial from stderr')\n"
                 f"assert Path(os.environ['SKK_CI_INSTRUMENTATION_LOG']).read_bytes() == {partial!r}\n"
                 "time.sleep(10)\n"
@@ -151,6 +144,7 @@ class InstrumentationLogTest(unittest.TestCase):
             self.assertEqual(b"windows", path.with_suffix(".failure-windows.txt").read_bytes())
             self.assertIn("タイムアウト", stderr.getvalue())
             self.assertIn(self.TARGET, stderr.getvalue())
+            self.assertIn("最後に報告された試験: delayedTest", stderr.getvalue())
 
     def test_adb_nonzero_exit_is_failure_even_with_passing_report(self):
         raw_result = report([1, 0], 1).encode()
@@ -168,16 +162,28 @@ class ReinstallLifecycleTest(unittest.TestCase):
 
     def run_until_failure(self, enabled, failure, previous=None):
         calls = []
+        selected = self.IME if previous is None else previous
+        enabled = set(enabled)
 
         def run(command, **_):
+            nonlocal selected
             arguments = tuple(command[3:])
             calls.append(arguments)
             if arguments == ("shell", "settings", "get", "secure", "default_input_method"):
-                output = self.IME if previous is None else previous
+                output = selected
             elif arguments == ("shell", "ime", "list", "-s"):
                 output = "\n".join(enabled)
             elif arguments == ("shell", "ime", "list", "-a", "-s"):
                 output = "\n".join([self.IME, self.FALLBACK])
+            elif arguments[:3] == ("shell", "ime", "enable"):
+                enabled.add(arguments[3])
+                output = ""
+            elif arguments[:3] == ("shell", "ime", "disable"):
+                enabled.discard(arguments[3])
+                output = ""
+            elif arguments[:3] == ("shell", "ime", "set"):
+                selected = arguments[3]
+                output = ""
             elif arguments[0] == failure or arguments[:3] == ("shell", "am", failure):
                 raise subprocess.CalledProcessError(1, command)
             else:
@@ -196,12 +202,12 @@ class ReinstallLifecycleTest(unittest.TestCase):
         switch = calls.index(("shell", "ime", "set", self.FALLBACK))
         install = next(index for index, value in enumerate(calls) if value[0] == "install")
         self.assertLess(switch, install)
-        self.assertEqual(("shell", "ime", "set", self.IME), calls[-1])
+        self.assertEqual(("shell", "ime", "set", self.IME), calls[-3])
 
     def test_instrumentation_failure_restores_previously_disabled_state(self):
         calls = self.run_until_failure([self.FALLBACK], "instrument", previous=self.FALLBACK)
-        self.assertEqual(("shell", "ime", "set", self.FALLBACK), calls[-2])
-        self.assertEqual(("shell", "ime", "disable", self.IME), calls[-1])
+        self.assertEqual(("shell", "ime", "set", self.FALLBACK), calls[-4])
+        self.assertEqual(("shell", "ime", "disable", self.IME), calls[-3])
 
     def test_missing_original_selection_stops_before_mutation(self):
         for previous in ("", "null"):

@@ -63,6 +63,19 @@ class DisplayRecoveryTest(unittest.TestCase):
                 ["se.haya.skk.testeditor.CandidateDisplayE2eTest"],
             ], children)
 
+    def test_previous_values_may_appear_after_the_restore_commands_return(self):
+        sizes = iter(["Physical size: 320x640\nOverride size: 240x640", "Physical size: 320x640"])
+        fonts = iter(["1.3", "1.25", "1.25", "1.25"])
+        def adb(*args):
+            if args == ("wm", "size"):
+                return next(sizes)
+            if args == ("settings", "get", "system", "font_scale"):
+                return next(fonts)
+            return ""
+
+        with mock.patch.object(runner.time, "sleep"):
+            self.assertEqual([], runner.restore_display(adb, None, "1.25"))
+
     def test_physical_and_override_values_are_distinct(self):
         self.assertEqual(((320, 640), None), runner.parse_size("Physical size: 320x640"))
         self.assertEqual(((320, 640), (240, 640)), runner.parse_size("Physical size: 320x640\nOverride size: 240x640"))

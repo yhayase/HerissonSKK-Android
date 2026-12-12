@@ -114,30 +114,35 @@ def start_process(cleanup, command, env, stdout, stderr=subprocess.STDOUT):
 
 def wait_for_adb_server(server, port):
     deadline = time.monotonic() + 10
+    last_error = None
     while time.monotonic() < deadline and server.poll() is None:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=1):
                 return
-        except OSError:
+        except OSError as error:
+            last_error = error
             time.sleep(0.1)
-    raise RuntimeError("専用 adb サーバーを起動できません。adb-server.log を確認してください")
+    raise RuntimeError(f"専用 adb サーバー接続失敗: port={port}, 終了={server.poll()}, 最終接続エラー={last_error}。adb-server.log を確認してください")
 
 
 def wait_for_boot(emulator, adb, env):
     deadline = time.monotonic() + BOOT_TIMEOUT
     command = [*adb, "shell", "getprop", "sys.boot_completed"]
+    last = "未取得"
     while time.monotonic() < deadline:
         if emulator.poll() is not None:
             raise RuntimeError(f"起動中にエミュレーターが終了しました（終了コード {emulator.returncode}）")
         try:
             boot = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, timeout=5)
+                                  stderr=subprocess.STDOUT, timeout=5)
         except subprocess.TimeoutExpired:
-            pass
+            last = "getprop が 5 秒以内に応答しません"
         else:
+            last = f"終了={boot.returncode}, 応答={boot.stdout.strip()!r}"
             if boot.returncode == 0 and boot.stdout.strip() == "1":
                 return
         time.sleep(2)
+    print(f"Android の起動待機が終了しました（{BOOT_TIMEOUT} 秒、sys.boot_completed の期待=1、最終観測={last}）", file=sys.stderr)
     raise subprocess.TimeoutExpired(command, BOOT_TIMEOUT)
 
 

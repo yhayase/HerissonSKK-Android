@@ -7,9 +7,9 @@ import json
 from pathlib import Path
 import re
 import subprocess
-import time
 
 from emulator_instrumentation import instrumentation_succeeded, run_instrumentation
+from emulator_state import select_test_ime, wait_for_ime_state
 
 
 def main():
@@ -41,15 +41,10 @@ def main():
         # 選択中の IME を更新すると Android 側に旧接続が残るため、先に切り替えます。
         if previous == ime:
             print(adb("shell", "ime", "set", fallback), end="")
+            wait_for_ime_state(adb, ime, fallback, enabled)
         for apk in apks:
             print(adb("install", "-r", str(root / apk)), end="")
-        deadline = time.monotonic() + 15
-        while ime not in adb("shell", "ime", "list", "-a", "-s").splitlines():
-            if time.monotonic() > deadline:
-                raise SystemExit("IME の登録が反映されませんでした")
-            time.sleep(0.2)
-        print(adb("shell", "ime", "enable", ime), end="")
-        print(adb("shell", "ime", "set", ime), end="")
+        select_test_ime(adb, ime)
         result = run_instrumentation(
             args.serial,
             "se.haya.skk.testeditor.PhysicalInputTest,se.haya.skk.testeditor.CoreUnicodeTest",
@@ -81,6 +76,7 @@ def main():
         finally:
             if not enabled:
                 adb("shell", "ime", "disable", ime)
+            wait_for_ime_state(adb, ime, previous if previous and previous != "null" else None, enabled)
 
 
 if __name__ == "__main__":
