@@ -43,6 +43,13 @@ class SafImeSetupTest(unittest.TestCase):
                 saf_runner.select_test_ime(adb, "target")
         adb.assert_called_once_with("shell", "ime", "list", "-a", "-s", timeout=15)
 
+    def test_slow_queries_share_the_deadline_even_if_the_expected_value_arrives(self):
+        adb = mock.Mock(side_effect=["target", "target"])
+        with mock.patch.object(emulator_state.time, "monotonic", side_effect=[0, 1, 13, 16, 16]):
+            with self.assertRaisesRegex(RuntimeError, "IME の選択と有効化.*最終観測=.*target"):
+                emulator_state.wait_for_ime_state(adb, "target", "target", True)
+        self.assertEqual([call.kwargs["timeout"] for call in adb.call_args_list], [14, 2])
+
     def test_registration_failure_restores_original_settings_before_exit(self):
         ime = "se.haya.skk/.SkkInputMethodService"
         previous = "com.example/.DefaultIme"
