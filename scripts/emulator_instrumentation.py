@@ -36,9 +36,12 @@ def capture_ui_failure(serial, path):
             print(f"試験失敗時の画面情報を保存できませんでした ({suffix}): {error}", file=sys.stderr)
 
 
-def run_instrumentation(serial, test_target, runner, *, timeout):
+def run_instrumentation(serial, test_target, runner, *, timeout, extras=None):
     command = ["adb", "-s", serial, "shell", "am", "instrument", "-w", "-r",
-               "-e", "class", test_target, runner]
+               "-e", "class", test_target]
+    for name, value in (extras or {}).items():
+        command.extend(("-e", name, value))
+    command.append(runner)
     print(f"instrumentation 実行対象: {test_target}", flush=True)
     log = os.environ.get("SKK_CI_INSTRUMENTATION_LOG")
     path = Path(log) if log else None
