@@ -10,6 +10,7 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -63,10 +64,22 @@ class KeyboardVisibilityTest {
                 device.click(bounds.centerX(), bounds.centerY()))
             awaitImeVisible()
             assertTrue("Home を配送できません", device.pressHome())
-            expectEditorState(editor, UI_TIMEOUT_MS, "Home", "入力先の窓フォーカスが外れる") {
-                !editor.hasWindowFocus()
+            try {
+                expectEditorState(editor, UI_TIMEOUT_MS, "Home", "入力先の窓フォーカスが外れる") {
+                    !editor.hasWindowFocus()
+                }
+                // 窓フォーカスは画面の切替が終わる前に外れます。入力先が停止してから IME を観測します。
+                device.awaitUiStep(UI_TIMEOUT_MS, "Home への切替", "入力先が停止または破棄される",
+                    observe = { scenario.state }) {
+                    it == Lifecycle.State.CREATED || it == Lifecycle.State.DESTROYED
+                }
+                awaitImeHiddenFor()
+            } catch (failure: AssertionError) {
+                var focused = false
+                instrumentation.runOnMainSync { focused = editor.hasWindowFocus() }
+                throw AssertionError("Home 後のタッチキー確認に失敗しました（入力先=${scenario.state}、" +
+                    "入力先の窓フォーカス=$focused、窓=${automation.windowObservation()}）", failure)
             }
-            awaitImeHiddenFor()
         }
     }
 
@@ -158,7 +171,8 @@ class KeyboardVisibilityTest {
             root.packageName?.toString() == SKK_PACKAGE &&
             listOf("10キーへ切替", "QWERTYへ切替").any { label ->
                 root.findAccessibilityNodeInfosByText(label).any { node ->
-                    node.isVisibleToUser && node.isEnabled && !Rect().also(node::getBoundsInScreen).isEmpty
+                    node.refresh() && node.isVisibleToUser && node.isEnabled &&
+                        !Rect().also(node::getBoundsInScreen).isEmpty
                 }
             }
     }
