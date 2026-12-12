@@ -22,7 +22,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.Condition
 import androidx.test.uiautomator.UiDevice
-import androidx.test.uiautomator.Until
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -35,7 +34,7 @@ import java.util.concurrent.atomic.AtomicReference
 @RunWith(AndroidJUnit4::class)
 class PhysicalInputTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
-    private val automation = instrumentation.uiAutomation.apply {
+    private val automation = instrumentation.awaitUiAutomation().apply {
         serviceInfo = serviceInfo.apply {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
@@ -49,35 +48,20 @@ class PhysicalInputTest {
             // 既存の学習順位は保持し、検索を待たず送ったキー列の順序と一回確定を検証します。
             val expected = Regex("日本書く候補(?:10|[1-9])")
             val expectedCounter = "入力先への Enter／アクション: 2 回"
-            data class EditorSnapshot(
-                val text: String,
-                val composingSpanStart: Int,
-                val composingSpanEnd: Int,
-                val counterText: String,
-            )
-
             // 候補のプレビューと確定後の本文は同じなので、未確定範囲と配送回数も同じ時点で確認します。
-            lateinit var snapshot: EditorSnapshot
-            val ordered = awaitEditorState(editor, UI_TIMEOUT_MS, counter, action = {
-                type("Nihon ")
-                key(KeyEvent.KEYCODE_ENTER)
-                type("KakU")
-                key(KeyEvent.KEYCODE_ENTER)
-                type("Tesuto   a")
-            }) {
+            expectEditorState(editor, UI_TIMEOUT_MS, "変換・確定の連続配送",
+                "本文が $expected に一致、未確定範囲なし、$expectedCounter", counter, action = {
+                    type("Nihon ")
+                    key(KeyEvent.KEYCODE_ENTER)
+                    type("KakU")
+                    key(KeyEvent.KEYCODE_ENTER)
+                    type("Tesuto   a")
+                }) {
                 val editable = editor.text
-                snapshot = EditorSnapshot(
-                    editable.toString(),
-                    BaseInputConnection.getComposingSpanStart(editable),
-                    BaseInputConnection.getComposingSpanEnd(editable),
-                    counter.text.toString(),
-                )
-                expected.matches(snapshot.text) && snapshot.composingSpanStart == -1 &&
-                    snapshot.composingSpanEnd == -1 && snapshot.counterText == expectedCounter
+                expected.matches(editable) && BaseInputConnection.getComposingSpanStart(editable) == -1 &&
+                    BaseInputConnection.getComposingSpanEnd(editable) == -1 &&
+                    counter.text.toString() == expectedCounter
             }
-            assertTrue("本文が $expected に一致し、未確定範囲の両端が -1 で、配送回数が 2 回になるまでに時間切れになりました。" +
-                "最後の観測は本文「${snapshot.text}」、未確定範囲の開始位置 ${snapshot.composingSpanStart}、" +
-                "終了位置 ${snapshot.composingSpanEnd}、配送回数表示「${snapshot.counterText}」です。", ordered)
         }
     }
 
@@ -157,7 +141,7 @@ class PhysicalInputTest {
                 type("Dai>")
             }
             awaitText(editor, "書くエーピーアイ第回") { type(">kai ") }
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+            awaitComposition(editor, "書くエーピーアイ第回", -1, -1) { key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON) }
             assertEquals("入力先への Enter／アクション: 0 回", text(counter))
         }
     }
@@ -202,7 +186,7 @@ class PhysicalInputTest {
             type("Nihon   ")
             awaitRegistration(editor, "にほん")
             awaitText(editor, "二本") { key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON) }
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+            awaitComposition(editor, "二本", -1, -1) { key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON) }
             assertEquals("入力先への Enter／アクション: 0 回", text(counter))
         }
     }
@@ -211,24 +195,24 @@ class PhysicalInputTest {
         withSendEditor { editor, counter ->
             val candidatePattern = Regex("候補(?:10|[1-9])")
             val reading = "てすと"
-            var lastCandidate = ""
-            assertTrue("候補メニューが表示されません", awaitEditorState(
-                editor, UI_TIMEOUT_MS, action = { type("Tesuto   ") },
-            ) {
-                lastCandidate = editor.text.toString()
-                candidatePattern.matches(lastCandidate)
-            })
+            type("Tesuto   ")
+            var lastCandidate = device.awaitUiStep(UI_TIMEOUT_MS, "候補メニューを開く",
+                "先頭の a ラベルに辞書の試験候補を表示", observe = ::menuHead) { head ->
+                head != null && candidatePattern.matches(head)
+            } ?: error("候補メニューの先頭がありません")
+            awaitText(editor, lastCandidate)
             var registrationShown = false
             for (step in 1..12) {
                 // ページ送りと登録開始は、IME が入力欄に反映した本文で判別します。
                 var current = lastCandidate
+                val started = SystemClock.elapsedRealtime()
                 val advanced = awaitEditorState(editor, UI_TIMEOUT_MS, action = { key(KeyEvent.KEYCODE_SPACE) }) {
                     current = editor.text.toString()
                     current == reading || (candidatePattern.matches(current) && current != lastCandidate)
                 }
                 if (!advanced) {
-                    fail("Space の $step 回目で次の候補または「$reading」が入力欄に反映されません。" +
-                        "直前の候補「$lastCandidate」、待機中に観測した本文「$current」\n" +
+                    fail(stepTimeout("Space $step 回目", "直前の「$lastCandidate」と異なる候補か読み「$reading」",
+                        "本文「$current」", started, UI_TIMEOUT_MS) + "\n" +
                         "入力欄 ${editorFailureState(editor)}\nSKK のアクセシビリティ窓 ${registrationWindowState()}")
                 }
                 if (current == reading) {
@@ -238,9 +222,13 @@ class PhysicalInputTest {
                     break
                 }
                 lastCandidate = current
+                device.awaitUiStep(UI_TIMEOUT_MS, "Space $step 回目の候補描画", "先頭候補「$current」",
+                    observe = ::menuHead) { it == current }
             }
             assertTrue("候補を使い切っても登録に移りません", registrationShown)
             awaitText(editor, lastCandidate) { key(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON) }
+            device.awaitUiStep(UI_TIMEOUT_MS, "登録取消後の候補メニュー", "先頭候補「$lastCandidate」",
+                observe = ::menuHead) { it == lastCandidate }
             awaitComposition(editor, lastCandidate, -1, -1) { type("a") }
             assertEquals("入力先への Enter／アクション: 0 回", text(counter))
             awaitText(counter, "入力先への Enter／アクション: 1 回") { key(KeyEvent.KEYCODE_ENTER) }
@@ -252,17 +240,20 @@ class PhysicalInputTest {
         withSendEditor { editor, counter ->
             type("Tesuto   ")
             val candidateRows = By.pkg(SKK_PACKAGE).desc(Regex("[asdfjkl]: 候補(?:10|[1-9]).*").toPattern())
+            val started = SystemClock.elapsedRealtime()
+            var lastRows = emptyList<String>()
             val selected = device.wait(Condition<UiDevice, String?> { ui ->
-                val rows = ui.findObjects(candidateRows)
-                if (rows.size < 4) return@Condition null
-                val description = rows.mapNotNull { it.contentDescription }
-                    .firstOrNull { it.startsWith("f: 候補") } ?: return@Condition null
+                lastRows = ui.findObjects(candidateRows).mapNotNull { it.contentDescription }
+                if (lastRows.size < 4) return@Condition null
+                val description = lastRows.firstOrNull { it.startsWith("f: 候補") } ?: return@Condition null
                 val candidate = Regex("^f: (候補(?:10|[1-9]))、").find(description)?.groupValues?.get(1)
                     ?: return@Condition null
                 candidate.takeIf { description.contains("、注釈: 注釈${candidate.removePrefix("候補")}") }
             }, UI_TIMEOUT_MS)
-            assertNotNull("十分な高さで4番目の候補・ラベル・注釈を表示できません", selected)
-            awaitComposition(editor, checkNotNull(selected), -1, -1) { type("f") }
+            if (selected == null) throw AssertionError(stepTimeout("候補一覧の4番目",
+                "4件以上の候補と f ラベル付き候補の注釈を表示",
+                "候補行=$lastRows、窓=${automation.windowObservation()}", started, UI_TIMEOUT_MS))
+            awaitComposition(editor, selected, -1, -1) { type("f") }
             assertFalse("候補確定後にラベル文字 f を入力しました", text(editor).endsWith("f"))
             assertEquals("入力先への Enter／アクション: 0 回", text(counter))
             awaitText(counter, "入力先への Enter／アクション: 1 回") { key(KeyEvent.KEYCODE_ENTER) }
@@ -322,7 +313,8 @@ class PhysicalInputTest {
             awaitIme(first) { scenario.onActivity { first.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             awaitText(first, "に") { type("Ni") }
-            awaitIme(second) { scenario.onActivity { second.requestFocus() } }
+            // 同じアプリ内のフォーカス移動では Android が座標監視を再要求しないことがあります。
+            awaitEditorReady(second, UI_TIMEOUT_MS) { scenario.onActivity { second.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             awaitText(second, "あ") { type("a") }
             assertEquals("に", text(first))
@@ -349,7 +341,6 @@ class PhysicalInputTest {
     private fun type(value: String) {
         // getEvents が全イベントに設定した同じイベント時刻を、各送信の直前に付け直します。
         instrumentation.sendStringSync(value)
-        instrumentation.waitForIdleSync()
     }
 
     private fun ActivityScenario<InputTestActivity>.editorStartingWith(hint: String): EditText {
@@ -363,36 +354,28 @@ class PhysicalInputTest {
     }
 
     private fun awaitProtectedEditor(editor: EditText, focus: () -> Unit) {
-        val selected = selectedIme()
-        val served = awaitEditorState(editor, UI_TIMEOUT_MS, action = focus) { isServedEditor(editor) }
+        assertEquals("保護欄に接続する IME", SKK_IME, selectedIme())
         // 保護欄では座標監視を開始しないため、入力先の接続と状態表示の消失を確認します。
-        val statusGone = served && device.wait(Until.gone(By.res(SKK_PACKAGE, "input_status")), UI_TIMEOUT_MS)
-        assertTrue("パスワード欄が SKK に保護入力として提供されません。selected=$selected, " +
-            "served=$served, status=${statusViewIsVisible()}", selected == SKK_IME && statusGone)
+        awaitEditorReady(editor, UI_TIMEOUT_MS, action = focus)
+        device.awaitUiStep(UI_TIMEOUT_MS, "保護欄への切替", "SKKの候補状態表示が消える",
+            observe = ::statusViewIsVisible) { visible -> !visible }
     }
 
     private fun awaitIme(editor: EditText, focus: () -> Unit) {
-        val selected = selectedIme()
-        // 座標通知の受付は入力先の切替時に失敗し得るため、Android の入力接続を確認します。
-        val ready = awaitEditorState(editor, UI_TIMEOUT_MS, action = focus) {
-            isServedEditor(editor)
-        }
-        if (selected == SKK_IME && ready) {
-            device.waitForIdle()
-            return
-        }
-        val diagnostic = android.os.ParcelFileDescriptor.AutoCloseInputStream(
-            automation.executeShellCommand("dumpsys input_method")
-        ).bufferedReader().use { reader ->
-            reader.lineSequence().filter { line ->
-                listOf("mCurMethodId=", "mInputStarted=", "mDecorViewVisible=", "mShowInputRequested=",
-                    "hintText=", "mCandidatesVisibility=", "mIsInputViewShown=").any { it in line }
-            }.joinToString("\n")
-        }
-        fail("SKK と入力欄の接続が準備できません。selected=$selected, ready=$ready\n$diagnostic")
+        assertEquals("物理入力を受け取る IME", SKK_IME, selectedIme())
+        awaitEditorReady(editor, UI_TIMEOUT_MS, action = focus)
     }
 
+    private fun menuHead(): String? = automation.windows.asSequence().mapNotNull { it.root }
+        .filter { it.packageName?.toString() == SKK_PACKAGE }
+        .flatMap { it.findAccessibilityNodeInfosByText("a: 候補").asSequence() }
+        .filter { it.isVisibleToUser }
+        .mapNotNull { Regex("^a: (候補(?:10|[1-9]))(?:、|$)")
+            .find(it.contentDescription?.toString().orEmpty())?.groupValues?.get(1) }
+        .firstOrNull()
+
     private fun awaitRegistration(editor: EditText, reading: String) {
+        val started = SystemClock.elapsedRealtime()
         val title = "単語登録：$reading"
         val appeared = CompletableFuture<Unit>()
         val lastEvent = AtomicReference<String?>(null)
@@ -423,7 +406,8 @@ class PhysicalInputTest {
             appeared.cancel(false)
         }
         if (!visible) {
-            fail("「$title」が表示されません。最後のアクセシビリティ通知 ${lastEvent.get() ?: "なし"}\n" +
+            fail(stepTimeout("物理入力の単語登録", "可視の見出し「$title」",
+                "見出しなし、アクセシビリティ通知 ${lastEvent.get() ?: "なし"}", started, UI_TIMEOUT_MS) + "\n" +
                 "入力欄 ${editorFailureState(editor)}\nSKK のアクセシビリティ窓 ${registrationWindowState()}\n" +
                 "WindowManager の SKK 物理表示窓 (API ${Build.VERSION.SDK_INT}) ${physicalWindowsState()}")
         }
@@ -509,7 +493,6 @@ class PhysicalInputTest {
             KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
         instrumentation.sendKeySync(KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0, meta,
             KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
-        instrumentation.waitForIdleSync()
     }
 
     private fun text(view: TextView): String {
@@ -527,18 +510,10 @@ class PhysicalInputTest {
         start: Int,
         end: Int,
         action: () -> Unit = {},
-    ) {
-        var actual = ""
-        var composingStart = 0
-        var composingEnd = 0
-        val reached = awaitEditorState(editor, UI_TIMEOUT_MS, action = action) {
-            actual = editor.text.toString()
-            composingStart = BaseInputConnection.getComposingSpanStart(editor.text)
-            composingEnd = BaseInputConnection.getComposingSpanEnd(editor.text)
-            actual == expected && composingStart == start && composingEnd == end
-        }
-        assertTrue("本文「$expected」の未確定範囲が $start..$end になりません。" +
-            "最後の観測は本文「$actual」、未確定範囲 $composingStart..$composingEnd です。", reached)
+    ) = expectEditorState(editor, UI_TIMEOUT_MS, "物理入力後の本文と未確定範囲",
+        "本文=「$expected」、範囲=$start:$end", action = action) {
+        editor.text.toString() == expected && BaseInputConnection.getComposingSpanStart(editor.text) == start &&
+            BaseInputConnection.getComposingSpanEnd(editor.text) == end
     }
 
     private fun descendants(view: View): List<View> = listOf(view) +

@@ -60,8 +60,8 @@ def main():
         "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)),
         "apk_sha256": {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in apks},
         "dictionary": "BasicSkkEngine の限定試験辞書。外部辞書なし",
-        "startup_boundary": "初回は IME 再選択要求、起動済みは入力確認 Activity の起動要求から IME 状態表示のアクセシビリティ観測まで",
-        "input_boundary": "合成キー注入要求から入力欄の OnDraw まで。IME 受信時刻・画面への提示完了ではありません",
+        "startup_boundary": "初回は IME 再選択要求、起動済みは入力確認 Activity の起動要求から、画面キーボードの表示要求を経て測定用 IME 窓の操作可能なかなモードキーを観測するまで",
+        "input_boundary": "合成キー注入要求から期待する本文を描画する入力欄の OnDraw まで。IME 受信時刻・画面への提示完了ではありません",
         "startup_samples": args.startup_samples,
         "input_samples": args.input_samples,
     }
