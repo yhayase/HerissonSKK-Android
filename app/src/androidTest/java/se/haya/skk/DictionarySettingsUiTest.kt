@@ -22,12 +22,8 @@ import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.runner.lifecycle.ActivityLifecycleCallback
-import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
-import androidx.test.runner.lifecycle.Stage
 import java.io.File
 import java.util.UUID
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -72,7 +68,8 @@ class DictionarySettingsUiTest {
             val names = mapOf("first" to "試験辞書A", "second" to "試験辞書B", "third" to "試験辞書C")
             manager.loadAsync()
             onIdle()
-            assertTrue(manager.status is DictionaryManagerStatus.Ready)
+            assertTrue("辞書管理画面を開く前の読込の期待値=Ready、最後の観測値=${manager.status}",
+                manager.status is DictionaryManagerStatus.Ready)
             DictionarySettingsActivity.managerFactoryForTest = { manager }
             scenario = ActivityScenario.launch(DictionarySettingsActivity::class.java)
             val active = scenario
@@ -129,6 +126,8 @@ class DictionarySettingsUiTest {
             scenario?.close()
             DictionarySettingsActivity.managerFactoryForTest = null
             manager.close()
+            val terminated = executor.awaitTermination(15, TimeUnit.SECONDS)
+            assertTrue("辞書管理の DB を削除する前の期待値=ワーカー終了、最後の観測値=$executor", terminated)
             context.deleteDatabase(database)
         }
     }
@@ -155,7 +154,8 @@ class DictionarySettingsUiTest {
             val original = repository.listSources().filter { it.kind == DictionarySourceKind.SYSTEM }.map { it.id }
             manager.loadAsync()
             onIdle()
-            assertTrue(manager.status is DictionaryManagerStatus.Ready)
+            assertTrue("辞書管理画面を開く前の読込の期待値=Ready、最後の観測値=${manager.status}",
+                manager.status is DictionaryManagerStatus.Ready)
             DictionarySettingsActivity.managerFactoryForTest = { manager }
             scenario = ActivityScenario.launch(DictionarySettingsActivity::class.java)
             val active = scenario
@@ -211,20 +211,8 @@ class DictionarySettingsUiTest {
             onView(withId(android.R.id.button1)).inRoot(isDialog()).perform(click())
             assertOrder(original.drop(1))
             assertEquals(original, repository.listSources().filter { it.kind == DictionarySourceKind.SYSTEM }.map { it.id })
-            val closed = CountDownLatch(1)
-            val lifecycle = ActivityLifecycleMonitorRegistry.getInstance()
-            lateinit var saveLifecycleCallback: ActivityLifecycleCallback
-            active.onActivity { activity ->
-                saveLifecycleCallback = ActivityLifecycleCallback { changed, stage ->
-                    if (changed === activity && stage == Stage.DESTROYED) closed.countDown()
-                }
-                lifecycle.addLifecycleCallback(saveLifecycleCallback)
-            }
-            try {
+            awaitSettingsFinished(DictionarySettingsActivity::class.java, "辞書管理の保存後") {
                 onView(withId(R.id.settings_save)).check(matches(withText("保存"))).perform(click())
-                assertTrue("保存後に辞書管理画面が閉じません", closed.await(15, TimeUnit.SECONDS))
-            } finally {
-                instrumentation.runOnMainSync { lifecycle.removeLifecycleCallback(saveLifecycleCallback) }
             }
             assertEquals(original.drop(1), repository.listSources().filter { it.kind == DictionarySourceKind.SYSTEM }.map { it.id })
         } finally {
@@ -232,6 +220,8 @@ class DictionarySettingsUiTest {
             scenario?.close()
             DictionarySettingsActivity.managerFactoryForTest = null
             manager.close()
+            val terminated = executor.awaitTermination(15, TimeUnit.SECONDS)
+            assertTrue("辞書管理の DB を削除する前の期待値=ワーカー終了、最後の観測値=$executor", terminated)
             context.deleteDatabase(database)
         }
     }
@@ -267,7 +257,8 @@ class DictionarySettingsUiTest {
             { floatArrayOf(end.x.toFloat(), end.y.toFloat()) },
         ))
         // ドラッグの終了アニメーション後に Preference が再構築されます。
-        awaitSettingsDraw(withId(R.id.settings_content), "ドラッグ後の辞書行の再構築") {
+        awaitSettingsDraw(withId(R.id.settings_content), "ドラッグ後の辞書行の再構築", "新しい PreferenceScreen",
+            observe = { "screen=${fragment.preferenceScreen}, before=$before, 同一=${fragment.preferenceScreen === before}" }) {
             fragment.preferenceScreen !== before
         }
     }
