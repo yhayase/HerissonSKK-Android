@@ -11,6 +11,8 @@
 | 更新・障害境界 | `UpgradePersistenceSeedTest`／`UpgradePersistenceTest`、`CompleteBackupProviderFailureTest`、各専用ランナー | 同署名APK更新の独立fixtureと別プロセスの実provider読取障害を検証。実利用データや任意 provider の保証ではない |
 | ホスト・成果物 | Python ランナー試験、`verify-local.py`、`distribution.md` | 失敗・スキップ判定、APK・通知・権限などの検査。対象成果物のハッシュを記録します |
 
+過去の CI で失敗したケースと、現行コードが各操作の後に待つ条件をまとめました。 [テストのタイミング依存と CI の失敗履歴](test-timing-audit.md)
+
 ## Android CI の端末試験
 
 基準はコミット `7ae76bd` です。当時の CI ランナーの 16 必須スイートを API 30 で実行した記録を、基準コミットの `@Test` と照合しました。記録では全スイートが合格し、実行数は 113 件、固有のテストメソッドは 18 クラスの 109 件でした。`CandidateDisplayE2eTest` の同じ 4 メソッドを通常表示と狭幅表示で各 1 回実行するため、両方を数えます。基準実行のクラス・メソッドはランナー出力の `<スイート>.instrumentation.txt` に、成否は `<スイート>.json` に記録しています。
@@ -35,7 +37,7 @@
 | `provider-failure` | `CompleteBackupProviderFailureTest` | 1 |
 | **合計** | | **113** |
 
-現行の CI ランナーは通常表示の `CustomizationSettingsUiTest` スイートを追加し、必須 17 スイートを実行します。既存の `narrow-display` は候補表示の 4 件に加え、240 dp 幅・文字倍率 1.3 のまま候補ラベル設定の Espresso 試験 1 件を実行します。上表の 16 スイート・113 実行は基準の集計です。 [現行の CI ランナー](../scripts/test-ci-emulator.py)
+現行の CI ランナーは通常表示の `CustomizationSettingsUiTest` スイートを追加し、必須 17 スイートを実行します。既存の `narrow-display` は候補表示の 4 件に加え、240 dp 幅・文字倍率 1.3 のまま候補ラベル設定の Espresso 試験 1 件を実行します。現行の `physical-unicode` は、UiAutomation 接続の遅延・期限・例外の扱いも検証します。上表の 16 スイート・113 実行は基準の集計です。 [現行の CI ランナー](../scripts/test-ci-emulator.py)
 
 以降の表は基準版のメソッド名で引けます。**維持**は同じ層で実行する項目、**移行済み**は新しい担当試験を実装した項目です。継続して既存の E2E で扱う検証には、下位試験が確認する範囲も併記します。対象版の合否はその版の実行結果で判断します。
 

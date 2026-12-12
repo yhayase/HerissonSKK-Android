@@ -27,34 +27,39 @@ internal fun <T : Any> UiObject2.findInVerticalList(direction: Direction, match:
 
 /** 公開設定画面から文字キーを有効にし、保存の完了を待ちます。 */
 internal fun enableTouchKeysThroughSettings(instrumentation: Instrumentation) =
-    updateTouchKeyVisibility(instrumentation, hide = false)
+    updateTouchKeyVisibility(instrumentation, "se.haya.skk", hide = false)
 
 /** 文字キーを一時的に有効にし、試験後に変更前の表示設定へ戻します。 */
-internal fun withTouchKeysThroughSettings(instrumentation: Instrumentation, block: () -> Unit) {
-    var restore = false
-    try {
-        updateTouchKeyVisibility(instrumentation, hide = false) { restore = true }
+internal fun withTouchKeysThroughSettings(
+    instrumentation: Instrumentation,
+    imePackage: String = "se.haya.skk",
+    block: () -> Unit,
+) {
+    var toggled = false
+    java.io.Closeable {
+        if (toggled) updateTouchKeyVisibility(instrumentation, imePackage, hide = true)
+    }.use {
+        updateTouchKeyVisibility(instrumentation, imePackage, hide = false) { toggled = true }
         block()
-    } finally {
-        if (restore) updateTouchKeyVisibility(instrumentation, hide = true)
     }
 }
 
 private fun updateTouchKeyVisibility(
     instrumentation: Instrumentation,
+    imePackage: String,
     hide: Boolean,
     beforeChange: () -> Unit = {},
 ) {
+    val automation = instrumentation.awaitUiAutomation()
     val device = UiDevice.getInstance(instrumentation)
-    val automation = instrumentation.uiAutomation
     val serviceInfo = automation.serviceInfo
     val flags = serviceInfo.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
     if (serviceInfo.flags != flags) {
         serviceInfo.flags = flags
         automation.serviceInfo = serviceInfo
     }
-    device.executeShellCommand("am start -W -a android.intent.action.VIEW -f 0x14000000 -n se.haya.skk/.SettingsActivity")
-    val list = device.wait(Until.findObject(By.res("se.haya.skk", "recycler_view")), 8000)
+    device.executeShellCommand("am start -W -a android.intent.action.VIEW -f 0x14000000 -n $imePackage/se.haya.skk.SettingsActivity")
+    val list = device.wait(Until.findObject(By.res(imePackage, "recycler_view")), 8000)
         ?: error("設定一覧がありません")
     val page = By.text("画面キーボードとモード表示")
     val item = list.findObject(page) ?: list.scrollUntil(Direction.DOWN, Until.findObject(page))
@@ -67,7 +72,7 @@ private fun updateTouchKeyVisibility(
     }
     fun switch(): AccessibilityNodeInfo? {
         val roots = automation.windows.mapNotNull { it.root }
-            .filter { it.packageName?.toString() == "se.haya.skk" }
+            .filter { it.packageName?.toString() == imePackage }
         for (root in roots) {
             var node = root.findAccessibilityNodeInfosByText(label).firstOrNull { it.text?.toString() == label }
             while (node != null) {
@@ -77,26 +82,25 @@ private fun updateTouchKeyVisibility(
         }
         return null
     }
-    fun await(message: String, condition: () -> Boolean) {
-        check(device.wait(Condition<UiDevice, Boolean> { condition() }, 8000)) { message }
-    }
-    await("文字キーの設定を読み込めません") { switch()?.isEnabled == true }
-    if (switch()?.isChecked != hide) {
+    val initial = device.awaitUiStep(8000, "文字キーの表示設定", "設定の切替操作が有効", observe = {
+        switch()?.let { it.isEnabled to it.isChecked }
+    }) { it?.first == true }
+    if (initial?.second != hide) {
         beforeChange()
-        val title = device.wait(Until.findObject(By.pkg("se.haya.skk").text(label).enabled(true)), 8000)
+        val title = device.wait(Until.findObject(By.pkg(imePackage).text(label).enabled(true)), 8000)
             ?: error("文字キーの設定を操作できません")
         title.click()
-        await("文字キー非表示の下書きを変更できません") { switch()?.isChecked == hide }
+        device.awaitUiStep(8000, "文字キーの表示設定を編集", "文字キー非表示=$hide",
+            observe = { switch()?.isChecked }) { it == hide }
     }
-    val save = device.wait(Until.findObject(By.res("se.haya.skk", "settings_save").enabled(true)), 8000)
+    val save = device.wait(Until.findObject(By.res(imePackage, "settings_save").enabled(true)), 8000)
         ?: error("文字キー設定の保存ボタンがありません")
-    automation.executeAndWaitForEvent({ save.click() }, { event ->
-        val root = automation.rootInActiveWindow
-        event.packageName?.toString() == "se.haya.skk" && root?.packageName?.toString() == "se.haya.skk" &&
-            root.findAccessibilityNodeInfosByViewId("se.haya.skk:id/settings_top_bar").any { toolbar ->
-                toolbar.isVisibleToUser && toolbar.findAccessibilityNodeInfosByText("設定").any { title ->
-                    title.isVisibleToUser && title.text?.toString() == "設定"
+    device.awaitUiStep(8000, "文字キーの表示設定を保存", "アクティブな設定窓が保存後に「設定」へ戻る",
+        action = save::click, observe = {
+            val root = automation.rootInActiveWindow?.takeIf { it.packageName?.toString() == imePackage }
+            root?.findAccessibilityNodeInfosByViewId("$imePackage:id/settings_top_bar").orEmpty()
+                .filter { it.isVisibleToUser }.flatMap { toolbar ->
+                    toolbar.findAccessibilityNodeInfosByText("設定").filter { it.isVisibleToUser }.map { it.text.toString() }
                 }
-            }
-    }, 8000).recycle()
+        }) { "設定" in it }
 }

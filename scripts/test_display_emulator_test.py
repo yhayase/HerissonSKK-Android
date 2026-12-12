@@ -13,11 +13,17 @@ spec.loader.exec_module(runner)
 
 class DisplayRecoveryTest(unittest.TestCase):
     def test_child_timeout_is_returned_after_display_restoration(self):
+        for physical_width in (240, 320):
+            with self.subTest(physical_width=physical_width):
+                self.check_child_timeout(physical_width)
+
+    def check_child_timeout(self, physical_width):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "scripts" / "test-display-emulator.py"
             raw_log = root / "instrumentation.txt"
-            size = "Physical size: 320x640"
+            size = f"Physical size: {physical_width}x640"
+            applied = size if physical_width == 240 else size + "\nOverride size: 240x640"
             previous = {
                 ("getprop", "ro.kernel.qemu"): "1",
                 ("getprop", "ro.build.version.sdk"): "30",
@@ -31,7 +37,7 @@ class DisplayRecoveryTest(unittest.TestCase):
             def run(command, **kwargs):
                 if command[0] == sys.executable:
                     children.append(command[5:])
-                    self.assertEqual(size + "\nOverride size: 240x640", observed[("wm", "size")])
+                    self.assertEqual(applied, observed[("wm", "size")])
                     self.assertEqual("1.3", observed[("settings", "get", "system", "font_scale")])
                     log = raw_log.with_name("instrumentation.settings.txt") if len(children) == 1 else raw_log
                     self.assertEqual(str(log), kwargs["env"]["SKK_CI_INSTRUMENTATION_LOG"])
@@ -39,7 +45,7 @@ class DisplayRecoveryTest(unittest.TestCase):
                     return subprocess.CompletedProcess(command, code, f"instrumentation exit={code}\n")
                 arguments = tuple(command[4:])
                 if arguments == ("wm", "size", "240x640"):
-                    observed[("wm", "size")] = size + "\nOverride size: 240x640"
+                    observed[("wm", "size")] = applied
                 elif arguments == ("wm", "size", "reset"):
                     observed[("wm", "size")] = size
                 elif arguments == ("settings", "put", "system", "font_scale", "1.3"):
@@ -63,6 +69,19 @@ class DisplayRecoveryTest(unittest.TestCase):
                 ["se.haya.skk.testeditor.CandidateDisplayE2eTest"],
             ], children)
 
+    def test_previous_values_may_appear_after_the_restore_commands_return(self):
+        sizes = iter(["Physical size: 320x640\nOverride size: 240x640", "Physical size: 320x640"])
+        fonts = iter(["1.3", "1.25", "1.25", "1.25"])
+        def adb(*args, **_):
+            if args == ("wm", "size"):
+                return next(sizes)
+            if args == ("settings", "get", "system", "font_scale"):
+                return next(fonts)
+            return ""
+
+        with mock.patch.object(runner.time, "sleep"):
+            self.assertEqual([], runner.restore_display(adb, None, "1.25"))
+
     def test_physical_and_override_values_are_distinct(self):
         self.assertEqual(((320, 640), None), runner.parse_size("Physical size: 320x640"))
         self.assertEqual(((320, 640), (240, 640)), runner.parse_size("Physical size: 320x640\nOverride size: 240x640"))
@@ -78,7 +97,7 @@ class DisplayRecoveryTest(unittest.TestCase):
 
     def test_restore_failure_does_not_skip_font_restore(self):
         calls = []
-        def adb(*args):
+        def adb(*args, **_):
             calls.append(args)
             if args == ("wm", "size", "reset"):
                 raise RuntimeError("injected size failure")
@@ -93,7 +112,7 @@ class DisplayRecoveryTest(unittest.TestCase):
 
     def test_preexisting_override_is_restored_exactly(self):
         calls = []
-        def adb(*args):
+        def adb(*args, **_):
             calls.append(args)
             if args == ("wm", "size"):
                 return "Physical size: 320x640\nOverride size: 300x700"
@@ -107,7 +126,7 @@ class DisplayRecoveryTest(unittest.TestCase):
     def test_default_reinserted_during_configuration_change_is_removed(self):
         reads = iter(["1.0", "null", "null", "null"])
         deletes = []
-        def adb(*args):
+        def adb(*args, **_):
             if args == ("wm", "size"):
                 return "Physical size: 320x640"
             if args == ("settings", "get", "system", "font_scale"):

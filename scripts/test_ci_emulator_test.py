@@ -65,7 +65,8 @@ class CiSuiteTest(unittest.TestCase):
     def test_dictionary_notice_requires_the_current_save_failure(self):
         saved_failure = "INSTRUMENTATION_STATUS: stack=java.lang.AssertionError: 辞書管理の保存後に設定画面へ戻りません\n"
         unrelated_failure = "INSTRUMENTATION_STATUS: stack=java.lang.AssertionError: 辞書の内容が異なります\n"
-        for log, notice in ((saved_failure, True), (unrelated_failure, False), (None, False)):
+        observed_failure = "java.lang.AssertionError: 辞書管理の保存（期待=前面の設定一覧「設定」、最終観測=辞書管理）"
+        for log, notice in ((saved_failure, True), (observed_failure, True), (unrelated_failure, False), (None, False)):
             with self.subTest(log=log), tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()) as output:
                 report = Path(directory)
                 (report / "saf-dictionary.instrumentation.txt").write_text(saved_failure)
@@ -100,7 +101,10 @@ runner["run_suite"](Path(sys.argv[2]), "active", [sys.executable, "-c", sys.argv
                 deadline = time.monotonic() + 5
                 while not pid_file.exists() and time.monotonic() < deadline and process.poll() is None:
                     time.sleep(0.01)
-                process.terminate()
+                try:
+                    self.assertTrue(pid_file.exists(), f"子スイートが PID を記録しませんでした: 終了={process.poll()}")
+                finally:
+                    process.terminate()
                 self.assertEqual(process.wait(timeout=5), 143)
             self.assertEqual((report / "active.log").read_text(), "runner output\n")
             self.assertEqual(json.loads((report / "active.json").read_text())["status"], "interrupted")

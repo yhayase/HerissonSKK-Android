@@ -11,6 +11,7 @@ import android.view.KeyEvent
 import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
+import java.util.concurrent.TimeoutException
 import android.widget.EditText
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -26,26 +27,29 @@ import java.util.concurrent.TimeUnit
 @RunWith(AndroidJUnit4::class)
 class PhysicalPopupLifecycleTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
-    private val device = UiDevice.getInstance(instrumentation)
-    private val automation = instrumentation.uiAutomation.apply {
+    private val automation = instrumentation.awaitUiAutomation().apply {
         serviceInfo = serviceInfo.apply {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         }
     }
+    private val device = UiDevice.getInstance(instrumentation)
 
     @Test fun backHidesPhysicalPopupUntilNextKeyWithoutLeavingEditor() {
         withPhysicalRegistration { scenario, editor ->
-            device.pressBack()
+            assertTrue("戻る操作を配送できません", device.pressBack())
             awaitPhysicalPopupHidden()
             scenario.onActivity {
                 assertTrue("戻る操作で入力先を離れました", editor.hasWindowFocus())
                 editor.setSelection(editor.selectionStart.coerceAtLeast(0))
-                editor.context.getSystemService(InputMethodManager::class.java).restartInput(editor)
             }
+            restartEditorConnection(editor, UI_TIMEOUT_MS)
             awaitPhysicalPopupHidden()
-            type("Mitorokupamyu ")
-            waitUntil { imeContains("単語登録") }
+            var prefix = ""
+            scenario.onActivity { prefix = editor.text.toString() }
+            enterRegistrationReading(editor, prefix)
+            type(" ")
+            awaitRegistrationTitle("みとろくぱみゅ")
             if (Build.VERSION.SDK_INT in 30..32) {
                 var connectionStarts = 0
                 scenario.onActivity {
@@ -55,19 +59,22 @@ class PhysicalPopupLifecycleTest {
                 awaitPhysicalPopupHidden()
                 scenario.onActivity { assertTrue("入力先から窓を閉じるとフォーカスを失いました", editor.hasWindowFocus()) }
                 type("Goropazu ")
-                waitUntil { imeContains("単語登録：ごろぱず") }
+                awaitRegistrationTitle("ごろぱず")
                 scenario.onActivity { assertEquals("物理入力の再開で入力接続が作り直されました", connectionStarts, it.inputConnectionStarts) }
             }
-            device.pressBack()
+            assertTrue("戻る操作を配送できません", device.pressBack())
             awaitPhysicalPopupHidden()
-            device.pressBack()
+            assertTrue("戻る操作を配送できません", device.pressBack())
             awaitPhysicalPopupHidden()
         }
     }
 
     @Test fun physicalPopupDoesNotRemainOnHomeOrFullscreenNonEditor() {
-        withPhysicalRegistration { _, _ ->
-            device.pressHome()
+        withPhysicalRegistration { _, editor ->
+            assertTrue("Home を配送できません", device.pressHome())
+            expectEditorState(editor, UI_TIMEOUT_MS, "Home", "入力先の窓フォーカスが外れる") {
+                !editor.hasWindowFocus()
+            }
             awaitPhysicalPopupHidden()
         }
         withPhysicalRegistration { _, _ ->
@@ -93,9 +100,9 @@ class PhysicalPopupLifecycleTest {
                     }
                 }
             }
-            awaitEditorConnection(editor)
+            awaitStablePhysicalEditor(editor, UI_TIMEOUT_MS)
             awaitEditorText(editor, "みと", 10_000) { type("Mito") }
-            initialSnapshot.get(10, TimeUnit.SECONDS)
+            initialSnapshot.awaitRequest("読み入力後", "本文「みと」のスナップショット要求")
 
             // 実際の選択と本文は変えず、以前の範囲を Android の選択通知として送ります。
             val receipt = CompletableFuture<StableEditorActivity.EditorRequest>()
@@ -104,7 +111,7 @@ class PhysicalPopupLifecycleTest {
                 editor.context.getSystemService(InputMethodManager::class.java).updateSelection(editor, 0, 0, 0, 1)
             }
             assertEquals("次の物理キーより先に遅延通知を処理しました",
-                StableEditorActivity.EditorRequest.SNAPSHOT, receipt.get(10, TimeUnit.SECONDS))
+                StableEditorActivity.EditorRequest.SNAPSHOT, receipt.awaitRequest("遅延した選択通知", "スナップショット要求"))
             awaitEditorText(editor, "みとろ", 10_000) { type("ro") }
             scenario.onActivity {
                 assertEquals(0, BaseInputConnection.getComposingSpanStart(editor.text))
@@ -118,7 +125,11 @@ class PhysicalPopupLifecycleTest {
                 }
                 editor.setSelection(0)
             }
-            finished.get(10, TimeUnit.SECONDS)
+            finished.awaitRequest("実際のカーソル移動", "未確定範囲の終了要求")
+            expectEditorState(editor, UI_TIMEOUT_MS, "カーソル移動に伴う確定", "本文=「みとろ」、未確定範囲なし、選択=0:0") {
+                editor.text.toString() == "みとろ" && editor.selectionStart == 0 && editor.selectionEnd == 0 &&
+                    BaseInputConnection.getComposingSpanStart(editor.text) == -1
+            }
             awaitEditorText(editor, "あみとろ", 10_000) { type("a") }
         }
     }
@@ -126,10 +137,10 @@ class PhysicalPopupLifecycleTest {
     @Test fun nestedRegistrationKeepsInlineCandidateInPhysicalPopupAndConfirmsIntoBody() {
         withPhysicalRegistration { _, _ ->
             type("Goropazu ")
-            waitUntil { imeContains("単語登録：ごろぱず") }
+            awaitRegistrationTitle("ごろぱず")
 
             type("Nihon ")
-            waitUntil { registrationText() == "▼日本" }
+            awaitRegistrationBody("▼日本")
             assertFalse("内部状態の説明を登録欄に混在させました",
                 imeContains("操作対象:") || imeContains("登録階層:") || imeContains("変換候補:"))
             captureRegistration("registration-inline")
@@ -137,9 +148,8 @@ class PhysicalPopupLifecycleTest {
                 imeContains("a: 日本") || imeContains("a: 二本"))
 
             confirmCandidate()
-            waitUntil {
-                imeContains("単語登録：ごろぱず") && registrationText() == "日本" &&
-                    !imeContains("a: 日本")
+            waitUntil("内側の確定後に登録「ごろぱず」の本文が「日本」になり、候補一覧が消える") {
+                imeContains("単語登録：ごろぱず") && registrationText() == "日本" && !imeContains("a: 日本")
             }
         }
     }
@@ -156,44 +166,40 @@ class PhysicalPopupLifecycleTest {
     @Test fun registrationEditsAndConvertsAtOneInlineCursor() {
         withPhysicalRegistration { _, _ ->
             type("maeato")
-            waitUntil { registrationText() == "まえあと" }
+            awaitRegistrationBody("まえあと")
             physicalKey(KeyEvent.KEYCODE_DPAD_LEFT)
             physicalKey(KeyEvent.KEYCODE_DPAD_LEFT)
             type("Nihon")
-            waitUntil(message = { "登録欄の読みが一致しません: ${registrationText()}" }) {
-                registrationText() == "まえ▽にほnあと"
-            }
+            awaitRegistrationBody("まえ▽にほnあと")
             type(" ")
-            waitUntil { registrationText() == "まえ▼日本あと" }
+            awaitRegistrationBody("まえ▼日本あと")
             captureRegistration("registration-middle-candidate")
             physicalKey(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON)
-            waitUntil { registrationText() == "まえ▽にほnあと" }
+            awaitRegistrationBody("まえ▽にほnあと")
             confirmCandidate()
-            waitUntil { registrationText() == "まえにほんあと" }
+            awaitRegistrationBody("まえにほんあと")
             type("l")
             confirmCandidate()
             type("a")
-            waitUntil { registrationText() == "まえにほんああと" }
+            awaitRegistrationBody("まえにほんああと")
             repeat(12) { batch ->
                 type("a".repeat(12))
                 val expected = "まえにほんあ" + "あ".repeat((batch + 1) * 12) + "あと"
-                waitUntil(message = { "登録欄の長文が一致しません: ${registrationText()}" }) {
-                    registrationText() == expected
-                }
+                awaitRegistrationBody(expected)
             }
             captureRegistration("registration-long-body")
         }
     }
 
     private fun awaitPhysicalPopupHidden() {
-        waitUntil { !physicalPopupVisible() }
+        waitUntil("物理候補が閉じる") { !physicalPopupVisible() }
         automation.assertUiStateDuring(1_000, "物理候補が再表示されました") { !physicalPopupVisible() }
         // 非操作の透明ホストはアクセシビリティ窓に現れないため、窓管理側も検査します。
         val windows = android.os.ParcelFileDescriptor.AutoCloseInputStream(
             automation.executeShellCommand("dumpsys window windows"),
         ).bufferedReader().use { it.readText() }
-        assertFalse("物理候補の透明ホストが残りました",
-            Regex("Window #\\d+ Window\\{[^\\n]*SKK 物理候補ホスト").containsMatchIn(windows))
+        val hosts = Regex("Window #\\d+ Window\\{[^\\n]*SKK 物理候補ホスト").findAll(windows).map { it.value }.toList()
+        assertTrue("物理候補の透明ホストが残りました: $hosts", hosts.isEmpty())
     }
 
     private fun physicalPopupVisible(): Boolean = automation.windows.mapNotNull { it.root }
@@ -205,21 +211,21 @@ class PhysicalPopupLifecycleTest {
             scenario.onActivity { editor = it.editor }
             openPhysicalRegistration(editor)
             type("Goropazu ")
-            waitUntil { imeContains("単語登録：ごろぱず") }
+            awaitRegistrationTitle("ごろぱず")
             var before = ""
             instrumentation.runOnMainSync { before = editor.text.toString() }
-            assertTrue("入力先が横向きになりません", awaitEditorState(editor, 10_000, action = {
+            awaitOrientation(editor, Configuration.ORIENTATION_LANDSCAPE) {
                 scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
-            }) { editor.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE })
-            waitUntil { imeContains("単語登録：ごろぱず") }
+            }
+            awaitRegistrationTitle("ごろぱず")
             scenario.onActivity {
                 assertSame("入力先を作り直していません", editor, it.editor)
                 assertEquals("回転で入力先本文が変わりました", before, editor.text.toString())
             }
-            assertTrue("入力先が縦向きに戻りません", awaitEditorState(editor, 10_000, action = {
+            awaitOrientation(editor, Configuration.ORIENTATION_PORTRAIT) {
                 scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
-            }) { editor.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT })
-            waitUntil { imeContains("単語登録：ごろぱず") }
+            }
+            awaitRegistrationTitle("ごろぱず")
         }
     }
 
@@ -241,30 +247,104 @@ class PhysicalPopupLifecycleTest {
                 it.setContentView(second)
                 second.requestFocus()
             }
-            awaitEditorConnection(second)
-            waitUntil { !imeContains("単語登録：みとろくぱみゅ") }
+            awaitEditorReady(second, UI_TIMEOUT_MS)
+            waitUntil("別の入力欄への切替後に以前の登録見出しが消える") {
+                !imeContains("単語登録：みとろくぱみゅ")
+            }
             awaitEditorText(second, "あ", 10_000) { type("a") }
             scenario.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
         }
     }
 
     private fun openPhysicalRegistration(editor: EditText) {
-        awaitEditorConnection(editor)
-        awaitEditorText(editor, "みとろくぱみゅ", 10_000) { type("Mitorokupamyu") }
+        awaitStablePhysicalEditor(editor, UI_TIMEOUT_MS)
+        enterRegistrationReading(editor)
         type(" ")
-        waitUntil(message = { "読みを送ったあと単語登録が開きませんでした。登録欄=[${registrationText()}]" }) {
-            imeContains("単語登録：みとろくぱみゅ")
+        awaitRegistrationTitle("みとろくぱみゅ")
+    }
+
+    private fun enterRegistrationReading(editor: EditText, committedPrefix: String = "") {
+        val activity = editor.context as StableEditorActivity
+        val keys = "Mitorokupamyu"
+        val readings = listOf("m", "み", "みt", "みと", "みとr", "みとろ", "みとろk", "みとろく",
+            "みとろくp", "みとろくぱ", "みとろくぱm", "みとろくぱmy", "みとろくぱみゅ")
+        var expected = ""
+        var checkpoint = false
+        val requests = ArrayDeque<String>()
+        fun matches(): Boolean {
+            val editable = editor.text
+            return editable.toString() == expected &&
+                BaseInputConnection.getComposingSpanStart(editable) == committedPrefix.length &&
+                BaseInputConnection.getComposingSpanEnd(editable) == expected.length
+        }
+        fun record(event: Any) {
+            if (requests.size == 16) requests.removeFirst()
+            val insets = if (Build.VERSION.SDK_INT >= 30)
+                editor.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) else null
+            val text = editor.text
+            requests.addLast("${SystemClock.elapsedRealtime()}ms $event、本文=「$text」、" +
+                "選択=${editor.selectionStart}:${editor.selectionEnd}、" +
+                "未確定=${BaseInputConnection.getComposingSpanStart(text)}:${BaseInputConnection.getComposingSpanEnd(text)}、" +
+                "IME 可視=$insets")
+        }
+        instrumentation.runOnMainSync {
+            activity.onEditorRequest = { request ->
+                record(request)
+                if (request == StableEditorActivity.EditorRequest.SNAPSHOT && matches()) checkpoint = true
+            }
+        }
+        try {
+            // 本文が更新された後も IME のスナップショット取得が残るため、その要求を受けてから次のキーを送ります。
+            for ((index, key) in keys.withIndex()) {
+                val next = committedPrefix + readings[index]
+                expectEditorState(editor, UI_TIMEOUT_MS, "物理登録の読み ${index + 1} 打鍵目「$key」",
+                    "本文=「$next」、未確定範囲=${committedPrefix.length}:${next.length}、" +
+                        "同じ本文のスナップショット要求あり", action = {
+                        instrumentation.runOnMainSync {
+                            expected = next
+                            checkpoint = false
+                            record("「$key」の送信開始")
+                        }
+                        type(key.toString())
+                    }) { matches() && checkpoint }
+            }
+        } catch (failure: AssertionError) {
+            var last = ""
+            instrumentation.runOnMainSync { last = requests.joinToString("\n") }
+            throw AssertionError("${failure.message}\n入力接続と送信の履歴=[$last]、" +
+                "窓=${automation.windowObservation()}", failure)
+        } finally {
+            instrumentation.runOnMainSync { activity.onEditorRequest = null }
         }
     }
 
-    private fun awaitEditorConnection(editor: EditText) {
-        assertTrue("入力先へ接続しません", awaitEditorState(editor, 10_000) {
-            val manager = editor.context.getSystemService(InputMethodManager::class.java)
-            editor.isAttachedToWindow && editor.hasFocus() && editor.hasWindowFocus() &&
-                manager.isActive(editor) && manager.isAcceptingText
-        })
-        // 入力先がテキストを受け取れるようになってから、OS のウィンドウ遷移を同期します。
-        device.waitForIdle()
+    private fun awaitOrientation(editor: EditText, expected: Int, action: () -> Unit) {
+        var actual = Configuration.ORIENTATION_UNDEFINED
+        val started = SystemClock.elapsedRealtime()
+        if (!awaitEditorState(editor, UI_TIMEOUT_MS, action = action) {
+                actual = editor.resources.configuration.orientation
+                actual == expected && editor.hasWindowFocus() && editor.isLaidOut
+            }) {
+            fail(stepTimeout("入力先の回転", "画面方向=$expected、欄にレイアウトと窓フォーカスがある",
+                "画面方向=$actual", started, UI_TIMEOUT_MS))
+        }
+    }
+
+    private fun <T> CompletableFuture<T>.awaitRequest(step: String, expected: String): T {
+        val started = SystemClock.elapsedRealtime()
+        return try {
+            get(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (timeout: TimeoutException) {
+            throw AssertionError(stepTimeout(step, expected, "要求なし", started, UI_TIMEOUT_MS), timeout)
+        }
+    }
+
+    private fun awaitRegistrationTitle(reading: String) = waitUntil("登録見出し「単語登録：$reading」が表示される") {
+        imeContains("単語登録：$reading")
+    }
+
+    private fun awaitRegistrationBody(body: String) = waitUntil("登録欄の本文が「$body」になる") {
+        registrationText() == body
     }
 
     private fun registrationText(): String? = automation.windows.mapNotNull { it.root }
@@ -301,11 +381,16 @@ class PhysicalPopupLifecycleTest {
         .filter { it.packageName?.toString() == "se.haya.skk" }
         .any { it.findAccessibilityNodeInfosByText(value).isNotEmpty() }
 
-    private fun waitUntil(message: () -> String = { "同じ入力欄の状態またはポップアップが維持されません" },
-                          condition: () -> Boolean) {
-        if (!device.waitForUiState(10_000, condition)) {
+    private fun waitUntil(expected: String, condition: () -> Boolean) {
+        val started = SystemClock.elapsedRealtime()
+        if (!device.waitForUiState(UI_TIMEOUT_MS, condition)) {
+            val last = "登録本文=「${registrationText()}」、窓=${automation.windowObservation()}"
             captureRegistration("registration-failure")
-            fail(message())
+            fail(stepTimeout("物理入力のポップアップ", expected, last, started, UI_TIMEOUT_MS))
         }
+    }
+
+    private companion object {
+        const val UI_TIMEOUT_MS = 10_000L
     }
 }

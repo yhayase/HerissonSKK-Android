@@ -11,17 +11,19 @@ import re
 import shlex
 import subprocess
 import sys
-import time
+from uuid import uuid4
 
 
 sys.dont_write_bytecode = True
 
 from emulator_instrumentation import run_instrumentation
+from emulator_state import select_test_ime, wait_for_ime_state, wait_for_process_exit, wait_for_selected_ime
 
 PACKAGE = "se.haya.skk"
 IME = f"{PACKAGE}/.SkkInputMethodService"
 CUSTOMIZATION_E2E_TEST = "se.haya.skk.testeditor.CustomizationE2eTest"
 CANDIDATE_DISPLAY_TEST = "se.haya.skk.testeditor.CandidateDisplayE2eTest"
+TEN_KEY_INPUT_TEST = "se.haya.skk.testeditor.TenKeyInputTest"
 CUSTOMIZATION_SETTINGS_UI_TEST = f"{PACKAGE}.CustomizationSettingsUiTest"
 SETTINGS_LAYOUT_TEST = f"{PACKAGE}.SettingsLayoutTest"
 LEGACY_SETTINGS_LAYOUT_TEST = "se.haya.skk.testeditor.SettingsLayoutTest"
@@ -61,7 +63,7 @@ def main():
                         choices=(CUSTOMIZATION_E2E_TEST, CANDIDATE_DISPLAY_TEST,
                                  CUSTOMIZATION_SETTINGS_UI_TEST,
                                  "se.haya.skk.testeditor.TouchInputTest",
-                                 "se.haya.skk.testeditor.TenKeyInputTest",
+                                 TEN_KEY_INPUT_TEST,
                                  "se.haya.skk.testeditor.PhysicalPopupLifecycleTest",
                                  SETTINGS_LAYOUT_TEST, LEGACY_SETTINGS_LAYOUT_TEST,
                                  "se.haya.skk.testeditor.KeyboardVisibilityTest",
@@ -79,13 +81,13 @@ def main():
     root = Path(__file__).resolve().parents[1]
     succeeded = load_completion_parser(root)
 
-    def adb(*arguments):
+    def adb(*arguments, timeout=300):
         return subprocess.run(["adb", "-s", args.serial, *arguments], check=True, text=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300).stdout
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout).stdout
 
-    def adb_bytes(*arguments, input_bytes=None, check=True):
+    def adb_bytes(*arguments, input_bytes=None, check=True, timeout=300):
         result = subprocess.run(["adb", "-s", args.serial, *arguments], input=input_bytes,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
         if check and result.returncode:
             raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
         return result
@@ -121,6 +123,7 @@ def main():
     backup = None
     primary_failure = None
     ime_state_touched = False
+    failure_run = None
 
     try:
         if not app_local_fixture:
@@ -131,6 +134,7 @@ def main():
         if not app_local_fixture:
             # 読出し前にプロセスを停止し、JSON と AtomicFile の補助ファイルの組を固定します。
             adb("shell", "am", "force-stop", PACKAGE)
+            wait_for_process_exit(adb, PACKAGE)
             backup = capture_state(adb_bytes, backup_dir)
             write_json(backup_dir / "manifest.json", backup)
             # 候補順位と使用履歴を端末に残った辞書に依存させません。
@@ -140,19 +144,22 @@ def main():
                 for path in INPUT_SETTINGS_PATHS:
                     remote(adb_bytes, "run-as", PACKAGE, "rm", "-f", "--", path)
 
-            print(adb("shell", "ime", "enable", IME), end="")
-            print(adb("shell", "ime", "set", IME), end="")
+            select_test_ime(adb, IME)
         # 同じ API 30 の物理入力 E2E が GitHub Actions でローカルの約 2.4 倍かかったため、長時間のクラス全体試験には余裕を持たせます。
         hosted = os.environ.get("GITHUB_ACTIONS") == "true"
         timeout = 300
-        if test_target == "se.haya.skk.testeditor.TenKeyInputTest":
+        if test_target == TEN_KEY_INPUT_TEST:
             timeout = 960 if hosted else 480
         elif hosted and test_target == "se.haya.skk.testeditor.TouchInputTest":
             timeout = 420
+        instrument_options = {}
+        if test_class == TEN_KEY_INPUT_TEST:
+            failure_run = uuid4().hex
+            instrument_options["extras"] = {"tenKeyFailureRun": failure_run}
         result = run_instrumentation(
             args.serial, test_target,
             f"{package}.test/androidx.test.runner.AndroidJUnitRunner",
-            timeout=timeout,
+            timeout=timeout, **instrument_options,
         )
         report_root.mkdir(parents=True, exist_ok=True)
         (report_root / "latest.txt").write_text(result)
@@ -174,12 +181,20 @@ def main():
             raise SystemExit("入力設定 E2E が失敗・スキップ、または完了しませんでした。復元用 state を確認してください")
     except BaseException as error:
         primary_failure = error
+        if failure_run is not None:
+            # 復元に入る前に、今回の instrumentation が記録した診断だけを回収します。
+            try:
+                archive = collect_ten_key_failure(adb_bytes, package, history, failure_run)
+                print(f"10キー入力 E2E の診断: {archive}", file=sys.stderr)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as collection_error:
+                print(f"10キー入力 E2E の診断を回収できません ({failure_run}): {collection_error}", file=sys.stderr)
     finally:
         recovery_error = None
         if backup is not None:
             try:
                 quiesce_ime(adb, fallback)
                 adb("shell", "am", "force-stop", PACKAGE)
+                wait_for_process_exit(adb, PACKAGE)
                 restore_state(adb_bytes, backup_dir, backup)
                 write_json(history / "recovery.json", {"restored": True})
             except BaseException as error:
@@ -200,6 +215,16 @@ def main():
     if primary_failure is not None:
         raise primary_failure
     print(f"入力設定 E2E 結果: {history}")
+
+
+def collect_ten_key_failure(adb_bytes, package, history, failure_run):
+    result = remote(adb_bytes, "run-as", package, "tar", "-C", "files/ten-key-ui-polish/failures",
+                    "-cf", "-", failure_run, check=False, timeout=15)
+    if result.returncode or result.stderr or not result.stdout:
+        raise RuntimeError(f"端末内の診断の有無を確認できません: {format_result(result)}")
+    archive = history / "ten-key-failure-artifacts.tar"
+    archive.write_bytes(result.stdout)
+    return archive
 
 
 def capture_state(adb_bytes, backup_dir):
@@ -251,9 +276,9 @@ def restore_state(adb_bytes, backup_dir, manifest):
             raise RuntimeError(f"復元したファイルを照合できません: {path}: {format_result(result)}")
 
 
-def remote(adb_bytes, *arguments, input_bytes=None, check=True):
+def remote(adb_bytes, *arguments, input_bytes=None, check=True, **options):
     command = " ".join(shlex.quote(argument) for argument in arguments)
-    return adb_bytes("shell", "-T", command, input_bytes=input_bytes, check=check)
+    return adb_bytes("shell", "-T", command, input_bytes=input_bytes, check=check, **options)
 
 
 def probe_path(adb_bytes, path):
@@ -300,9 +325,10 @@ def quiesce_ime(adb, fallback):
     selected = adb("shell", "settings", "get", "secure", "default_input_method").strip()
     if selected == IME:
         adb("shell", "ime", "set", fallback)
+        wait_for_selected_ime(adb, fallback)
     if IME in adb("shell", "ime", "list", "-s").splitlines():
         adb("shell", "ime", "disable", IME)
-    wait_for_ime_state(adb, fallback, False)
+    wait_for_ime_state(adb, IME, fallback, False)
 
 
 def restore_ime_state(adb, previous, enabled):
@@ -312,17 +338,7 @@ def restore_ime_state(adb, previous, enabled):
         adb("shell", "ime", "set", previous)
     if not enabled:
         adb("shell", "ime", "disable", IME)
-    wait_for_ime_state(adb, previous if previous and previous != "null" else None, enabled)
-
-
-def wait_for_ime_state(adb, selected, enabled):
-    for _ in range(30):
-        actual_selected = adb("shell", "settings", "get", "secure", "default_input_method").strip()
-        actual_enabled = IME in adb("shell", "ime", "list", "-s").splitlines()
-        if (selected is None or actual_selected == selected) and actual_enabled == enabled:
-            return
-        time.sleep(0.1)
-    raise RuntimeError("IME の選択・有効状態が安定しませんでした")
+    wait_for_ime_state(adb, IME, previous if previous and previous != "null" else None, enabled)
 
 
 def write_json(path, value):

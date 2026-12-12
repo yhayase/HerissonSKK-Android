@@ -36,9 +36,12 @@ def capture_ui_failure(serial, path):
             print(f"試験失敗時の画面情報を保存できませんでした ({suffix}): {error}", file=sys.stderr)
 
 
-def run_instrumentation(serial, test_target, runner, *, timeout):
+def run_instrumentation(serial, test_target, runner, *, timeout, extras=None):
     command = ["adb", "-s", serial, "shell", "am", "instrument", "-w", "-r",
-               "-e", "class", test_target, runner]
+               "-e", "class", test_target]
+    for name, value in (extras or {}).items():
+        command.extend(("-e", name, value))
+    command.append(runner)
     print(f"instrumentation 実行対象: {test_target}", flush=True)
     log = os.environ.get("SKK_CI_INSTRUMENTATION_LOG")
     path = Path(log) if log else None
@@ -59,9 +62,16 @@ def run_instrumentation(serial, test_target, runner, *, timeout):
         if not instrumentation_succeeded(result):
             capture_ui_failure(serial, path)
         return result
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as failure:
         if path is not None:
             capture_ui_failure(serial, path)
+            partial = path.read_text(errors="replace") if path.is_file() else ""
+        else:
+            partial = failure.output or ""
+            if isinstance(partial, bytes):
+                partial = partial.decode(errors="replace")
+        tests = re.findall(r"^INSTRUMENTATION_STATUS: test=(.+)$", partial, re.MULTILINE)
+        print(f"最後に報告された試験: {tests[-1].strip() if tests else '未報告'}", file=sys.stderr)
         print(f"instrumentation がタイムアウトしました（{timeout} 秒）: {test_target}", file=sys.stderr, flush=True)
         raise SystemExit(TIMEOUT_EXIT_CODE) from None
     except subprocess.CalledProcessError:

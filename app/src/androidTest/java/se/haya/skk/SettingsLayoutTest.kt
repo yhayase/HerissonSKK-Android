@@ -101,8 +101,9 @@ class SettingsLayoutTest {
             val anchor = TreeIterables.breadthFirstViewTraversal(view).firstOrNull {
                 withText(anchorText).matches(it) && isDisplayed().matches(it)
             }
-            assertTrue("スクロール後も本文の位置が変わっていません: $beforeAnchor",
-                anchor == null || screenBounds(anchor) != beforeAnchor)
+            val afterAnchor = anchor?.let(::screenBounds)
+            assertTrue("一度のスワイプ後の期待値=$beforeAnchor から移動、最後の観測値=$afterAnchor",
+                afterAnchor != beforeAnchor)
         }
         assertContentColumn()
         assertChrome("キー操作とEmacs編集", beforeChrome)
@@ -172,7 +173,9 @@ class SettingsLayoutTest {
                         }
                     })
                     onView(withText("$millis ms")).check(matches(isDisplayed()))
-                    onView(withId(R.id.settings_save)).perform(click())
+                    awaitSettingsFinished(TouchKeyboardSettingsActivity::class.java, "ホールド判定を $millis ms で保存した後") {
+                        onView(withId(R.id.settings_save)).perform(click())
+                    }
                 }
                 ActivityScenario.launch<TouchKeyboardSettingsActivity>(page).use {
                     onView(withText("$millis ms")).check(matches(isDisplayed()))
@@ -213,7 +216,7 @@ class SettingsLayoutTest {
         )
         onView(allOf(withText(title), isDescendantOfA(preferenceList))).perform(click())
         // 非同期読込が終わると操作ボタンが有効になります。初回描画済みの場合も同じ条件を確認します。
-        awaitSettingsDraw(withId(R.id.settings_save), "設定画面の読み込み") { it.isEnabled }
+        awaitSettingsDraw(withId(R.id.settings_save), "「$title」の読み込み", "保存ボタンが有効") { it.isEnabled }
         onView(withId(R.id.settings_save)).check(matches(isEnabled()))
     }
 

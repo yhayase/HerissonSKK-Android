@@ -3,6 +3,8 @@ package se.haya.skk.dictionary
 import android.database.sqlite.SQLiteDatabase
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.Future
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
@@ -20,6 +22,12 @@ import se.haya.skk.core.PredictionCancelledException
 @Config(sdk = [30])
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 class PredictionSqlReadTest {
+    private fun <T> Future<T>.awaitResult(stage: String): T = try {
+        get(5, TimeUnit.SECONDS)
+    } catch (timeout: TimeoutException) {
+        throw AssertionError("$stage が 5 秒以内に完了しませんでした（完了=$isDone、中止=$isCancelled）", timeout)
+    }
+
     @Test fun `開いたSQLカーソルを中止して同じ実行スレッドを再利用できる`() {
         val database = SQLiteDatabase.create(null)
         val worker = Executors.newSingleThreadExecutor()
@@ -41,8 +49,8 @@ class PredictionSqlReadTest {
             }
             assertTrue("SQLカーソルが開かれませんでした", cursorOpened.await(5, TimeUnit.SECONDS))
             cancellation.cancel()
-            val failure = assertThrows(ExecutionException::class.java) { result.get(5, TimeUnit.SECONDS) }
-            assertTrue(failure.cause is PredictionCancelledException)
+            val failure = assertThrows(ExecutionException::class.java) { result.awaitResult("予測 SQL の中止") }
+            assertTrue("予測 SQL の中止結果: ${failure.cause}", failure.cause is PredictionCancelledException)
 
             // 中止したスコープと割り込み状態を次の検索へ持ち越しません。
             val next = worker.submit<Long> {
@@ -52,12 +60,15 @@ class PredictionSqlReadTest {
                     cursor.getLong(0)
                 }
             }
-            assertEquals(42L, next.get(5, TimeUnit.SECONDS))
+            assertEquals(42L, next.awaitResult("中止後の SQL 再実行"))
         } finally {
             cancellation.cancel()
             worker.shutdownNow()
-            worker.awaitTermination(5, TimeUnit.SECONDS)
-            database.close()
+            try {
+                assertTrue("SQL ワーカーが終了しませんでした", worker.awaitTermination(5, TimeUnit.SECONDS))
+            } finally {
+                database.close()
+            }
         }
     }
 }

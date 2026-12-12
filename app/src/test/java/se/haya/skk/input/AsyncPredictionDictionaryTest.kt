@@ -348,6 +348,7 @@ class AsyncPredictionDictionaryTest {
         val executor = Executors.newSingleThreadExecutor()
         val entered = CountDownLatch(1)
         val cancelled = CountDownLatch(1)
+        val allowLatestResult = CountDownLatch(1)
         val completed = CountDownLatch(1)
         val revision = AtomicReference(AsyncPredictionRevision(1, 1, 1))
         val searched = java.util.Collections.synchronizedList(mutableListOf<String>())
@@ -360,10 +361,12 @@ class AsyncPredictionDictionaryTest {
                     val cancellation = checkNotNull(PredictionCancellation.current)
                     cancellation.onCancel { cancelled.countDown() }.use {
                         entered.countDown()
-                        check(cancelled.await(5, TimeUnit.SECONDS))
+                        check(cancelled.await(5, TimeUnit.SECONDS)) { "古い検索が中止されませんでした: $searched" }
                         cancellation.throwIfCancelled()
                     }
                 }
+                // 新しい検索が即座に完了すると、呼び出し元へ Ready が返っても正しいため、ここで PENDING の観測と同期します。
+                check(allowLatestResult.await(5, TimeUnit.SECONDS)) { "新しい検索結果の公開が許可されませんでした: $searched" }
                 assertTrue(!Thread.currentThread().isInterrupted)
                 return ready(query.prefix)
             }
@@ -374,14 +377,16 @@ class AsyncPredictionDictionaryTest {
         }
         try {
             assertPending(dictionary.predict(PredictionQuery("古い")))
-            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            check(entered.await(5, TimeUnit.SECONDS)) { "古い検索にワーカーが到達しませんでした: $searched" }
             revision.updateAndGet { it.copy(input = 2) }
             assertPending(dictionary.predict(PredictionQuery("新しい")))
-            assertTrue(completed.await(5, TimeUnit.SECONDS))
+            allowLatestResult.countDown()
+            check(completed.await(5, TimeUnit.SECONDS)) { "新しい検索結果が通知されませんでした: 検索=$searched 通知=$notified" }
             assertEquals(listOf("古い", "新しい"), searched)
             assertEquals(listOf("新しい"), notified)
             assertEquals(1, dictionary.cacheStats.entries)
         } finally {
+            allowLatestResult.countDown()
             dictionary.close()
             executor.shutdownNow()
         }

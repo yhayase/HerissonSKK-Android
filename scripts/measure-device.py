@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 from datetime import datetime, timezone
 
+from emulator_state import select_test_ime, wait_for_ime_state
+
 
 def bounded_count(name, maximum):
     def parse(value):
@@ -18,6 +20,7 @@ def bounded_count(name, maximum):
             raise argparse.ArgumentTypeError(f"{name} は 1 以上 {maximum} 以下で指定します")
         return count
     return parse
+
 
 
 def main():
@@ -34,10 +37,10 @@ def main():
     report_dir = root / "test-editor/build/reports/performance" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     report_dir.mkdir(parents=True, exist_ok=True)
 
-    def adb(*arguments):
+    def adb(*arguments, timeout=600):
         return subprocess.run([args.adb, "-s", args.serial, *arguments], check=True,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=600).stdout
+                              timeout=timeout).stdout
 
     package = "se.haya.skk.benchmark"
     ime = package + "/se.haya.skk.SkkInputMethodService"
@@ -57,8 +60,8 @@ def main():
         "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=root, text=True)),
         "apk_sha256": {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in apks},
         "dictionary": "BasicSkkEngine の限定試験辞書。外部辞書なし",
-        "startup_boundary": "初回は IME 再選択要求、起動済みは入力確認 Activity の起動要求から IME 状態表示のアクセシビリティ観測まで",
-        "input_boundary": "合成キー注入要求から入力欄の OnDraw まで。IME 受信時刻・画面への提示完了ではありません",
+        "startup_boundary": "初回は IME 再選択要求、起動済みは入力確認 Activity の起動要求から、画面キーボードの表示要求を経て測定用 IME 窓の操作可能なかなモードキーを観測するまで",
+        "input_boundary": "合成キー注入要求から期待する本文を描画する入力欄の OnDraw まで。IME 受信時刻・画面への提示完了ではありません",
         "startup_samples": args.startup_samples,
         "input_samples": args.input_samples,
     }
@@ -83,10 +86,7 @@ def main():
         if "DEBUGGABLE" in info:
             raise RuntimeError("測定用 IME がデバッグ可能になっています")
         selection_changed = True
-        print(adb("shell", "ime", "enable", ime), end="", flush=True)
-        print(adb("shell", "ime", "set", ime), end="", flush=True)
-        if adb("shell", "settings", "get", "secure", "default_input_method").strip() != ime:
-            raise RuntimeError("測定用 IME が選択されていません")
+        select_test_ime(adb, ime)
         measurement_started = True
         result = adb("shell", "am", "instrument", "-w", "-r", "-e", "class",
                      "se.haya.skk.testeditor.PerformanceTest", "-e", "performance", "true",
@@ -110,6 +110,7 @@ def main():
                 finally:
                     if not enabled:
                         adb("shell", "ime", "disable", ime)
+                    wait_for_ime_state(adb, ime, previous if previous and previous != "null" else None, enabled)
     print(f"測定結果: {report_dir}")
 
 

@@ -10,6 +10,7 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -25,13 +26,13 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class KeyboardVisibilityTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
-    private val device = UiDevice.getInstance(instrumentation)
-    private val automation = instrumentation.uiAutomation.apply {
+    private val automation = instrumentation.awaitUiAutomation().apply {
         serviceInfo = serviceInfo.apply {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         }
     }
+    private val device = UiDevice.getInstance(instrumentation)
 
     @Before fun enableTouchKeysForHardwareKeyboard() {
         enableTouchKeysThroughSettings(instrumentation)
@@ -42,20 +43,17 @@ class KeyboardVisibilityTest {
     @Test fun backHideSurvivesRestartNotificationDrawerAndHome() {
         ActivityScenario.launch(InputTestActivity::class.java).use { scenario ->
             val editor = scenario.editorStartingWith("送信")
-            requestKeyboard(editor)
-            awaitImeVisible()
+            awaitImeVisible(requestKeyboard(editor))
 
-            device.pressBack()
+            assertTrue("戻る操作を配送できません", device.pressBack())
             awaitImeHiddenFor()
-            scenario.onActivity {
-                editor.setSelection(editor.selectionStart.coerceAtLeast(0))
-                editor.context.getSystemService(InputMethodManager::class.java).restartInput(editor)
-            }
+            scenario.onActivity { editor.setSelection(editor.selectionStart.coerceAtLeast(0)) }
+            restartEditorConnection(editor, UI_TIMEOUT_MS)
             awaitImeHiddenFor()
 
             awaitEditorFocus(editor)
             assertTrue("通知ドロワーを開けません", device.openNotification())
-            awaitCondition("通知ドロワーが開きません") { notificationShadeHasFocus() == true }
+            awaitNotificationShade(focused = true)
             collapseNotificationShade()
             awaitEditorFocus(editor)
             awaitImeHiddenFor()
@@ -65,8 +63,23 @@ class KeyboardVisibilityTest {
             assertTrue("Home 前に入力欄をタップできません", !bounds.isEmpty &&
                 device.click(bounds.centerX(), bounds.centerY()))
             awaitImeVisible()
-            device.pressHome()
-            awaitImeHiddenFor()
+            assertTrue("Home を配送できません", device.pressHome())
+            try {
+                expectEditorState(editor, UI_TIMEOUT_MS, "Home", "入力先の窓フォーカスが外れる") {
+                    !editor.hasWindowFocus()
+                }
+                // 窓フォーカスは画面の切替が終わる前に外れます。入力先が停止してから IME を観測します。
+                device.awaitUiStep(UI_TIMEOUT_MS, "Home への切替", "入力先が停止または破棄される",
+                    observe = { scenario.state }) {
+                    it == Lifecycle.State.CREATED || it == Lifecycle.State.DESTROYED
+                }
+                awaitImeHiddenFor()
+            } catch (failure: AssertionError) {
+                var focused = false
+                instrumentation.runOnMainSync { focused = editor.hasWindowFocus() }
+                throw AssertionError("Home 後のタッチキー確認に失敗しました（入力先=${scenario.state}、" +
+                    "入力先の窓フォーカス=$focused、窓=${automation.windowObservation()}）", failure)
+            }
         }
     }
 
@@ -74,9 +87,8 @@ class KeyboardVisibilityTest {
         ActivityScenario.launch(InputTestActivity::class.java).use { scenario ->
             val editor = scenario.editorStartingWith("送信")
             val password = scenario.editorStartingWith("パスワード")
-            requestKeyboard(editor)
-            awaitImeVisible()
-            device.pressBack()
+            awaitImeVisible(requestKeyboard(editor))
+            assertTrue("戻る操作を配送できません", device.pressBack())
             awaitImeHiddenFor()
 
             val bounds = Rect()
@@ -85,10 +97,9 @@ class KeyboardVisibilityTest {
                 device.click(bounds.centerX(), bounds.centerY()))
             awaitImeVisible()
 
-            device.pressBack()
+            assertTrue("戻る操作を配送できません", device.pressBack())
             awaitImeHiddenFor()
-            requestKeyboard(password)
-            awaitImeVisible()
+            awaitImeVisible(requestKeyboard(password))
             awaitEditorText(password, "Nihon", UI_TIMEOUT_MS) { type("Nihon") }
         }
     }
@@ -105,14 +116,15 @@ class KeyboardVisibilityTest {
             }
             awaitImeVisible()
 
-            scenario.awaitInputType(android.text.InputType.TYPE_CLASS_TEXT, UI_TIMEOUT_MS, requireActive = false) {
+            scenario.awaitInputType(android.text.InputType.TYPE_CLASS_TEXT, UI_TIMEOUT_MS, requireActive = false,
+                requireNewConnection = true) {
                 it.switchToEditableInput()
             }
             awaitImeVisible()
 
-            device.pressBack()
+            assertTrue("戻る操作を配送できません", device.pressBack())
             awaitImeHiddenFor()
-            scenario.onActivity { activity ->
+            scenario.awaitInputType(android.text.InputType.TYPE_CLASS_TEXT, UI_TIMEOUT_MS, requireNewConnection = true) { activity ->
                 activity.input.context.getSystemService(InputMethodManager::class.java).restartInput(activity.input)
             }
             awaitImeHiddenFor()
@@ -125,10 +137,14 @@ class KeyboardVisibilityTest {
         }
     }
 
-    private fun requestKeyboard(editor: EditText) = instrumentation.runOnMainSync {
-        editor.requestFocus()
-        editor.context.getSystemService(InputMethodManager::class.java)
-            .showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+    private fun requestKeyboard(editor: EditText): Boolean {
+        awaitEditorReady(editor, UI_TIMEOUT_MS) { instrumentation.runOnMainSync { editor.requestFocus() } }
+        var requested = false
+        instrumentation.runOnMainSync {
+            requested = editor.context.getSystemService(InputMethodManager::class.java)
+                .showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+        }
+        return requested
     }
 
     private fun type(value: String) {
@@ -153,12 +169,21 @@ class KeyboardVisibilityTest {
         val root = window.root ?: return@any false
         window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD &&
             root.packageName?.toString() == SKK_PACKAGE &&
-            root.findAccessibilityNodeInfosByText("q").any { it.isVisibleToUser }
+            listOf("10キーへ切替", "QWERTYへ切替").any { label ->
+                root.findAccessibilityNodeInfosByText(label).any { node ->
+                    node.refresh() && node.isVisibleToUser && node.isEnabled &&
+                        !Rect().also(node::getBoundsInScreen).isEmpty
+                }
+            }
     }
 
-    private fun awaitImeVisible() = awaitCondition("タッチキーが表示されません") { touchKeysVisible() }
+    private fun awaitImeVisible(showRequested: Boolean? = null) =
+        device.awaitInitialImeKey(automation, "10キーへ切替", "QWERTYへ切替", showRequested = showRequested)
 
-    private fun awaitImeHidden() = awaitCondition("タッチキーが表示されたままです") { !touchKeysVisible() }
+    private fun awaitImeHidden() = awaitImeVisibility(false)
+
+    private fun awaitImeVisibility(visible: Boolean) = device.awaitUiStep(UI_TIMEOUT_MS, "IME の表示状態",
+        "操作可能な配列切替キーの表示=$visible", observe = ::touchKeysVisible) { it == visible }
 
     private fun awaitImeHiddenFor(durationMillis: Long = 750) {
         awaitImeHidden()
@@ -168,14 +193,14 @@ class KeyboardVisibilityTest {
     private fun collapseNotificationShade() {
         // Back は入力先へ届く場合があるため、SystemUI 自身にドロワーを閉じさせます。
         shell("cmd statusbar collapse")
-        awaitCondition("通知ドロワーを閉じられません") { notificationShadeHasFocus() == false }
+        awaitNotificationShade(focused = false)
     }
 
-    private fun awaitEditorFocus(editor: EditText) {
-        assertTrue("入力先のフォーカスが戻りません", awaitEditorState(editor, UI_TIMEOUT_MS) {
-            editor.hasWindowFocus() && editor.hasFocus()
-        })
-    }
+    private fun awaitEditorFocus(editor: EditText) = awaitEditorReady(editor, UI_TIMEOUT_MS)
+
+    private fun awaitNotificationShade(focused: Boolean) =
+        device.awaitUiStep(UI_TIMEOUT_MS, "通知ドロワーのフォーカス", "通知ドロワーへのフォーカス=$focused",
+            observe = ::notificationShadeHasFocus) { it == focused }
 
     private fun notificationShadeHasFocus(): Boolean? {
         // Android 11 の通知窓は読み上げツリーにフォーカスを公開しない場合があります。
@@ -194,10 +219,6 @@ class KeyboardVisibilityTest {
 
     private fun systemUiHasFocus(): Boolean = automation.windows.any { window ->
         window.isFocused && window.root?.packageName?.toString() == SYSTEM_UI_PACKAGE
-    }
-
-    private fun awaitCondition(message: String, block: () -> Boolean) {
-        assertTrue(message, device.waitForUiState(UI_TIMEOUT_MS, block))
     }
 
     private fun shell(command: String): String = android.os.ParcelFileDescriptor.AutoCloseInputStream(

@@ -88,8 +88,13 @@ class CompleteBackupProviderFailureTest {
                 result.invoke(activity, 702, Activity.RESULT_OK, Intent().setData(uri))
             }
 
-            onView(withId(R.id.settings_status))
-                .check(matches(withText(containsString("バックアップの読み書きに失敗しました。"))))
+            val failureText = "バックアップの読み書きに失敗しました。"
+            val statusView = withId(R.id.settings_status)
+            awaitSettingsDraw(statusView, "障害 provider から読み込んだ後の結果表示", failureText) {
+                (it as TextView).text.contains(failureText)
+            }
+            onView(statusView)
+                .check(matches(withText(containsString(failureText))))
                 .check(matches(isDisplayed()))
             assertEquals("対象 Activity が障害 provider を一度だけ開いていません",
                 opensBefore + 1, providerOpenCount(uri))
@@ -116,7 +121,8 @@ class CompleteBackupProviderFailureTest {
             cleanup { manager.close() }
             cleanup {
                 serial.shutdown()
-                assertTrue("辞書管理器の終了を待てません", serial.awaitTermination(10, TimeUnit.SECONDS))
+                val terminated = serial.awaitTermination(10, TimeUnit.SECONDS)
+                assertTrue("障害 provider の後始末の期待値=辞書管理器の終了、最後の観測値=$serial", terminated)
             }
             cleanup { context.deleteDatabase(databaseName) }
             failure?.let { throw it }
@@ -127,8 +133,9 @@ class CompleteBackupProviderFailureTest {
         val complete = CountDownLatch(1)
         var status: DictionaryManagerStatus? = null
         manager.loadAsync { status = it; complete.countDown() }
-        assertTrue("辞書の読込が完了しません", complete.await(10, TimeUnit.SECONDS))
-        assertTrue("辞書の読込に失敗しました", status is DictionaryManagerStatus.Ready)
+        val delivered = complete.await(10, TimeUnit.SECONDS)
+        assertTrue("障害 provider の準備での期待値=Ready の通知、観測値=通知:$delivered, status:${manager.status}",
+            delivered && status is DictionaryManagerStatus.Ready)
     }
 
     private fun status(activity: Activity): String =
