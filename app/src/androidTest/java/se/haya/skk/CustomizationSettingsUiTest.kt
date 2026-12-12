@@ -228,9 +228,39 @@ class CustomizationSettingsUiTest {
     }
 
     private fun openCandidatesWithKeyboard() {
-        activateWithKeyboard(preferenceRow("候補の表示と選び方"))
-        assertTitle("候補の表示と選び方")
+        val title = "候補の表示と選び方"
+        activateWithKeyboard(preferenceRow(title))
+        // Enter の処理が終わっても、遷移先の Activity が表示されるまで時間がかかることがあります。
+        awaitCustomizationWindow(title)
+        assertTitle(title)
         onView(withId(R.id.settings_save)).check(matches(isEnabled()))
+    }
+
+    private fun awaitCustomizationWindow(title: String) {
+        val lifecycle = ActivityLifecycleMonitorRegistry.getInstance()
+        val timeoutMillis = 15_000L
+        val startedAt = SystemClock.uptimeMillis()
+        val deadline = startedAt + timeoutMillis
+        var observed = ""
+        do {
+            var ready = false
+            instrumentation.runOnMainSync {
+                val resumed = lifecycle.getActivitiesInStage(Stage.RESUMED)
+                val focused = resumed.any { it is CustomizationSettingsActivity && it.hasWindowFocus() }
+                val observedAt = SystemClock.uptimeMillis()
+                ready = focused && observedAt <= deadline
+                observed = resumed.joinToString(prefix = "[", postfix = "]") {
+                    "${it.javaClass.simpleName}(windowFocus=${it.hasWindowFocus()})"
+                } + "（開始から ${observedAt - startedAt} ms）"
+            }
+            if (ready) return
+            val remaining = deadline - SystemClock.uptimeMillis()
+            if (remaining > 0) SystemClock.sleep(minOf(50L, remaining))
+        } while (SystemClock.uptimeMillis() < deadline)
+        throw AssertionError(
+            "「$title」への遷移の期待値=${timeoutMillis} ms 以内に CustomizationSettingsActivity が RESUMED かつウィンドウにフォーカスあり、" +
+                "最後の RESUMED の観測値=$observed",
+        )
     }
 
     private fun chooseCandidateLabelsWithKeyboard(expected: String) {
