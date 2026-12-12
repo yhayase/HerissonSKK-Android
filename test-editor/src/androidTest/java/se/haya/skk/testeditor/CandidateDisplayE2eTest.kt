@@ -20,9 +20,6 @@ import android.widget.ScrollView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.uiautomator.By
-import androidx.test.uiautomator.waitForStable
-import androidx.test.uiautomator.Until
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiScrollable
 import androidx.test.uiautomator.UiSelector
@@ -205,21 +202,14 @@ class CandidateDisplayE2eTest {
                 }
                 lastHead = rows.first().word
                 key(KeyEvent.KEYCODE_SPACE)
-                var observedPage: MenuPage? = null
-                awaitCondition({ "次ページまたは登録へ進みません（候補一覧 $observedPage）" }) {
-                    val roots = automation.windows.mapNotNull { it.root }
-                    registered = roots.any { it.findAccessibilityNodeInfosByText("単語登録").isNotEmpty() }
-                    if (registered) return@awaitCondition true
-                    val current = readMenuPage(roots)
-                    observedPage = current
-                    if (current == null || current.rows.isEmpty() || current.rows.first().word == lastHead) {
-                        return@awaitCondition false
-                    }
-                    page = current
-                    true
+                val followingPage = awaitMenuPageOrRegistration("次ページまたは登録へ進みません", allowRegistration = true) {
+                    it.rows.first().word != lastHead
                 }
-                if (registered) break
-                page = stableMenuPage()
+                if (followingPage == null) {
+                    registered = true
+                    break
+                }
+                page = followingPage
             }
             assertTrue("末尾ページの次が登録になりません", registered)
             assertEquals("インラインで表示した2候補を除く8候補が一覧にそろいません",
@@ -273,25 +263,34 @@ class CandidateDisplayE2eTest {
         return MenuPage(Rect().also(container::getBoundsInScreen), windowBounds, rows)
     }
 
-    private fun awaitMenuPage(message: String, matches: (MenuPage) -> Boolean = { true }): MenuPage {
-        var observedPage: MenuPage? = null
-        awaitCondition({ "$message（候補一覧 $observedPage）" }) {
-            observedPage = readMenuPage(automation.windows.mapNotNull { it.root })
-            observedPage?.let { it.rows.isNotEmpty() && matches(it) } == true
-        }
-        return stableMenuPage().also { assertTrue(message, matches(it)) }
-    }
+    private fun awaitMenuPage(message: String, matches: (MenuPage) -> Boolean = { true }): MenuPage =
+        checkNotNull(awaitMenuPageOrRegistration(message, allowRegistration = false, matches))
 
-    private fun stableMenuPage(): MenuPage {
-        val container = device.wait(Until.findObject(By.res(SKK_PACKAGE, "candidate_status_container")), UI_TIMEOUT_MS)
-            ?: error("候補一覧がありません")
-        val layout = container.waitForStable(UI_TIMEOUT_MS, requireStableScreenshot = false)
-        check(!layout.isTimeout) { "候補一覧の配置が安定しません" }
-        val page = checkNotNull(readMenuPage(automation.windows.mapNotNull { it.root })) { "候補一覧が閉じました" }
+    private fun awaitMenuPageOrRegistration(
+        message: String,
+        allowRegistration: Boolean,
+        matches: (MenuPage) -> Boolean,
+    ): MenuPage? {
+        var observedPage: MenuPage? = null
+        var unchangedSince = 0L
         val scale = instrumentation.targetContext.resources.configuration.fontScale
-        assertTrue("全候補が表示領域内に収まりません: ${device.displayWidth}×${device.displayHeight}, 文字倍率=$scale, $page",
-            page.hasFullyVisibleRows())
-        return page
+        awaitCondition({
+            "$message（全行が表示領域内に収まる候補一覧、${device.displayWidth}×${device.displayHeight}、文字倍率=$scale、候補一覧=$observedPage）"
+        }) {
+            val roots = automation.windows.mapNotNull { it.root }
+            if (allowRegistration && roots.any { it.findAccessibilityNodeInfosByText("単語登録").isNotEmpty() }) {
+                observedPage = null
+                return@awaitCondition true
+            }
+            // Android 11 ではページ送り後に窓と候補ノードの座標が一時的に一致しないことがあります。
+            // ページの内容と全行の配置を同じ観測から確認し、安定するまで待ちます。
+            val current = readMenuPage(roots)
+            val now = SystemClock.elapsedRealtime()
+            if (current != observedPage) unchangedSince = now
+            observedPage = current
+            current != null && now - unchangedSince >= MENU_STABLE_MS && current.hasFullyVisibleRows() && matches(current)
+        }
+        return observedPage
     }
 
     @Test fun savedCandidateLabelsSelectCandidatesAndResetRestoresDefaultSelection() {
@@ -567,5 +566,6 @@ class CandidateDisplayE2eTest {
         const val SKK_PACKAGE = "se.haya.skk"
         val CANDIDATE_MENU_LABEL = Regex("(.): (候補[0-9]+).*")
         const val UI_TIMEOUT_MS = 10_000L
+        const val MENU_STABLE_MS = 500L
     }
 }
