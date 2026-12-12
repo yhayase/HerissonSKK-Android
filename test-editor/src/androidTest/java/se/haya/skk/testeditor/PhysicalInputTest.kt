@@ -276,14 +276,26 @@ class PhysicalInputTest {
                 counter = views.filterIsInstance<TextView>().first { it.text.toString().startsWith("入力先への") }
             }
             awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
-            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            block(editor, counter)
+            var before = ""
+            var firstKey = 0
+            scenario.onActivity { activity ->
+                before = editor.editorObservation()
+                firstKey = activity.receivedKeys.size
+            }
+            try {
+                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+                block(editor, counter)
+            } catch (failure: AssertionError) {
+                var delivered = emptyList<KeyEvent>()
+                scenario.onActivity { activity -> delivered = activity.receivedKeys.drop(firstKey) }
+                throw AssertionError("${failure.message}\n初回操作前=$before\n入力先へ届いたキー=$delivered", failure)
+            }
         }
     }
 
     @Test fun candidateEnterConfirmsAndReachesEditorExactlyOnce() {
         withSendEditor { editor, counter ->
-            awaitText(editor, "日本") { type("Nihon ") }
+            awaitComposition(editor, "日本", 0, 2) { type("Nihon ") }
             awaitComposition(editor, "日本", -1, -1) { key(KeyEvent.KEYCODE_ENTER) }
             awaitText(counter, "入力先への Enter／アクション: 1 回")
             awaitText(counter, "入力先への Enter／アクション: 2 回") { key(KeyEvent.KEYCODE_ENTER) }
@@ -296,7 +308,7 @@ class PhysicalInputTest {
             val editor = scenario.editorStartingWith("複数行 A")
             awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            awaitText(editor, "日本") { type("Nihon ") }
+            awaitComposition(editor, "日本", 0, 2) { type("Nihon ") }
             awaitComposition(editor, "日本\n", -1, -1) { key(KeyEvent.KEYCODE_ENTER) }
         }
     }
@@ -363,7 +375,13 @@ class PhysicalInputTest {
 
     private fun awaitIme(editor: EditText, focus: () -> Unit) {
         assertEquals("物理入力を受け取る IME", SKK_IME, selectedIme())
-        awaitEditorReady(editor, UI_TIMEOUT_MS, action = focus)
+        // Android 側が接続を作った後、同じ接続へ SKK が座標監視を要求するまで待ちます。
+        val probe = editor as InputTestActivity.ImeConnectionProbe
+        expectEditorState(editor, UI_TIMEOUT_MS, "物理入力セッションの準備",
+            "現在の欄で IME が入力を受け付け、SKK が座標監視を要求", action = focus) {
+            isServedEditor(editor) && probe.imeConnectionReady
+        }
+        instrumentation.waitForIdleSync()
     }
 
     private fun menuHead(): String? = automation.windows.asSequence().mapNotNull { it.root }
