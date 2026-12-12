@@ -16,10 +16,7 @@ import android.widget.EditText
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
-import androidx.test.uiautomator.Until
-import androidx.test.uiautomator.waitForStable
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -103,7 +100,7 @@ class PhysicalPopupLifecycleTest {
                     }
                 }
             }
-            awaitEditorConnection(editor)
+            awaitStablePhysicalEditor(editor, UI_TIMEOUT_MS)
             awaitEditorText(editor, "みと", 10_000) { type("Mito") }
             initialSnapshot.awaitRequest("読み入力後", "本文「みと」のスナップショット要求")
 
@@ -260,7 +257,7 @@ class PhysicalPopupLifecycleTest {
     }
 
     private fun openPhysicalRegistration(editor: EditText) {
-        awaitEditorConnection(editor)
+        awaitStablePhysicalEditor(editor, UI_TIMEOUT_MS)
         enterRegistrationReading(editor)
         type(" ")
         awaitRegistrationTitle("みとろくぱみゅ")
@@ -319,22 +316,6 @@ class PhysicalPopupLifecycleTest {
         } finally {
             instrumentation.runOnMainSync { activity.onEditorRequest = null }
         }
-    }
-
-    private fun awaitEditorConnection(editor: EditText) {
-        val started = SystemClock.elapsedRealtime()
-        fun remaining() = (UI_TIMEOUT_MS - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(1)
-        awaitEditorReady(editor, remaining())
-        // Android 11 は入力接続を作った後にも初回の窓構成を配信します。物理入力の前に表示も同期します。
-        val field = device.wait(Until.findObject(By.pkg(editor.context.packageName)
-            .clazz(EditText::class.java).focused(true)), remaining())
-        val stable = field?.waitForStable(stableTimeoutMs = remaining(), stableIntervalMs = 250,
-            requireStableScreenshot = false)
-        if (stable == null || stable.isTimeout) {
-            throw AssertionError(stepTimeout("物理候補の入力先表示", "フォーカス付きの入力欄が画面に現れ配置が安定する",
-                "入力欄=${field != null}、窓=${automation.windowObservation()}", started, UI_TIMEOUT_MS))
-        }
-        awaitEditorReady(editor, remaining())
     }
 
     private fun awaitOrientation(editor: EditText, expected: Int, action: () -> Unit) {

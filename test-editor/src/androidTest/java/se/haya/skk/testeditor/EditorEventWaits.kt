@@ -14,6 +14,10 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.TextView
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
+import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
+import androidx.test.uiautomator.waitForStable
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -109,8 +113,26 @@ internal fun awaitEditorReady(
         (connection == null || connection.inputConnectionSerial > 0)
 }
 
+internal fun awaitStablePhysicalEditor(editor: EditText, timeoutMs: Long, focus: () -> Unit = {}) {
+    val instrumentation = InstrumentationRegistry.getInstrumentation()
+    val device = UiDevice.getInstance(instrumentation)
+    val started = SystemClock.elapsedRealtime()
+    fun remaining() = (timeoutMs - (SystemClock.elapsedRealtime() - started)).coerceAtLeast(1)
+    awaitEditorReady(editor, remaining(), action = focus)
+    // Android 11 は入力接続を作った後にも初回の窓構成を配信します。物理入力の前に表示も同期します。
+    val field = device.wait(Until.findObject(By.pkg(editor.context.packageName)
+        .clazz(EditText::class.java).focused(true)), remaining())
+    val stable = field?.waitForStable(stableTimeoutMs = remaining(), stableIntervalMs = 250,
+        requireStableScreenshot = false)
+    if (stable == null || stable.isTimeout) {
+        throw AssertionError(stepTimeout("物理候補の入力先表示", "フォーカス付きの入力欄が画面に現れ配置が安定する",
+            "入力欄=${field != null}、窓=${instrumentation.awaitUiAutomation().windowObservation()}", started, timeoutMs))
+    }
+    awaitEditorReady(editor, remaining())
+}
+
 internal fun awaitPhysicalEditorReady(editor: EditText, timeoutMs: Long, focus: () -> Unit) {
-    awaitEditorReady(editor, timeoutMs, action = focus)
+    awaitStablePhysicalEditor(editor, timeoutMs, focus)
     val selectedIme = android.provider.Settings.Secure.getString(
         editor.context.contentResolver, android.provider.Settings.Secure.DEFAULT_INPUT_METHOD,
     )

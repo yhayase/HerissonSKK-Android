@@ -418,9 +418,12 @@ class CandidateDisplayE2eTest {
 
     private fun openCandidateMenu(editor: EditText, prefix: String = ""): Pair<String, String> {
         // 2回目の変換では長押しの後に確定した本文を残し、その末尾から新しい読みを作ります。
-        awaitConversion(editor, prefix, "物理候補の読み入力", setOf("てすと")) {
-            if (prefix.isEmpty()) key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
-            type("Tesuto")
+        if (prefix.isEmpty()) key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+        val readings = listOf("t", "て", "てs", "てす", "てすt", "てすと")
+        for ((index, key) in "Tesuto".withIndex()) {
+            awaitConversion(editor, prefix, "物理候補の読み入力 ${index + 1} 打鍵目「$key」", setOf(readings[index])) {
+                type(key.toString())
+            }
         }
         val first = awaitConversion(editor, prefix, "最初のインライン候補", fixtureWords) {
             key(KeyEvent.KEYCODE_SPACE)
