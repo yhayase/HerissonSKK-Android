@@ -24,6 +24,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
+import androidx.test.uiautomator.Configurator
 import androidx.test.uiautomator.Direction
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiScrollable
@@ -521,18 +522,60 @@ class TenKeyInputTest {
     @Test fun cancellingOkuriRegistrationKeepsAllTextAsPlainReading() = withEditor { editor, scenario ->
         gesture("ら", listOf(-1 to 0), hold = true)
         gesture("や", listOf(0 to 1), hold = true)
-        key("単語登録：りy", exact = false)
-        tap("取消")
+        cancelRegistration("りy")
         awaitText(editor, "りよ")
         composition(editor, true)
         tap("あ")
         awaitText(editor, "りよあ")
         composition(editor, true)
         tap("変換")
-        key("単語登録：りよあ", exact = false)
-        tap("取消")
+        cancelRegistration("りよあ")
         awaitText(editor, "りよあ")
         assertNoAction(scenario)
+    }
+
+    private fun cancelRegistration(reading: String) {
+        val expectedTitle = "単語登録：$reading"
+        val position = device.awaitUiStep(UI_TIMEOUT_MS, "単語登録モーダル",
+            "「$expectedTitle」の取消ボタンが操作可能になる", observe = ::registrationObservation) {
+            it.title == expectedTitle && it.cancelBounds?.isEmpty == false
+        }
+        val cancel = checkNotNull(position.cancelBounds)
+        assertTrue("「$expectedTitle」の取消ボタンをタップできません: $cancel",
+            device.click(cancel.centerX(), cancel.centerY()))
+        device.awaitUiStep(UI_TIMEOUT_MS, "単語登録モーダル", "「$expectedTitle」の取消後に登録モーダルが閉じる",
+            observe = ::registrationObservation) { !it.visible }
+    }
+
+    private data class RegistrationObservation(val visible: Boolean, val title: String?, val cancelBounds: Rect?) {
+        override fun toString() = "モーダル表示=$visible、見出し=$title、操作可能な取消ボタンの座標=$cancelBounds、" +
+            "窓=${automation.windowObservation()}"
+    }
+
+    private fun registrationObservation(): RegistrationObservation {
+        val modal = registrationModal()
+        val title = modal?.findAccessibilityNodeInfosByViewId("se.haya.skk:id/registration_title")
+            ?.firstOrNull { it.isVisibleToUser }?.text?.toString()
+        val cancel = modal?.findAccessibilityNodeInfosByViewId("se.haya.skk:id/registration_cancel")
+            ?.firstOrNull { it.isVisibleToUser && it.isEnabled && it.isClickable }
+            ?.let { Rect().also(it::getBoundsInScreen) }
+        return RegistrationObservation(modal != null, title, cancel)
+    }
+
+    private fun registrationModal(): AccessibilityNodeInfo? {
+        val configurator = Configurator.getInstance()
+        val idleTimeout = configurator.waitForIdleTimeout
+        // API 30 で古い窓キャッシュを更新するため UI Automator を使います。
+        // 窓取得に付随するアイドル待機を省き、モーダルの状態は手順の期限内で観測します。
+        configurator.setWaitForIdleTimeout(0)
+        return try {
+            device.windowRoots.firstOrNull {
+                it.isVisibleToUser && it.packageName?.toString() == "se.haya.skk" &&
+                    it.contentDescription?.toString() == "単語登録モーダル"
+            }
+        } finally {
+            configurator.setWaitForIdleTimeout(idleTimeout)
+        }
     }
 
     @Test fun cancellingHeldOutboundFlickLeavesTheEditorReadyForTheNextTap() = withEditor { editor, _ ->
