@@ -867,8 +867,7 @@ class SafDictionaryE2eTest {
     }
 
     private fun type(value: String) {
-        val events = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(value.toCharArray())!!
-        events.forEach { instrumentation.sendKeySync(it) }
+        instrumentation.sendStringSync(value)
     }
 
     private fun key(code: Int, meta: Int = 0) {

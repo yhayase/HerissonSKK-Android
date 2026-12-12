@@ -468,8 +468,7 @@ class CandidateDisplayE2eTest {
     }
 
     private fun type(value: String) {
-        KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(value.toCharArray())!!
-            .forEach(instrumentation::sendKeySync)
+        instrumentation.sendStringSync(value)
         instrumentation.waitForIdleSync()
     }
 

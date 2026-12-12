@@ -4,6 +4,7 @@ import android.content.Intent
 import android.content.Context
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.hardware.input.InputManager
 import android.inputmethodservice.InputMethodService
@@ -11,8 +12,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -94,6 +97,15 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private val mapper = HardwareKeyMapper()
     private val presses = KeyPressLedger()
     private val quoteNext = QuoteNextKey()
+    private class PhysicalKeyUpdate(
+        val session: EditorSession,
+        val generation: Long,
+        val touch: Boolean,
+        val refreshCheckpoint: () -> Unit,
+    )
+    private var pendingPhysicalKeyUpdate: PhysicalKeyUpdate? = null
+    private val physicalKeyHandler = Handler(Looper.getMainLooper())
+    private val completePhysicalKeyUpdate = Runnable(::finishPhysicalKeyUpdate)
     private var statusView: TextView? = null
     private var candidateStatusView: CandidateStatusView? = null
     private var touchKeyboardView: TouchKeyboardView? = null
@@ -173,6 +185,16 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private val annotationMonitor = CursorAnchorMonitor(annotationWorker,
         Executor { Handler(Looper.getMainLooper()).post(it) })
 
+    override fun getApplicationInfo(): ApplicationInfo {
+        val info = super.getApplicationInfo()
+        // Android 11 は窓の追加時にコンテキストのフラグから描画方式を選びます。
+        // 親窓とポップアップの描画スレッドを初期化する間もキーに応答できるよう、CPU で描画します。
+        return if (Build.VERSION.SDK_INT == Build.VERSION_CODES.R &&
+            info.flags and ApplicationInfo.FLAG_HARDWARE_ACCELERATED != 0) {
+            ApplicationInfo(info).apply { flags = flags and ApplicationInfo.FLAG_HARDWARE_ACCELERATED.inv() }
+        } else info
+    }
+
     override fun onCreate() {
         super.onCreate()
         // Android 8ではClipboardManagerの初期化に呼出し元のLooperが必要です。
@@ -185,6 +207,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        finishPhysicalKeyUpdate()
         deferredTouchShow = null
         touchCandidateOverlay?.dismiss()
         session?.clearTouchComposition()
@@ -374,6 +397,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onFinishInput() {
+        finishPhysicalKeyUpdate()
         deferredTouchShow = null
         keyboardTouchWindowCallback?.reset()
         touchKeyboardView?.cancelInteractions()
@@ -388,6 +412,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onUnbindInput() {
+        finishPhysicalKeyUpdate()
         deferredTouchShow = null
         keyboardTouchWindowCallback?.reset()
         touchKeyboardView?.cancelInteractions()
@@ -544,6 +569,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onUpdateCursorAnchorInfo(cursorAnchorInfo: CursorAnchorInfo?) {
+        finishPhysicalKeyUpdate()
         super.onUpdateCursorAnchorInfo(cursorAnchorInfo)
         val touch = shouldShowTouchCharacters()
         val current = session
@@ -761,7 +787,50 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         render()
     }
 
+    private fun postPhysicalKeyUpdate(current: EditorSession, refreshCheckpoint: () -> Unit): Boolean {
+        val touch = shouldShowTouchCharacters()
+        // 表示切替は本文も更新し得るため、その場合は応答前に通常どおり描画します。
+        if (session !== current || !canRenderAfterPhysicalKey(current, touch)) return false
+        pendingPhysicalKeyUpdate = PhysicalKeyUpdate(current, generation, touch, refreshCheckpoint)
+        if (physicalKeyHandler.postAtFrontOfQueue(completePhysicalKeyUpdate)) return true
+        pendingPhysicalKeyUpdate = null
+        return false
+    }
+
+    private fun finishPhysicalKeyUpdate() {
+        val pending = pendingPhysicalKeyUpdate ?: return
+        pendingPhysicalKeyUpdate = null
+        physicalKeyHandler.removeCallbacks(completePhysicalKeyUpdate)
+        val current = pending.session
+        if (session !== current || generation != pending.generation || !current.active || current.failed) return
+        pending.refreshCheckpoint()
+        if (canRenderAfterPhysicalKey(current, pending.touch)) render(pending.touch)
+    }
+
+    private fun canRenderAfterPhysicalKey(current: EditorSession, touch: Boolean): Boolean =
+        current.usesTouchCandidatePresentation(touch) &&
+            // Android 10 以前は候補窓を閉じる処理が合成を同期的に終了する場合があります。
+            (Build.VERSION.SDK_INT >= 30 || !physicalHostRequested || physicalHostVisibility())
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        // Android が同じ配送中に続くキーを呼び出した場合も、直前の応答後に更新を済ませます。
+        finishPhysicalKeyUpdate()
+        val repeatable = keyCode != KeyEvent.KEYCODE_ENTER && keyCode != KeyEvent.KEYCODE_NUMPAD_ENTER &&
+            keyCode != KeyEvent.KEYCODE_ESCAPE
+        // 入力先は Android の応答期限を過ぎたキーを自分で処理できます。
+        // 送信時刻は取得できないため、イベント時刻からの経過を応答期限の目安にします。
+        if (keyCode != KeyEvent.KEYCODE_BACK && event.eventTime > 0 &&
+            SystemClock.uptimeMillis() - event.eventTime >= IME_EVENT_TIMEOUT_MS) {
+            val handled = presses.down(event.deviceId, keyCode, event.downTime, generation,
+                event.repeatCount, repeatable, expired = true) {
+                quoteNext.consumeDown(event)
+                false
+            }
+            if (!handled && !KeyEvent.isModifierKey(keyCode) && !quoteNext.quotedDown(event)) {
+                session?.noteExpiredPhysicalKey()
+            }
+            return handled
+        }
         configurationRestart = null
         if (keyCode == KeyEvent.KEYCODE_BACK && touchRegistrationModal?.isShowing == true) {
             if (event.repeatCount == 0) renderedRegistration?.let {
@@ -778,14 +847,19 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             return true
         }
         val currentSession = session
+        var refreshCheckpoint: (() -> Unit)? = null
+        val afterAcknowledgment: ((() -> Unit) -> Unit)? = if (event.action == KeyEvent.ACTION_DOWN &&
+            event.isFromSource(InputDevice.SOURCE_KEYBOARD) &&
+            event.flags and (KeyEvent.FLAG_FROM_SYSTEM or KeyEvent.FLAG_SOFT_KEYBOARD) == KeyEvent.FLAG_FROM_SYSTEM) {
+            { refreshCheckpoint = it }
+        } else null
         if (keyCode != KeyEvent.KEYCODE_BACK && shouldRestorePhysicalHostForKey(shouldShowTouchCharacters(),
                 currentSession?.active == true, currentSession?.protectedInput == true)) {
             // 戻る操作で閉じた物理表示は、次の実入力でだけ再開します。
             physicalHostAllowed = true
         }
         val handled = presses.down(event.deviceId, keyCode, event.downTime, generation,
-            event.repeatCount, keyCode != KeyEvent.KEYCODE_ENTER && keyCode != KeyEvent.KEYCODE_NUMPAD_ENTER &&
-                keyCode != KeyEvent.KEYCODE_ESCAPE) {
+            event.repeatCount, repeatable) {
             if (keyCode == KeyEvent.KEYCODE_BACK && candidateStatusView?.annotationPopup?.isShowing == true) {
                 candidateStatusView?.closeDetail()
                 return@down true
@@ -812,19 +886,36 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 }
                 if (!KeyEvent.isModifierKey(keyCode)) candidateStatusView?.closeDetail()
                 if (lastDevice != null && lastDevice != event.deviceId) {
-                    current.preserveText()
+                    if (!current.finishCompositionAfterExpiredPhysicalKey(invalidateQueuedInput = true)) {
+                        current.preserveText()
+                    }
                     mapper.reset()
+                    if (current.failed) return@down false
                 }
                 lastDevice = event.deviceId
-                handleConfiguredKey(current, event)
+                handleConfiguredKey(current, event, afterAcknowledgment = afterAcknowledgment)
             }
         }
-        render()
+        val refresh = refreshCheckpoint
+        if (refresh == null || !handled || quoteNext.quotedDown(event) || currentSession == null ||
+            !postPhysicalKeyUpdate(currentSession, refresh)) {
+            refresh?.invoke()
+            render()
+        }
         if (quoteNext.quotedDown(event)) return false
         return handled || super.onKeyDown(keyCode, event)
     }
 
-    private fun handleConfiguredKey(current: EditorSession, event: KeyEvent, replay: Boolean = false): Boolean {
+    private fun handleConfiguredKey(
+        current: EditorSession,
+        event: KeyEvent,
+        replay: Boolean = false,
+        afterAcknowledgment: ((() -> Unit) -> Unit)? = null,
+    ): Boolean {
+        if (current.finishCompositionAfterExpiredPhysicalKey()) {
+            mapper.reset()
+            if (current.failed) return false
+        }
         val keyCode = event.keyCode
         val config = checkNotNull(sessionCustomization)
         if (current.dictionaryReadPending) {
@@ -893,12 +984,15 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 else if (decoded.action == BasicSkkAction.Enter &&
                     keyCode in setOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER)) {
                     current.handleHardwareEnter()
+                } else if (afterAcknowledgment != null) {
+                    current.handlePhysicalKey(decoded.action, afterAcknowledgment)
                 } else current.handle(decoded.action)
             }
         }
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        finishPhysicalKeyUpdate()
         val modalBack = touchRegistrationBackDown
         if (keyCode == KeyEvent.KEYCODE_BACK && modalBack != null &&
             modalBack.first == event.deviceId && modalBack.second == event.downTime) {
@@ -919,6 +1013,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
 
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
                                    candidatesStart: Int, candidatesEnd: Int) {
+        finishPhysicalKeyUpdate()
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         val pending = configurationRestart
         if (pending != null && pending.session === session && pending.identity.matches(
@@ -929,7 +1024,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             return
         }
         configurationRestart = null
-        if (session?.onSelection(newSelStart, newSelEnd, candidatesStart, candidatesEnd) == true) {
+        if (session?.onSelection(newSelStart, newSelEnd, candidatesStart, candidatesEnd,
+                oldStart = oldSelStart, oldEnd = oldSelEnd) == true) {
             mapper.reset()
             quoteNext.reset()
             generation++
@@ -938,6 +1034,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
+        finishPhysicalKeyUpdate()
         touchCandidateOverlay?.dismiss()
         clearInlineAnnotation()
         touchKeyboardView?.cancelInteractions()
@@ -1023,6 +1120,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onDestroy() {
+        finishPhysicalKeyUpdate()
         deferredTouchShow = null
         touchCandidateOverlay?.dismiss()
         dismissTouchRegistrationModal()
@@ -1067,8 +1165,10 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         render()
     }
 
-    private fun render() {
-        updateTouchKeyboardVisibility()
+    private fun render() = render(shouldShowTouchCharacters())
+
+    private fun render(touch: Boolean) {
+        applyPresentationMode(touch)
         updateStatus()
         updateInlineAnnotation()
         updatePhysicalHostVisibility()
@@ -1406,6 +1506,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     private fun onCandidateTapped(target: CandidateTapTarget) {
+        finishPhysicalKeyUpdate()
         configurationRestart = null
         val current = session ?: return
         if (!current.active || current.failed || current.protectedInput ||
@@ -1469,6 +1570,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     private fun onTouchCommand(command: TouchKeyboardCommand) {
+        finishPhysicalKeyUpdate()
         configurationRestart = null
         if (command == TouchKeyboardCommand.SwitchIme) {
             showImePicker()
@@ -1480,6 +1582,17 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         }
         val current = session ?: return
         if (!current.active || current.failed) return
+        if (current.expiredPhysicalKeyAwaitingDictionary && current.deferKey {
+            if (session === current) onTouchCommand(command)
+            true
+        }) return
+        if (current.finishCompositionAfterExpiredPhysicalKey()) {
+            mapper.reset()
+            if (current.failed) {
+                render()
+                return
+            }
+        }
         when (command) {
             is TouchKeyboardCommand.Skk -> when (val action = command.action) {
                 is BasicSkkAction.Text -> current.handleTouchText(action.text)
@@ -1545,6 +1658,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private fun detailsLength(lines: List<String>): Int = lines.sumOf { it.length + 1 }
 
     companion object {
+        private const val IME_EVENT_TIMEOUT_MS = 2_500L
         private const val LEGACY_PHYSICAL_HIDE_TIMEOUT_MS = 1_000L
 
         internal fun isPassword(type: Int): Boolean {

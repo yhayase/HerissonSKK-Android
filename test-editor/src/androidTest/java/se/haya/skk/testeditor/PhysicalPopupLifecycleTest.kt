@@ -9,6 +9,7 @@ import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.WindowInsets
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import androidx.test.core.app.ActivityScenario
@@ -18,6 +19,8 @@ import androidx.test.uiautomator.UiDevice
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 
 /** 同じ実 EditText の回転で、登録スタックと入力本文を失わないことを確認します。 */
 @RunWith(AndroidJUnit4::class)
@@ -75,6 +78,48 @@ class PhysicalPopupLifecycleTest {
                 awaitPhysicalPopupHidden()
                 fullscreen.onActivity { it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
             }
+        }
+    }
+
+    @Test fun delayedSelectionKeepsPhysicalReadingAndActualCursorMoveEndsIt() {
+        ActivityScenario.launch(StableEditorActivity::class.java).use { scenario ->
+            lateinit var editor: EditText
+            val initialSnapshot = CompletableFuture<Unit>()
+            scenario.onActivity { activity ->
+                editor = activity.editor
+                activity.onEditorRequest = { request ->
+                    if (request == StableEditorActivity.EditorRequest.SNAPSHOT && editor.text.toString() == "みと") {
+                        initialSnapshot.complete(Unit)
+                    }
+                }
+            }
+            awaitEditorConnection(editor)
+            awaitEditorText(editor, "みと", 10_000) { type("Mito") }
+            initialSnapshot.get(10, TimeUnit.SECONDS)
+
+            // 実際の選択と本文は変えず、以前の範囲を Android の選択通知として送ります。
+            val receipt = CompletableFuture<StableEditorActivity.EditorRequest>()
+            scenario.onActivity { activity ->
+                activity.onEditorRequest = { receipt.complete(it) }
+                editor.context.getSystemService(InputMethodManager::class.java).updateSelection(editor, 0, 0, 0, 1)
+            }
+            assertEquals("次の物理キーより先に遅延通知を処理しました",
+                StableEditorActivity.EditorRequest.SNAPSHOT, receipt.get(10, TimeUnit.SECONDS))
+            awaitEditorText(editor, "みとろ", 10_000) { type("ro") }
+            scenario.onActivity {
+                assertEquals(0, BaseInputConnection.getComposingSpanStart(editor.text))
+                assertEquals(3, BaseInputConnection.getComposingSpanEnd(editor.text))
+            }
+
+            val finished = CompletableFuture<Unit>()
+            scenario.onActivity { activity ->
+                activity.onEditorRequest = { request ->
+                    if (request == StableEditorActivity.EditorRequest.FINISH_COMPOSITION) finished.complete(Unit)
+                }
+                editor.setSelection(0)
+            }
+            finished.get(10, TimeUnit.SECONDS)
+            awaitEditorText(editor, "あみとろ", 10_000) { type("a") }
         }
     }
 

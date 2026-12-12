@@ -7,12 +7,16 @@ class KeyPressLedger {
     private val presses = mutableMapOf<Key, Press>()
 
     fun down(device: Int, code: Int, time: Long, generation: Long, repeat: Int,
-             repeatable: Boolean, handle: () -> Boolean): Boolean {
+             repeatable: Boolean, expired: Boolean = false, handle: () -> Boolean): Boolean {
         val key = Key(device, code)
         val previous = presses[key]
         if (repeat > 0 && previous?.time == time) {
             if (previous.generation != generation) return true
-            if (previous.handled && previous.generation == generation && repeatable) handle()
+            if (previous.handled && repeatable) {
+                // この反復だけを入力先へ渡し、解放に使う最初の押下結果は保持します。
+                if (expired) return false
+                handle()
+            }
             return previous.handled
         }
         val handled = handle()

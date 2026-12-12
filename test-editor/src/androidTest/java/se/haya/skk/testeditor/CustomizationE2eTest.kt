@@ -622,20 +622,21 @@ class CustomizationE2eTest {
 
     /** 実キーボード同様に Shift/Alt の押下も入力先へ届け、ラッチした選択を検出します。 */
     private fun physicalMetaBoundary(code: Int, editor: EditText, expected: String, cursor: Int) {
-        val now = SystemClock.uptimeMillis()
-        instrumentation.sendKeySync(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, 0,
+        val shiftDownTime = SystemClock.uptimeMillis()
+        instrumentation.sendKeySync(KeyEvent(shiftDownTime, shiftDownTime, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, 0,
             KeyEvent.META_SHIFT_ON, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
-        instrumentation.sendKeySync(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ALT_LEFT, 0,
+        val altDownTime = SystemClock.uptimeMillis()
+        instrumentation.sendKeySync(KeyEvent(altDownTime, altDownTime, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ALT_LEFT, 0,
             KeyEvent.META_SHIFT_ON or KeyEvent.META_ALT_ON, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
         try {
             key(code, KeyEvent.META_ALT_ON or KeyEvent.META_SHIFT_ON)
             // 修飾キーを離す前に、移動完了と選択がないことを確認します。
             awaitEditorState(editor, expected, cursor)
         } finally {
-            instrumentation.sendKeySync(KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP,
+            instrumentation.sendKeySync(KeyEvent(altDownTime, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP,
                 KeyEvent.KEYCODE_ALT_LEFT, 0, KeyEvent.META_SHIFT_ON, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
                 InputDevice.SOURCE_KEYBOARD))
-            instrumentation.sendKeySync(KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP,
+            instrumentation.sendKeySync(KeyEvent(shiftDownTime, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP,
                 KeyEvent.KEYCODE_SHIFT_LEFT, 0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
         }
     }

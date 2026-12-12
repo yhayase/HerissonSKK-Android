@@ -3,7 +3,6 @@ package se.haya.skk.testeditor
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Rect
 import android.os.SystemClock
-import android.view.KeyCharacterMap
 import android.widget.ScrollView
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -175,16 +174,14 @@ class TouchInputTest {
                         }
                         // 入力方式と独立した同じ読みを送り、候補UIの配列差だけを比較します。
                         fun reading() {
-                            KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents("Ni".toCharArray())!!
-                                .forEach(instrumentation::sendKeySync)
+                            instrumentation.sendStringSync("Ni")
                             awaitText(editor, "に")
                             awaitNode("日本", exact = false)
                             stableGeometry()
                             candidatesAdjacent()
                         }
                         reading()
-                        KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents("honn".toCharArray())!!
-                            .forEach(instrumentation::sendKeySync)
+                        instrumentation.sendStringSync("honn")
                         awaitText(editor, "にほん")
                         stableGeometry()
                         candidatesAdjacent()
@@ -193,10 +190,10 @@ class TouchInputTest {
                         stableGeometry()
                         candidatesAdjacent()
                         val now = SystemClock.uptimeMillis()
-                        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-                            instrumentation.sendKeySync(KeyEvent(now, now, action, KeyEvent.KEYCODE_G, 0,
-                                KeyEvent.META_CTRL_ON))
-                        }
+                        instrumentation.sendKeySync(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_G,
+                            0, KeyEvent.META_CTRL_ON))
+                        instrumentation.sendKeySync(KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP,
+                            KeyEvent.KEYCODE_G, 0, KeyEvent.META_CTRL_ON))
                         awaitText(editor, "にほん")
                         stableGeometry()
                         candidatesAdjacent()

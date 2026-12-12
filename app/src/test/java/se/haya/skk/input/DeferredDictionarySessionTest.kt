@@ -1,9 +1,12 @@
 package se.haya.skk.input
 
 import android.text.Selection
+import android.text.method.TextKeyListener
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.ExtractedText
+import android.view.inputmethod.ExtractedTextRequest
 import java.util.concurrent.Executor
 import se.haya.skk.core.*
 import se.haya.skk.core.dictionary.DeferredDictionaryReadException
@@ -22,7 +25,10 @@ class DeferredDictionarySessionTest {
         override fun execute(command: Runnable) { tasks.addLast(command) }
         fun run() { while (tasks.isNotEmpty()) tasks.removeFirst().run() }
     }
-    private class Connection : BaseInputConnection(View(RuntimeEnvironment.getApplication()), true) {
+    private class Connection(private val reportsSnapshot: Boolean) :
+        BaseInputConnection(View(RuntimeEnvironment.getApplication()), true) {
+        var refuseFinish = false
+        override fun finishComposingText() = !refuseFinish && super.finishComposingText()
         var commits = 0
         val keys = mutableListOf<KeyEvent>()
         init { Selection.setSelection(editable, 0) }
@@ -31,16 +37,30 @@ class DeferredDictionarySessionTest {
             return super.commitText(text, newCursorPosition)
         }
         override fun sendKeyEvent(event: KeyEvent): Boolean { keys += event; return true }
+        override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText? {
+            if (!reportsSnapshot) return super.getExtractedText(request, flags)
+            return ExtractedText().apply {
+                text = editable.toString()
+                selectionStart = Selection.getSelectionStart(editable)
+                selectionEnd = Selection.getSelectionEnd(editable)
+                partialStartOffset = -1
+            }
+        }
     }
-    private class Fixture(candidateMenu: Boolean = false, candidateCount: Int = 2) {
+    private class Fixture(candidateMenu: Boolean = false, candidateCount: Int = 2, reportsSnapshot: Boolean = false) {
         val worker = Tasks()
         val callbacks = Tasks()
-        val connection = Connection()
+        val connection = Connection(reportsSnapshot)
+        var failLoad = false
         var loads = 0
         var ready = false
         val session = EditorSession(7, connection, false, true, 0, 0,
             dictionary = BasicSkkDictionary {
-                if (!ready) throw DeferredDictionaryReadException { loads++; ready = true }
+                if (!ready) throw DeferredDictionaryReadException {
+                    loads++
+                    check(!failLoad)
+                    ready = true
+                }
                 listOf(DictionaryCandidate("日本"), DictionaryCandidate("二本")) +
                     (3..candidateCount).map { DictionaryCandidate("候補$it") }
             }, candidateDisplayConfig = CandidateDisplayConfig(inlineCandidateCount = if (candidateMenu) 0 else 2),
@@ -161,12 +181,105 @@ class DeferredDictionarySessionTest {
         assertEquals(listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP), f.connection.keys.map { it.action })
     }
 
-    private fun serviceKey(session: EditorSession, code: Int, service: se.haya.skk.SkkInputMethodService): Boolean {
+    @Test fun `期限超過後も辞書待ちで受け付けたキーを順に適用する`() {
+        val f = Fixture(reportsSnapshot = true)
+        val service = service()
+        f.cold()
+        f.session.handle(BasicSkkAction.ConvertNext)
+        f.session.handle(BasicSkkAction.Enter)
+        f.session.handle(BasicSkkAction.Text("m"))
+        f.session.noteExpiredPhysicalKey()
+        assertTrue(serviceKey(f.session, KeyEvent.KEYCODE_A, service))
+
+        f.complete()
+
+        assertEquals("二本mあ", f.connection.editable.toString())
+        assertEquals(2, f.connection.commits)
+        assertFalse(f.session.dictionaryReadPending)
+    }
+
+    @Test fun `遅れた削除を入力先が処理した後は辞書結果で本文を置換しない`() {
+        val f = Fixture(reportsSnapshot = true)
+        f.cold()
+        f.session.handle(BasicSkkAction.Enter)
+        val text = nativeDelete(f)
+
+        f.complete()
+
+        assertEquals("にほ", text.toString())
+        assertEquals(-1, BaseInputConnection.getComposingSpanStart(text))
+        assertEquals(2 to 2, f.session.expectedCursorSelection)
+        assertEquals(0, f.connection.commits)
+        assertNull(f.session.view.candidate)
+    }
+
+    private fun nativeDelete(f: Fixture): android.text.Editable {
+        f.session.noteExpiredPhysicalKey()
+        val text = requireNotNull(f.connection.editable)
+        val delete = KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL)
+        assertTrue(TextKeyListener.getInstance().onKeyDown(View(RuntimeEnvironment.getApplication()), text,
+            delete.keyCode, delete))
+        assertEquals("にほ", text.toString())
+        return text
+    }
+
+    @Test fun `検索失敗後の入力は入力先の削除後の位置に続く`() {
+        val f = Fixture(reportsSnapshot = true)
+        f.cold()
+        val text = nativeDelete(f)
+        f.failLoad = true
+        f.complete()
+        assertEquals("辞書の検索に失敗しました。入力をやり直してください", f.session.notice)
+        assertTrue(serviceKey(f.session, KeyEvent.KEYCODE_A, service()))
+        assertEquals("にほあ", text.toString())
+    }
+
+    @Test fun `検索中の即時取消は入力先が削除した本文を保持する`() {
+        for ((key, meta) in listOf(KeyEvent.KEYCODE_ESCAPE to 0, KeyEvent.KEYCODE_G to KeyEvent.META_CTRL_ON)) {
+            val f = Fixture(reportsSnapshot = true)
+            val service = service()
+            f.cold()
+            val text = nativeDelete(f)
+            assertTrue(serviceKey(f.session, key, service, meta))
+            assertFalse(f.session.dictionaryReadPending)
+            f.complete()
+            assertEquals("にほ", text.toString())
+            assertTrue(serviceKey(f.session, KeyEvent.KEYCODE_A, service))
+            assertEquals("にほあ", text.toString())
+        }
+    }
+
+    @Test fun `入力先が合成終了を拒否した後は残った範囲に書き込まない`() {
+        val f = Fixture(reportsSnapshot = true)
+        f.cold()
+        val text = nativeDelete(f)
+        f.connection.refuseFinish = true
+        f.complete()
+        assertTrue(f.session.failed)
+        assertEquals(0, BaseInputConnection.getComposingSpanStart(text))
+        assertFalse(f.session.handle(BasicSkkAction.Text("a")))
+        assertEquals("にほ", text.toString())
+    }
+
+    @Test fun `入力先が変わると辞書待ちの期限超過処理も破棄する`() {
+        val f = Fixture()
+        f.cold()
+        f.session.noteExpiredPhysicalKey()
+        f.session.close()
+        val text = f.connection.editable.toString()
+
+        f.complete()
+
+        assertFalse(f.session.finishCompositionAfterExpiredPhysicalKey())
+        assertEquals(text, f.connection.editable.toString())
+    }
+
+    private fun serviceKey(session: EditorSession, code: Int, service: se.haya.skk.SkkInputMethodService, meta: Int = 0): Boolean {
         val method = service.javaClass.getDeclaredMethod("handleConfiguredKey", EditorSession::class.java,
-            KeyEvent::class.java, Boolean::class.javaPrimitiveType)
+            KeyEvent::class.java, Boolean::class.javaPrimitiveType, Function1::class.java)
         method.isAccessible = true
-        return method.invoke(service, session, KeyEvent(1, 1, KeyEvent.ACTION_DOWN, code, 0, 0,
-            android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0), false) as Boolean
+        return method.invoke(service, session, KeyEvent(1, 1, KeyEvent.ACTION_DOWN, code, 0, meta,
+            android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0), false, null) as Boolean
     }
 
     private fun service(): se.haya.skk.SkkInputMethodService {
