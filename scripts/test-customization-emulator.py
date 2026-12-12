@@ -81,9 +81,9 @@ def main():
     root = Path(__file__).resolve().parents[1]
     succeeded = load_completion_parser(root)
 
-    def adb(*arguments):
+    def adb(*arguments, timeout=300):
         return subprocess.run(["adb", "-s", args.serial, *arguments], check=True, text=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300).stdout
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout).stdout
 
     def adb_bytes(*arguments, input_bytes=None, check=True, timeout=300):
         result = subprocess.run(["adb", "-s", args.serial, *arguments], input=input_bytes,

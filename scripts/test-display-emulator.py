@@ -11,7 +11,7 @@ import sys
 import time
 
 from emulator_instrumentation import TIMEOUT_EXIT_CODE
-from emulator_state import wait_for_state
+from emulator_state import time_left, wait_for_state
 
 
 def parse_size(value):
@@ -48,26 +48,23 @@ def restore_display(adb, previous_size, previous_font):
         except BaseException as error:
             failures.append(str(error))
     try:
-        wait_for_state("画面サイズの復元", previous_size, lambda: parse_size(adb("wm", "size"))[1],
+        wait_for_state("画面サイズの復元", previous_size, lambda end: parse_size(adb("wm", "size", timeout=time_left(end)))[1],
                        lambda size: size == previous_size, timeout=3)
     except (RuntimeError, subprocess.SubprocessError) as error:
         failures.append(str(error))
     try:
         matched = 0
-        for attempt in range(20):
-            observed = adb("settings", "get", "system", "font_scale")
-            if observed == previous_font:
-                matched += 1
-                if matched == 3:
-                    break
-            else:
-                matched = 0
-                if previous_font == "null" and observed == "1.0":
-                    # 構成変更の完了時に API 26 が既定値を再登録する場合があります。
-                    adb("settings", "delete", "system", "font_scale")
-            time.sleep(.1)
-        if matched != 3:
-            failures.append(f"文字倍率の復元が一致しません（期待={previous_font}、最終観測={observed}、連続一致={matched}）")
+        def font_state(deadline):
+            nonlocal matched
+            observed = adb("settings", "get", "system", "font_scale", timeout=time_left(deadline))
+            matched = matched + 1 if observed == previous_font else 0
+            if previous_font == "null" and observed == "1.0":
+                # 構成変更の完了時に API 26 が既定値を再登録する場合があります。
+                adb("settings", "delete", "system", "font_scale", timeout=time_left(deadline))
+            return observed, matched
+
+        wait_for_state("文字倍率の復元", (previous_font, 3), font_state,
+                       lambda state: state == (previous_font, 3), timeout=3)
     except BaseException as error:
         failures.append(str(error))
     return failures
@@ -83,9 +80,9 @@ def main():
         parser.error("専用エミュレーターを指定してください")
     root = Path(__file__).resolve().parents[1]
 
-    def adb(*arguments):
+    def adb(*arguments, timeout=30):
         result = subprocess.run(["adb", "-s", args.serial, "shell", *arguments],
-                                text=True, capture_output=True, timeout=30)
+                                text=True, capture_output=True, timeout=timeout)
         if result.returncode:
             raise RuntimeError(f"ADB 操作が失敗しました: {arguments}: {result.stdout} {result.stderr}")
         return result.stdout.strip()
@@ -113,8 +110,12 @@ def main():
         touched = True
         adb("wm", "size", target_size)
         adb("settings", "put", "system", "font_scale", args.font_scale)
-        wait_for_state("狭幅・大文字の試験設定", (target_size, args.font_scale),
-                       lambda: (parse_size(adb("wm", "size"))[1], adb("settings", "get", "system", "font_scale")),
+        def display_state(deadline):
+            physical_size, override = parse_size(adb("wm", "size", timeout=time_left(deadline)))
+            font = adb("settings", "get", "system", "font_scale", timeout=time_left(deadline))
+            return override or physical_size, font
+
+        wait_for_state("狭幅・大文字の試験設定", ((width, height), args.font_scale), display_state,
                        lambda state: state[0] == (width, height) and state[1] != "null" and
                        float(state[1]) == float(args.font_scale))
         # どちらの試験も狭幅・大文字のまま実行し、生ログと失敗時の画面を別に残します。

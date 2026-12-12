@@ -20,10 +20,10 @@ def main():
         parser.error("実機の入力設定を変更しないため、専用エミュレーターを指定してください")
     root = Path(__file__).resolve().parents[1]
 
-    def adb(*arguments):
+    def adb(*arguments, timeout=180):
         return subprocess.run(["adb", "-s", args.serial, *arguments], check=True,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=180).stdout
+                              timeout=timeout).stdout
 
     ime = "se.haya.skk/.SkkInputMethodService"
     previous = adb("shell", "settings", "get", "secure", "default_input_method").strip()

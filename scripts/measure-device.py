@@ -37,10 +37,10 @@ def main():
     report_dir = root / "test-editor/build/reports/performance" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     report_dir.mkdir(parents=True, exist_ok=True)
 
-    def adb(*arguments):
+    def adb(*arguments, timeout=600):
         return subprocess.run([args.adb, "-s", args.serial, *arguments], check=True,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=600).stdout
+                              timeout=timeout).stdout
 
     package = "se.haya.skk.benchmark"
     ime = package + "/se.haya.skk.SkkInputMethodService"

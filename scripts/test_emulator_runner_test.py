@@ -32,16 +32,16 @@ class SafImeSetupTest(unittest.TestCase):
                           call.args[2] in ("enable", "set")],
                          [mock.call("shell", "ime", "enable", ime), mock.call("shell", "ime", "set", ime)])
         self.assertEqual(adb.call_args_list[-2:], [
-            mock.call("shell", "settings", "get", "secure", "default_input_method"),
-            mock.call("shell", "ime", "list", "-s"),
+            mock.call("shell", "settings", "get", "secure", "default_input_method", timeout=mock.ANY),
+            mock.call("shell", "ime", "list", "-s", timeout=mock.ANY),
         ])
 
     def test_missing_registration_reports_last_observation_and_does_not_select(self):
         adb = mock.Mock(return_value="other-ime")
-        with mock.patch.object(emulator_state.time, "monotonic", side_effect=[0, 16, 16]):
+        with mock.patch.object(emulator_state.time, "monotonic", side_effect=[0, 0, 16, 16]):
             with self.assertRaisesRegex(RuntimeError, "IME の登録.*期待=target.*other-ime"):
                 saf_runner.select_test_ime(adb, "target")
-        adb.assert_called_once_with("shell", "ime", "list", "-a", "-s")
+        adb.assert_called_once_with("shell", "ime", "list", "-a", "-s", timeout=15)
 
     def test_registration_failure_restores_original_settings_before_exit(self):
         ime = "se.haya.skk/.SkkInputMethodService"

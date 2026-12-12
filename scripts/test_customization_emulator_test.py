@@ -297,7 +297,7 @@ class CustomizationRunnerTest(unittest.TestCase):
         enabled = {RUNNER.IME, "com.example/.FallbackIme"}
         calls = []
 
-        def adb(*arguments):
+        def adb(*arguments, **_):
             nonlocal selected
             calls.append(arguments)
             if arguments[1:4] == ("settings", "get", "secure"):
