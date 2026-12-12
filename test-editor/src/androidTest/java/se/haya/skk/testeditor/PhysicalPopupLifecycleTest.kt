@@ -13,6 +13,7 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
 import java.util.concurrent.TimeoutException
 import android.widget.EditText
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -70,10 +71,15 @@ class PhysicalPopupLifecycleTest {
     }
 
     @Test fun physicalPopupDoesNotRemainOnHomeOrFullscreenNonEditor() {
-        withPhysicalRegistration { _, editor ->
+        withPhysicalRegistration { scenario, editor ->
             assertTrue("Home を配送できません", device.pressHome())
             expectEditorState(editor, UI_TIMEOUT_MS, "Home", "入力先の窓フォーカスが外れる") {
                 !editor.hasWindowFocus()
+            }
+            // 窓フォーカスが外れた後、入力先が停止してからポップアップを観測します。
+            device.awaitUiStep(UI_TIMEOUT_MS, "Home への切替", "入力先が停止または破棄される",
+                observe = { scenario.state }) {
+                it == Lifecycle.State.CREATED || it == Lifecycle.State.DESTROYED
             }
             awaitPhysicalPopupHidden()
         }
