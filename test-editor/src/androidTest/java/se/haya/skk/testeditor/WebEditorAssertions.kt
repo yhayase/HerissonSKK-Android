@@ -50,7 +50,7 @@ object WebEditorAssertions {
     ) {
         private var htmlAfterNewline = ""
 
-        fun awaitPage() = awaitHost("WebView のローカルページを読み込めません") { activity, ready ->
+        fun awaitPage() = awaitHost("WebView の初期化", "ローカルページの読込完了") { activity, ready ->
             if (activity.pageLoaded) ready()
         }
 
@@ -83,7 +83,7 @@ object WebEditorAssertions {
                 down.recycle()
                 up.recycle()
             }
-            awaitHost("WebView の入力欄が IME に接続されません: $field") { activity, ready ->
+            awaitHost("WebView の入力接続: $field", "フォーカスされた WebView が IME に接続") { activity, ready ->
                 if (activity.webView.hasFocus() &&
                     activity.getSystemService(InputMethodManager::class.java).isActive(activity.webView)) ready()
             }
@@ -97,15 +97,19 @@ object WebEditorAssertions {
                 })
             }
             // 選択を反映した描画が Chromium に届いてから、新しい入力接続を一度だけ作成します。
+            val drawStarted = SystemClock.elapsedRealtime()
             val drawn = CountDownLatch(1)
             scenario.onActivity { activity ->
                 activity.webView.postVisualStateCallback(0, object : WebView.VisualStateCallback() {
                     override fun onComplete(requestId: Long) { drawn.countDown() }
                 })
             }
-            check(drawn.await(8, TimeUnit.SECONDS)) { "WebView の選択描画が完了しません: $field" }
+            check(drawn.await(HOST_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                stepTimeout("WebView の選択描画: $field", "選択 $cursor の次の描画", "描画コールバックなし",
+                    drawStarted, HOST_TIMEOUT_MS)
+            }
             var previousConnection = Int.MAX_VALUE
-            awaitHost("WebView の新しい入力接続が準備されません: $field", {
+            awaitHost("WebView の入力接続の再作成: $field", "新しい接続で IME が座標監視を開始", {
                 scenario.onActivity { activity ->
                     previousConnection = activity.connectionSerial
                     activity.getSystemService(InputMethodManager::class.java).restartInput(activity.webView)
@@ -172,37 +176,89 @@ object WebEditorAssertions {
                 submits:window.submits,clicks:window.skkClicks,last:window.skkLastClick})})()"""
 
         private fun js(script: String): String {
+            val started = SystemClock.elapsedRealtime()
             val latch = CountDownLatch(1)
             var result: String? = null
             scenario.onActivity { activity ->
                 activity.webView.evaluateJavascript(script) { value -> result = value; latch.countDown() }
             }
-            assertTrue("WebView の JavaScript が応答しません", latch.await(5, TimeUnit.SECONDS))
+            check(latch.await(JS_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                stepTimeout("WebView の JavaScript", "実行結果", "コールバックなし", started, JS_TIMEOUT_MS)
+            }
             return JSONTokener(checkNotNull(result)).nextValue().toString()
         }
 
         private fun awaitDom(field: String, message: String, action: () -> Unit, matches: (JSONObject) -> Boolean) {
-            awaitHost("$message ($field)", action, detail = { snapshot(field).toString() }) { activity, ready ->
-                activity.webView.evaluateJavascript(snapshotScript(field)) { value ->
-                    val decoded = JSONTokener(value).nextValue()
-                    if (decoded is String && matches(JSONObject(decoded))) ready()
+            val last = java.util.concurrent.atomic.AtomicReference("DOM の応答なし")
+            var reading = false
+            awaitHost(message, "$field の本文・選択・フォーカス", action, detail = last::get) { activity, ready ->
+                if (!reading) {
+                    reading = true
+                    activity.webView.evaluateJavascript(snapshotScript(field)) { value ->
+                        reading = false
+                        val decoded = JSONTokener(value).nextValue()
+                        last.set(decoded.toString())
+                        if (decoded is String && matches(JSONObject(decoded))) ready()
+                    }
                 }
             }
         }
 
-        private fun awaitHost(message: String, action: () -> Unit = {}, detail: () -> String = { "" },
-            inspect: (WebInputTestActivity, () -> Unit) -> Unit) {
+        private fun awaitHost(
+            step: String,
+            expected: String,
+            action: () -> Unit = {},
+            detail: () -> String = { "" },
+            inspect: (WebInputTestActivity, () -> Unit) -> Unit,
+        ) {
+            val started = SystemClock.elapsedRealtime()
             val reached = CountDownLatch(1)
+            var probe: Runnable? = null
+            var actionFinished = false
             try {
                 scenario.onActivity { activity ->
-                    activity.onHostChanged = { inspect(activity, reached::countDown) }
+                    val check = object : Runnable {
+                        override fun run() {
+                            if (actionFinished && reached.count != 0L) {
+                                inspect(activity, reached::countDown)
+                                // IME の有効化は、DOM や接続のイベントを伴わない場合があります。
+                                activity.webView.postDelayed(this, 100)
+                            }
+                        }
+                    }
+                    probe = check
+                    activity.onHostChanged = {
+                        activity.webView.removeCallbacks(check)
+                        activity.webView.post(check)
+                    }
                 }
                 action()
-                scenario.onActivity { it.onHostChanged?.invoke() }
-                check(reached.await(8, TimeUnit.SECONDS)) { "$message ${detail()}" }
+                scenario.onActivity { activity ->
+                    val check = requireNotNull(probe)
+                    actionFinished = true
+                    activity.webView.removeCallbacks(check)
+                    check.run()
+                }
+                if (!reached.await(HOST_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                    var host = ""
+                    scenario.onActivity { activity ->
+                        val manager = activity.getSystemService(InputMethodManager::class.java)
+                        host = "ページ読込=${activity.pageLoaded}、フォーカス=${activity.webView.hasFocus()}、" +
+                            "入力有効=${manager.isActive(activity.webView)}、接続=${activity.connectionSerial}、" +
+                            "座標監視=${activity.monitoredConnectionSerial}、接続時の選択=" +
+                            "${activity.connectionSelectionStart}:${activity.connectionSelectionEnd}"
+                    }
+                    throw AssertionError(stepTimeout(step, expected, "$host ${detail()}", started, HOST_TIMEOUT_MS))
+                }
             } finally {
-                scenario.onActivity { it.onHostChanged = null }
+                scenario.onActivity { activity ->
+                    activity.onHostChanged = null
+                    probe?.let(activity.webView::removeCallbacks)
+                }
             }
         }
     }
+
+    private const val HOST_TIMEOUT_MS = 8_000L
+    private const val JS_TIMEOUT_MS = 5_000L
 }

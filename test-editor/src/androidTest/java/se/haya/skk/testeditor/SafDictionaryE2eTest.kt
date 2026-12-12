@@ -18,7 +18,6 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.Switch
-import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -47,13 +46,14 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class SafDictionaryE2eTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
-    private val device = UiDevice.getInstance(instrumentation)
-    private val automation: UiAutomation = instrumentation.uiAutomation.apply {
+    private val automation: UiAutomation = instrumentation.awaitUiAutomation().apply {
         serviceInfo = serviceInfo.apply {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         }
     }
+
+    private val device = UiDevice.getInstance(instrumentation)
 
     @Test fun replacePersonalThroughSafPublishesToImeAndExportsThenRestoresBackup() =
         withDictionaryRecovery(enableDynamicCompletion = true) { files ->
@@ -73,15 +73,15 @@ class SafDictionaryE2eTest {
             applyDictionaryChanges()
 
             withPhysicalEditor { editor ->
-                type("Ni")
+                awaitComposingText(editor, "", "に") { type("Ni") }
                 awaitTextVisible("補完候補: に【ほん】")
-                key(KeyEvent.KEYCODE_DPAD_RIGHT)
-                key(KeyEvent.KEYCODE_SPACE)
+                awaitComposingText(editor, "", "にほん") { key(KeyEvent.KEYCODE_DPAD_RIGHT) }
+                awaitComposingText(editor, "", "日本") { key(KeyEvent.KEYCODE_SPACE) }
                 awaitCommittedText(editor, "日本") { confirmCandidate() }
-                awaitText(editor, "日本$personalCandidate") { type("/$personalReading ") }
+                convertAbbreviation(editor, "日本", personalReading, personalCandidate) { type("/$personalReading") }
                 awaitCommittedText(editor, "日本$personalCandidate") { confirmCandidate() }
-                awaitText(editor, "日本$personalCandidate${files.systemCandidate}") {
-                    type("/${files.systemReading} ")
+                convertAbbreviation(editor, "日本$personalCandidate", files.systemReading, files.systemCandidate) {
+                    type("/${files.systemReading}")
                 }
                 awaitCommittedText(editor, "日本$personalCandidate${files.systemCandidate}") { confirmCandidate() }
             }
@@ -99,34 +99,45 @@ class SafDictionaryE2eTest {
 
             withPhysicalEditor(suppressLearning = false) { editor ->
                 // 一般辞書と衝突しない英字見出しから単語登録へ進みます。
-                type("/$registrationReading ")
-                awaitTextVisible("単語登録")
+                awaitComposingText(editor, "", registrationReading) { type("/$registrationReading") }
+                key(KeyEvent.KEYCODE_SPACE)
+                awaitImeLabel("registration_title", "単語登録：$registrationReading")
                 type("tango")
+                awaitImeLabel("registration_editor", "たんご")
                 awaitCommittedText(editor, "たんご") { key(KeyEvent.KEYCODE_ENTER) }
+                awaitTextNotVisible("単語登録：$registrationReading")
             }
 
             val prompt = "削除確認: ${files.systemReading} → ${files.systemCandidate}"
             withPhysicalEditor(suppressLearning = false) { editor ->
-                awaitText(editor, files.systemCandidate) { type("/${files.systemReading} ") }
+                convertAbbreviation(editor, "", files.systemReading, files.systemCandidate) {
+                    type("/${files.systemReading}")
+                }
 
                 key(KeyEvent.KEYCODE_X, KeyEvent.META_SHIFT_ON)
                 awaitTextVisible(prompt)
-                awaitText(editor, files.systemCandidate) { type("n") }
+                type("n")
                 awaitTextNotVisible(prompt)
+                awaitComposingText(editor, "", files.systemCandidate)
 
                 key(KeyEvent.KEYCODE_X, KeyEvent.META_SHIFT_ON)
                 awaitTextVisible(prompt)
                 // y の後続確認に失敗しても、復元時に対象の非表示指定を探します。
                 files.suppressionMayExist = true
-                awaitText(editor, files.systemReading) { type("y") }
-                awaitTextNotVisible("単語登録")
+                awaitComposingText(editor, "", files.systemReading) { type("y") }
+                awaitTextNotVisible(prompt)
+                check(!device.hasObject(By.pkg(SKK_PACKAGE).textContains("単語登録"))) {
+                    "削除後に単語登録が開きました: ${files.systemReading}\n${settingsWindowSummary()}"
+                }
             }
 
             openDictionarySettings()
             restoreSuppression(files)
 
             withPhysicalEditor { editor ->
-                awaitText(editor, files.systemCandidate) { type("/${files.systemReading} ") }
+                convertAbbreviation(editor, "", files.systemReading, files.systemCandidate) {
+                    type("/${files.systemReading}")
+                }
                 awaitCommittedText(editor, files.systemCandidate) { confirmCandidate() }
             }
 
@@ -295,7 +306,7 @@ class SafDictionaryE2eTest {
     }
 
     @Test fun touchCandidatesFillTheViewportAndPagePastTheFirstPredictionBatch() =
-        withTouchKeysThroughSettings(instrumentation, ::checkTouchCandidatePages)
+        withTouchKeysThroughSettings(instrumentation, block = ::checkTouchCandidatePages)
 
     private fun checkTouchCandidatePages() {
         val path = "$DOWNLOADS/skk-saf-e2e-${UUID.randomUUID()}-pages.utf8.txt"
@@ -326,7 +337,7 @@ class SafDictionaryE2eTest {
             }
 
             withTouchEditor { editor ->
-                awaitText(editor, "ぬめそ") { type("Numeso") }
+                awaitComposingText(editor, "", "ぬめそ") { type("Numeso") }
                 tapConversionSpace()
                 // より長い読みを含む予測を終え、完全一致候補だけになってから選びます。
                 awaitNode("完全一致候補の末尾へ切り替わりません") { root ->
@@ -339,13 +350,13 @@ class SafDictionaryE2eTest {
             }
 
             withTouchEditor { editor ->
-                awaitText(editor, "ぬめ") { type("Nume") }
+                awaitComposingText(editor, "", "ぬめ") { type("Nume") }
                 firstShortPage()
                 awaitCommittedText(editor, short[7]) { tapTouchCandidate(short[7]) }
             }
 
             withTouchEditor { editor ->
-                awaitText(editor, "ぬめ") { type("Nume") }
+                awaitComposingText(editor, "", "ぬめ") { type("Nume") }
                 val first = firstShortPage()
                 tapImeNode(awaitTouchControl("次の候補ページ"))
                 val next = awaitTouchCandidatePage(short, short[first.size])
@@ -356,7 +367,7 @@ class SafDictionaryE2eTest {
             }
 
             withTouchEditor { editor ->
-                awaitText(editor, "らめそ") { type("Rameso") }
+                awaitComposingText(editor, "", "らめそ") { type("Rameso") }
                 tapConversionSpace()
                 assertEquals(long.take(2), awaitTouchCandidatePage(long, long.first()))
                 tapConversionSpace()
@@ -381,7 +392,7 @@ class SafDictionaryE2eTest {
             .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
         ActivityScenario.launch<InputTestActivity>(intent).use { scenario ->
             val editor = scenario.editorStartingWith("送信")
-            awaitIme(editor, physical = false) { scenario.onActivity { editor.requestFocus() } }
+            awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
             scenario.onActivity {
                 editor.context.getSystemService(InputMethodManager::class.java)
                     .showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
@@ -392,22 +403,29 @@ class SafDictionaryE2eTest {
     }
 
     private fun awaitTouchCandidatePage(words: List<String>, head: String): List<String> {
-        val container = device.wait(
-            Until.findObject(By.res(SKK_PACKAGE, "candidate_status_container").hasDescendant(By.desc(head))),
-            UI_TIMEOUT_MS,
-        ) ?: throw AssertionError("候補ページに $head が現れません\n${settingsWindowSummary()}")
+        val containerSelector = By.res(SKK_PACKAGE, "candidate_status_container").hasDescendant(By.desc(head))
+        val container = device.wait(Until.findObject(containerSelector), UI_TIMEOUT_MS)
+            ?: throw AssertionError("候補ページに $head が現れません\n${settingsWindowSummary()}")
         val stable = container.waitForStable(UI_TIMEOUT_MS, requireStableScreenshot = false)
-        check(!stable.isTimeout) { "候補ページの配置が安定しません\n${settingsWindowSummary()}" }
-        val viewport = Rect().also(stable.node::getBoundsInScreen)
-        val tiles = descendants(stable.node).mapNotNull { node ->
-            val word = node.contentDescription?.toString()
-            if (word !in words || !node.isVisibleToUser || !node.isClickable) return@mapNotNull null
-            val bounds = Rect().also(node::getBoundsInScreen)
-            if (bounds.isEmpty || !viewport.contains(bounds)) null else checkNotNull(word) to bounds
+        check(!stable.isTimeout) { "候補ページの配置が安定しません: $head\n${settingsWindowSummary()}" }
+        var page = emptyList<String>()
+        val started = SystemClock.elapsedRealtime()
+        val reached = device.waitForUiState(UI_TIMEOUT_MS) {
+            val candidateView = automation.windows.asSequence().mapNotNull { it.root }
+                .firstNotNullOfOrNull(::touchCandidateContainer)
+            val viewport = Rect().also { candidateView?.getBoundsInScreen(it) }
+            val tiles = descendants(candidateView).mapNotNull { node ->
+                val word = node.contentDescription?.toString()
+                if (word == null || word !in words || !node.isVisibleToUser || !node.isClickable) return@mapNotNull null
+                val bounds = Rect().also(node::getBoundsInScreen)
+                if (bounds.isEmpty || !viewport.contains(bounds)) null else word to bounds
+            }
+            // 2段表示は列の上から下へ順位順に並びます。
+            page = tiles.sortedWith(compareBy({ it.second.left }, { it.second.top })).map { it.first }
+            page.firstOrNull() == head
         }
-        // 2段表示は列の上から下へ順位順に並びます。
-        val page = tiles.sortedWith(compareBy({ it.second.left }, { it.second.top })).map { it.first }
-        assertEquals("候補ページの先頭: $page", head, page.firstOrNull())
+        if (!reached) throw AssertionError(stepTimeout("候補ページ送り", "可視の先頭候補「$head」",
+            page.toString(), started, UI_TIMEOUT_MS) + "\n" + settingsWindowSummary())
         return page
     }
 
@@ -518,18 +536,15 @@ class SafDictionaryE2eTest {
         val save = awaitDocumentsNode("DocumentsUI の保存ボタンがありません: $fileName") { root ->
             root.findAccessibilityNodeInfosByViewId("android:id/button1").firstOrNull { it.isEnabled && it.isClickable }
         }
-        try {
-            automation.executeAndWaitForEvent({
-                check(save.performAction(AccessibilityNodeInfo.ACTION_CLICK)) { "ファイルを保存できません: $fileName" }
-            }, { event ->
-                event.packageName?.toString() == SKK_PACKAGE &&
-                    automation.windows.none { isDocumentsUi(it.root) } &&
-                    automation.rootInActiveWindow?.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/settings_status")
-                        ?.any { it.isVisibleToUser && it.text?.startsWith("個人辞書を書き出しました。") == true } == true
-            }, UI_TIMEOUT_MS).recycle()
-        } catch (timeout: java.util.concurrent.TimeoutException) {
-            throw AssertionError("SAF 書き出し完了を確認できません: $fileName\n${settingsWindowSummary()}", timeout)
+        assertTrue("ファイルを保存できません: $fileName", save.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+        awaitSettingsState("SAF 書き出し: $fileName", "辞書管理に戻り、書き出し完了を表示") {
+            val root = foregroundAppRoot()
+            val status = root?.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/settings_status").orEmpty()
+            hasSettingsTitle(root, "辞書の管理") && status.any {
+                it.isVisibleToUser && it.text?.startsWith("個人辞書を書き出しました。") == true
+            }
         }
+        check(fileExists("$DOWNLOADS/$fileName")) { "書き出したファイルがありません: $fileName" }
     }
 
     private fun replacePersonal(fileName: String) {
@@ -562,24 +577,27 @@ class SafDictionaryE2eTest {
         }
     }
 
-    // https://github.com/yhayase/HerissonSKK-Android/issues/19
-    // https://github.com/yhayase/HerissonSKK-Android/pull/20
+    // 保存後の通知とアクセシビリティの窓一覧は、異なる順序で更新される場合があります。
     private fun awaitMainSettingsAfterAction(stage: String, action: () -> Unit) {
-        try {
-            automation.executeAndWaitForEvent({ action() }, { event ->
-                event.packageName?.toString() == SKK_PACKAGE && mainSettingsVisible()
-            }, UI_TIMEOUT_MS).recycle()
-        } catch (timeout: java.util.concurrent.TimeoutException) {
-            throw AssertionError("${stage}後に設定画面へ戻りません\n${settingsWindowSummary()}", timeout)
+        action()
+        awaitSettingsState(stage, "前面の設定一覧「設定」") { mainSettingsVisible() }
+    }
+
+    private fun awaitSettingsState(step: String, expected: String, matches: () -> Boolean) {
+        val started = SystemClock.elapsedRealtime()
+        if (!device.waitForUiState(UI_TIMEOUT_MS, matches)) {
+            throw AssertionError(stepTimeout(step, expected, settingsWindowSummary(), started, UI_TIMEOUT_MS))
         }
     }
 
-    private fun mainSettingsVisible(): Boolean {
-        if (hasSettingsTitle(automation.rootInActiveWindow, "設定")) return true
-        val foreground = automation.windows.firstOrNull {
+    private fun mainSettingsVisible(): Boolean = hasSettingsTitle(foregroundAppRoot(), "設定")
+
+    private fun foregroundAppRoot(): AccessibilityNodeInfo? {
+        val active = automation.rootInActiveWindow
+        if (active?.packageName?.toString() == SKK_PACKAGE && active.isVisibleToUser) return active
+        return automation.windows.firstOrNull {
             it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isActive || it.isFocused)
-        }
-        return hasSettingsTitle(foreground?.root, "設定")
+        }?.root?.takeIf { it.packageName?.toString() == SKK_PACKAGE && it.isVisibleToUser }
     }
 
     private fun hasSettingsTitle(root: AccessibilityNodeInfo?, title: String): Boolean =
@@ -633,6 +651,11 @@ class SafDictionaryE2eTest {
         awaitTextVisible("追加辞書の削除")
         awaitTextVisible("「$sourceName」を削除します。個人辞書の登録・学習内容は削除されません。")
         clickAppDialogPositive("削除")
+        awaitSettingsState("追加辞書の削除: $sourceName", "確認ダイアログを閉じ、未保存の変更を表示") {
+            val root = foregroundAppRoot()
+            hasSettingsTitle(root, "辞書の管理") &&
+                descendants(root).any { it.isVisibleToUser && it.text?.toString() == "変更はまだ保存されていません" }
+        }
         assertTrue("追加辞書を削除できません: $sourceName", findSystemSource(sourceName) == null)
         return true
     }
@@ -796,6 +819,14 @@ class SafDictionaryE2eTest {
         return target?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
     }
 
+    private fun awaitImeLabel(id: String, text: String) {
+        awaitNode("IME の表示を確認できません: $id / $text") { root ->
+            root.findAccessibilityNodeInfosByViewId("$SKK_PACKAGE:id/$id").firstOrNull {
+                it.isVisibleToUser && it.text?.toString() == text
+            }
+        }
+    }
+
     private fun awaitTextVisible(text: String) {
         awaitNode("表示が更新されません: $text") { root ->
             root.takeIf { it.packageName?.toString() == SKK_PACKAGE }
@@ -839,21 +870,19 @@ class SafDictionaryE2eTest {
         windowType: Int? = null,
         find: (AccessibilityNodeInfo) -> AccessibilityNodeInfo?,
     ): AccessibilityNodeInfo {
+        val started = SystemClock.elapsedRealtime()
         return device.wait(Condition<UiDevice, AccessibilityNodeInfo?> {
-            automation.windows.asSequence().filter { windowType == null || it.type == windowType }
-                .mapNotNull { it.root }.mapNotNull(find).firstOrNull()
-        }, UI_TIMEOUT_MS) ?: throw AssertionError("$message\n${settingsWindowSummary()}")
+            val activeMatch = if (windowType == null) automation.rootInActiveWindow?.let(find) else null
+            activeMatch ?: automation.windows.asSequence().filter { windowType == null || it.type == windowType }
+                .mapNotNull { it.root }.firstNotNullOfOrNull(find)
+        }, UI_TIMEOUT_MS) ?: throw AssertionError(
+            stepTimeout(message, "対象の表示", settingsWindowSummary(), started, UI_TIMEOUT_MS),
+        )
     }
 
-    private fun awaitIme(editor: EditText, physical: Boolean = true, focus: () -> Unit) {
+    private fun awaitIme(editor: EditText, focus: () -> Unit) {
         assertEquals("選択された入力方法", SKK_IME, shell("settings get secure default_input_method").trim())
-        // タッチ配列ではカーソル座標の監視が不要なため、対象欄の入力接続を確認します。
-        check(awaitEditorState(editor, UI_TIMEOUT_MS, action = focus) {
-            val manager = editor.context.getSystemService(InputMethodManager::class.java)
-            editor.hasFocus() && editor.isAttachedToWindow && manager.isActive(editor) &&
-                (!physical || (editor.hasWindowFocus() && manager.isAcceptingText))
-        }) { "SKK と入力欄の接続が準備できません\n${settingsWindowSummary()}" }
-        if (physical) device.waitForIdle()
+        awaitEditorReady(editor, UI_TIMEOUT_MS, action = focus)
     }
 
     private fun ActivityScenario<InputTestActivity>.editorStartingWith(hint: String): EditText {
@@ -881,17 +910,28 @@ class SafDictionaryE2eTest {
     /** 候補確定だけを行い、入力先の改行・送信設定には依存しません。 */
     private fun confirmCandidate() = key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
 
-    private fun awaitText(view: TextView, expected: String, action: () -> Unit) =
-        awaitEditorText(view, expected, UI_TIMEOUT_MS, action = action)
+    private fun convertAbbreviation(editor: EditText, prefix: String, reading: String, candidate: String,
+        action: () -> Unit) {
+        awaitComposingText(editor, prefix, reading, action)
+        awaitComposingText(editor, prefix, candidate) { key(KeyEvent.KEYCODE_SPACE) }
+    }
 
-    private fun awaitCommittedText(editor: EditText, expected: String, action: () -> Unit) {
-        check(awaitEditorState(editor, UI_TIMEOUT_MS, action = action) {
+    private fun awaitComposingText(editor: EditText, prefix: String, composing: String, action: () -> Unit = {}) {
+        val expected = prefix + composing
+        expectEditorState(editor, UI_TIMEOUT_MS, "読みまたは変換候補を表示", "本文「$expected」、未確定範囲 ${prefix.length}:${expected.length}", action = action) {
+            val editable = editor.text
+            editable.toString() == expected && BaseInputConnection.getComposingSpanStart(editable) == prefix.length &&
+                BaseInputConnection.getComposingSpanEnd(editable) == expected.length
+        }
+    }
+
+    private fun awaitCommittedText(editor: EditText, expected: String, action: () -> Unit) =
+        expectEditorState(editor, UI_TIMEOUT_MS, "変換結果の確定", "本文「$expected」、未確定範囲なし、選択 ${expected.length}", action = action) {
             val editable = editor.text
             editable.toString() == expected && BaseInputConnection.getComposingSpanStart(editable) == -1 &&
                 BaseInputConnection.getComposingSpanEnd(editable) == -1 &&
                 editor.selectionStart == editable.length && editor.selectionEnd == editable.length
-        }) { "変換結果を確定できません: 期待=$expected\n${settingsWindowSummary()}" }
-    }
+        }
 
     private fun writeFile(path: String, bytes: ByteArray) {
         shell("printf %s ${Base64.getEncoder().encodeToString(bytes)} | base64 -d > $path")
