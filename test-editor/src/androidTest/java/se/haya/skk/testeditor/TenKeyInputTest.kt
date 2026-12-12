@@ -3,14 +3,18 @@ package se.haya.skk.testeditor
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.res.Configuration
 import android.graphics.Rect
-import android.os.SystemClock
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.text.InputType
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.BaseInputConnection
@@ -25,6 +29,11 @@ import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiScrollable
 import androidx.test.uiautomator.UiSelector
 import androidx.test.uiautomator.Until
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -931,10 +940,19 @@ class TenKeyInputTest {
 
     companion object {
         private const val UI_TIMEOUT_MS = 8_000L
+        // API 30 では、表示要求から IME 窓のアクセシビリティ通知まで約 12 秒かかった事例があります（#23）。
+        private const val INITIAL_SEND_TIMEOUT_MS = 20_000L
+        private const val INITIAL_SEND_POLL_MS = 100L
+        private const val INITIAL_SEND_FAILURE = "IMEに「送信」がありません"
         private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
         private val device by lazy { UiDevice.getInstance(instrumentation) }
         private val automation get() = instrumentation.uiAutomation
         private var keyboardSettingsReady = false
+        private val failureRun by lazy {
+            InstrumentationRegistry.getArguments().getString("tenKeyFailureRun")
+                ?.takeIf { it.matches(Regex("[A-Za-z0-9-]{1,64}")) } ?: UUID.randomUUID().toString()
+        }
+        private var failureSequence = 0
 
         private fun touchBounds(label: String, windowType: Int? = null) = Rect().apply {
             key(label, windowType = windowType, ready = { node ->
@@ -964,7 +982,8 @@ class TenKeyInputTest {
             }
         }
 
-        private fun withEditor(qwerty: Boolean = false, block: (EditText, ActivityScenario<InputTestActivity>) -> Unit) {
+        private fun withEditor(qwerty: Boolean = false, captureScope: String = "editor",
+            block: (EditText, ActivityScenario<InputTestActivity>) -> Unit) {
             ActivityScenario.launch<InputTestActivity>(android.content.Intent(instrumentation.targetContext,
                 InputTestActivity::class.java).putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)).use { scenario ->
                 lateinit var editor: EditText
@@ -975,15 +994,28 @@ class TenKeyInputTest {
                 try {
                     // 設定画面から切り替わった直後でも、SKK が入力欄に接続してから表示を要求します。
                     val manager = editor.context.getSystemService(InputMethodManager::class.java)
-                    assertTrue("SKKと入力欄の接続が準備できません", awaitEditorState(
-                        editor, UI_TIMEOUT_MS, action = { scenario.onActivity { editor.requestFocus() } },
-                    ) {
-                        editor.hasWindowFocus() && editor.hasFocus() && manager.isActive(editor) && manager.isAcceptingText
-                    })
-                    scenario.onActivity { manager.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT) }
+                    var connection = "未観測"
+                    setupStage("入力欄の接続") {
+                        val connected = awaitEditorState(editor, UI_TIMEOUT_MS,
+                            action = { scenario.onActivity { editor.requestFocus() } },
+                        ) {
+                            val windowFocused = editor.hasWindowFocus()
+                            val focused = editor.hasFocus()
+                            val active = manager.isActive(editor)
+                            val acceptingText = manager.isAcceptingText
+                            connection = "窓フォーカス=$windowFocused、欄フォーカス=$focused、" +
+                                "入力欄が有効=$active、テキスト入力受付=$acceptingText"
+                            windowFocused && focused && active && acceptingText
+                        }
+                        check(connected) { "SKKと入力欄の接続が準備できません（最終観測: $connection）" }
+                    }
+                    var showRequested = false
+                    setupStage("IMEの表示要求") {
+                        scenario.onActivity { showRequested = manager.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT) }
+                    }
                     val imeWindow = AccessibilityWindowInfo.TYPE_INPUT_METHOD
                     // 送信キーが有効になってから、この入力欄で必要な場合だけ配列を切り替えます。
-                    touchBounds("送信", imeWindow)
+                    awaitInitialSendKey(editor, showRequested)
                     val switchTo = if (qwerty) "QWERTYへ切替" else "10キーへ切替"
                     val switchBack = if (qwerty) "10キーへ切替" else "QWERTYへ切替"
                     val layoutKey = key(switchTo, switchBack, windowType = imeWindow, ready = { node ->
@@ -992,25 +1024,155 @@ class TenKeyInputTest {
                     if (layoutKey.contentDescription?.toString() == switchTo) tap(switchTo, imeWindow)
                     block(editor, scenario)
                 } catch (error: Throwable) {
-                    runCatching { capture("failure") }.onFailure(error::addSuppressed)
+                    captureFailure(captureScope, error)
                     throw error
                 }
             }
         }
 
-        private fun capture(name: String) {
-            val folder = java.io.File(instrumentation.targetContext.filesDir, "ten-key-ui-polish").apply { mkdirs() }
-            saveScreenshot(java.io.File(folder, "$name.png"))
-            device.dumpWindowHierarchy(java.io.File(folder, "$name.xml"))
-            val descriptor = automation.executeShellCommand("dumpsys window windows")
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
-                java.io.File(folder, "$name-window.txt").outputStream().use(input::copyTo)
+        private fun awaitInitialSendKey(editor: EditText, showRequested: Boolean) {
+            val started = SystemClock.elapsedRealtime()
+            val deadline = started + INITIAL_SEND_TIMEOUT_MS
+            var lastWindows = "未取得"
+            var windowFailure: Exception? = null
+            var failedObservation = ""
+            do {
+                val observed = SystemClock.elapsedRealtime()
+                val windows = try {
+                    automation.windows
+                } catch (failure: Exception) {
+                    windowFailure = failure
+                    failedObservation = "、${observed}〜${SystemClock.elapsedRealtime()}ms に窓一覧の取得に失敗" +
+                        "（${failure.javaClass.simpleName}）"
+                    break
+                }
+                val imeWindows = mutableListOf<String>()
+                for (window in windows) {
+                    if (window.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+                    val root = window.root
+                    val app = root?.packageName?.toString()
+                    val keys = mutableListOf<String>()
+                    if (app == "se.haya.skk") {
+                        for (node in checkNotNull(root).findAccessibilityNodeInfosByText("送信")) {
+                            if (!node.hasKeyLabel("送信", exact = true)) continue
+                            val visible = node.isVisibleToUser
+                            val refreshed = node.refresh()
+                            if (!refreshed) {
+                                keys.add("更新前の可視=$visible、更新=false、更新後の状態=不明")
+                                continue
+                            }
+                            val stillMatches = node.hasKeyLabel("送信", exact = true)
+                            val stillVisible = node.isVisibleToUser
+                            val enabled = node.isEnabled
+                            val bounds = Rect().also(node::getBoundsInScreen)
+                            val actionable = visible && stillMatches && stillVisible && enabled && !bounds.isEmpty
+                            val candidateObserved = SystemClock.elapsedRealtime()
+                            if (actionable && candidateObserved <= deadline) return
+                            val late = if (actionable) "、操作可能を期限後の ${candidateObserved}ms に観測" else ""
+                            keys.add("更新前の可視=$visible、更新=true、更新後の一致=$stillMatches、" +
+                                "可視=$stillVisible、有効=$enabled、座標=${bounds.toShortString()}、空=${bounds.isEmpty}$late")
+                        }
+                    }
+                    val keyState = if (app == "se.haya.skk") "${keys.size}件 $keys" else "未観測"
+                    imeWindows.add("ID=${window.id}、ルート取得=${root != null}、" +
+                        "パッケージ=${app ?: "不明"}、送信キー=$keyState")
+                }
+                val completed = SystemClock.elapsedRealtime()
+                lastWindows = "${observed}〜${completed}ms、全窓=${windows.size}件、IME窓=${imeWindows.size}件 $imeWindows"
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0) break
+                SystemClock.sleep(minOf(INITIAL_SEND_POLL_MS, remaining))
+            } while (SystemClock.elapsedRealtime() < deadline)
+            val finished = SystemClock.elapsedRealtime()
+            // 窓一覧と入力欄の Insets は別の時点で取得します。Insets の取得で試験を停止させません。
+            val imeVisibility = readEditorImeVisibility(editor)
+            throw IllegalStateException(
+                "$INITIAL_SEND_FAILURE（初回の操作可能なキーの待機=${finished - started}ms、" +
+                    "elapsedRealtime 開始=${started}ms、期限=${deadline}ms、待機終了=${finished}ms、" +
+                    "UiAutomation接続済み、設定完了、入力欄接続確認済み、表示要求の戻り値=$showRequested、" +
+                    "入力欄のIME可視=$imeVisibility、アクセシビリティの最終観測: $lastWindows$failedObservation）",
+                windowFailure,
+            )
+        }
+
+        private fun readEditorImeVisibility(editor: EditText): String {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return "不明（API 30 未満）"
+            val requested = SystemClock.elapsedRealtime()
+            fun unknown(reason: String) = "不明（$reason、${requested}〜${SystemClock.elapsedRealtime()}ms）"
+            val snapshot = FutureTask {
+                val observed = SystemClock.elapsedRealtime()
+                val visible = editor.rootWindowInsets?.isVisible(WindowInsets.Type.ime())
+                "${visible ?: "不明（Insetsなし）"}（${observed}ms）"
+            }
+            Handler(Looper.getMainLooper()).post(snapshot)
+            return try {
+                snapshot.get(1, TimeUnit.SECONDS)
+            } catch (_: TimeoutException) {
+                unknown("入力欄の状態を取得する期限を超えました")
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                unknown("入力欄の状態の取得を中断しました")
+            } catch (failure: Exception) {
+                unknown(failure.javaClass.simpleName)
+            } finally {
+                snapshot.cancel(false)
             }
         }
 
-        private fun saveScreenshot(file: java.io.File) {
-            val screenshot = automation.takeScreenshot() ?: return
-            file.outputStream().use { screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        private fun captureFolder() = File(instrumentation.targetContext.filesDir, "ten-key-ui-polish")
+
+        private fun captureFailure(scope: String, failure: Throwable) {
+            val started = SystemClock.elapsedRealtime()
+            runCatching {
+                val group = "failures/$failureRun/$scope-$started-${++failureSequence}"
+                val folder = File(captureFolder(), group)
+                check(folder.mkdirs()) { "診断用の保存先を作成できません ($group)" }
+                val timing = File(folder, "timing.txt")
+                fun record(line: String) {
+                    runCatching { timing.appendText("$line\n") }.onFailure(failure::addSuppressed)
+                }
+                record("失敗診断の開始=${started}ms (elapsedRealtime)、段階=$scope")
+                failure.message?.takeIf { it.startsWith(INITIAL_SEND_FAILURE) }?.let(::record)
+                record("各区間は失敗後の取得処理です。区間内のどの時点の状態かは特定できません。")
+                capture("failure", folder, collect = { file, action ->
+                    val from = SystemClock.elapsedRealtime()
+                    record("${file.name}: ${from}ms に取得開始（完了記録がなければ結果は不明です）")
+                    val result = runCatching {
+                        action(file)
+                        check(file.length() > 0) { "保存ファイルがありません" }
+                    }
+                    val to = SystemClock.elapsedRealtime()
+                    record("${file.name}: ${from}〜${to}ms " +
+                        if (result.isSuccess) "保存済み" else "取得失敗（ファイルは欠落または不完全です）")
+                    result.onFailure {
+                        failure.addSuppressed(IllegalStateException("$group/${file.name} を取得できません", it))
+                    }
+                })
+            }.onFailure(failure::addSuppressed)
+        }
+
+        private fun capture(name: String, failureFolder: File? = null,
+            collect: (File, (File) -> Unit) -> Unit = { file, action -> action(file) }) {
+            val folder = failureFolder ?: captureFolder().apply { mkdirs() }
+            collect(File(folder, "$name.png")) { file ->
+                val saved = saveScreenshot(file)
+                check(failureFolder == null || saved) { "スクリーンショットを書き出せません" }
+            }
+            collect(File(folder, "$name.xml")) { file ->
+                device.dumpWindowHierarchy(file)
+            }
+            collect(File(folder, "$name-window.txt")) { file ->
+                val command = if (failureFolder == null) "dumpsys window windows" else "dumpsys -t 3 window windows"
+                val descriptor = automation.executeShellCommand(command)
+                android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { input ->
+                    file.outputStream().use(input::copyTo)
+                }
+            }
+        }
+
+        private fun saveScreenshot(file: File): Boolean {
+            val screenshot = automation.takeScreenshot() ?: return false
+            return file.outputStream().use { screenshot.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
         }
 
         private fun descendants(view: View): List<View> = listOf(view) +
@@ -1020,21 +1182,32 @@ class TenKeyInputTest {
         @JvmStatic
         @AfterClass
         fun restoreQwerty() {
-            if (keyboardSettingsReady) withEditor(qwerty = true) { _, _ -> }
+            if (keyboardSettingsReady) withEditor(qwerty = true, captureScope = "restore") { _, _ -> }
         }
 
         @JvmStatic
         @BeforeClass
         fun configureKeyboardSettings() {
             keyboardSettingsReady = false
-            automation.apply {
-                serviceInfo = serviceInfo.apply {
-                    flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            setupStage("UiAutomationの接続と窓取得設定") {
+                automation.apply {
+                    serviceInfo = serviceInfo.apply {
+                        flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                    }
                 }
             }
-            enableTouchKeysThroughSettings(instrumentation)
-            configureOperation(holdMillis = 350)
+            try {
+                setupStage("画面の文字キーの設定") { enableTouchKeysThroughSettings(instrumentation) }
+                setupStage("10キー操作方式とホールド時間の設定") { configureOperation(holdMillis = 350) }
+            } catch (error: Throwable) {
+                captureFailure("settings", error)
+                throw error
+            }
             keyboardSettingsReady = true
+        }
+
+        private fun setupStage(stage: String, action: () -> Unit) {
+            runCatching(action).onFailure { throw IllegalStateException("10キー入力の準備に失敗しました（$stage）", it) }
         }
 
         private fun configureOperation(holdMillis: Int?, operation: String = "ホールド＋往復") {
@@ -1092,9 +1265,7 @@ class TenKeyInputTest {
                     .filter { it.packageName?.toString() == "se.haya.skk" }
                     .flatMap { root -> labels.asSequence().flatMap { label ->
                         root.findAccessibilityNodeInfosByText(label).asSequence().filter { node ->
-                            fun matchesLabel() = node.isVisibleToUser && sequenceOf(node.text, node.contentDescription).any {
-                                if (exact) it?.toString() == label else it?.toString()?.startsWith(label) == true
-                            }
+                            fun matchesLabel() = node.isVisibleToUser && node.hasKeyLabel(label, exact)
                             matchesLabel() && (ready == null || (node.refresh() && matchesLabel() && ready(node)))
                         }
                     } }
@@ -1103,6 +1274,11 @@ class TenKeyInputTest {
             }
             return checkNotNull(result)
         }
+
+        private fun AccessibilityNodeInfo.hasKeyLabel(label: String, exact: Boolean) =
+            sequenceOf(text, contentDescription).any {
+                if (exact) it?.toString() == label else it?.toString()?.startsWith(label) == true
+            }
 
         private fun awaitUi(message: String, timeoutMessage: (() -> String)? = null, condition: () -> Boolean) {
             check(device.wait(Condition<UiDevice, Boolean> { condition() }, UI_TIMEOUT_MS)) {
