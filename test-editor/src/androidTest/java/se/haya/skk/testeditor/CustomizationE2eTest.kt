@@ -280,10 +280,21 @@ class CustomizationE2eTest {
                         it.text == activity.getString(R.string.test_action_count, 0)
                     }
                 }
-                awaitForwardedKeyUp(scenario, KeyEvent.KEYCODE_ENTER) {
+                val physicalEnter = awaitForwardedKeyUp(scenario, KeyEvent.KEYCODE_ENTER) {
                     awaitEditorText(counter, instrumentation.targetContext.getString(R.string.test_action_count, 1),
                         UI_TIMEOUT_MS) { key(KeyEvent.KEYCODE_ENTER) }
                 }
+                assertEquals("$hint 欄の物理 Enter の配送 $physicalEnter",
+                    listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP), physicalEnter.map { it.action })
+                assertTrue("$hint 欄の物理 Enter の配送 $physicalEnter",
+                    physicalEnter.all { it.keyCode == KeyEvent.KEYCODE_ENTER })
+                assertEquals("$hint 欄の物理 Enter の押下時刻 $physicalEnter",
+                    physicalEnter[0].downTime, physicalEnter[1].downTime)
+                scenario.onActivity {
+                    assertEquals("$hint 欄の物理 Enter のアクション回数", 1, it.editorActionCount)
+                    assertEquals("$hint 欄の物理 Enter 後の本文", "abc", editor.text.toString())
+                }
+
                 val forwarded = awaitForwardedKeyUp(scenario, KeyEvent.KEYCODE_ENTER) {
                     awaitEditorText(counter, instrumentation.targetContext.getString(R.string.test_action_count, 2),
                         UI_TIMEOUT_MS) { key(KeyEvent.KEYCODE_M, KeyEvent.META_CTRL_ON) }

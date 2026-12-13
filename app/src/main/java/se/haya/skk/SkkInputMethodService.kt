@@ -71,6 +71,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     private var generation = 0L
+    private var keyDeliveryGeneration = 0L
     private var session: EditorSession? = null
     private var candidatePresentationEpoch = 0L
     private class CandidatePresentationBoundary(
@@ -237,7 +238,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         session = null
         sessionWriteContext = null
         dictionaryRestoreNotice = null
-        generation++
+        advanceInputGeneration()
         mapper.reset()
         quoteNext.reset()
         lastDevice = null
@@ -404,7 +405,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         configurationRestart = null
         session?.close()
         session = null
-        generation++
+        advanceInputGeneration()
         mapper.reset()
         quoteNext.reset()
         clearStatusWindow()
@@ -419,7 +420,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         configurationRestart = null
         session?.close()
         session = null
-        generation++
+        advanceInputGeneration()
         mapper.reset()
         quoteNext.reset()
         clearStatusWindow()
@@ -822,7 +823,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         if (keyCode != KeyEvent.KEYCODE_BACK && event.eventTime > 0 &&
             SystemClock.uptimeMillis() - event.eventTime >= IME_EVENT_TIMEOUT_MS) {
             val handled = presses.down(event.deviceId, keyCode, event.downTime, generation,
-                event.repeatCount, repeatable, expired = true) {
+                event.repeatCount, repeatable, expired = true, deliveryGeneration = keyDeliveryGeneration) {
                 quoteNext.consumeDown(event)
                 false
             }
@@ -859,7 +860,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             physicalHostAllowed = true
         }
         val handled = presses.down(event.deviceId, keyCode, event.downTime, generation,
-            event.repeatCount, repeatable) {
+            event.repeatCount, repeatable, deliveryGeneration = keyDeliveryGeneration) {
             if (keyCode == KeyEvent.KEYCODE_BACK && candidateStatusView?.annotationPopup?.isShowing == true) {
                 candidateStatusView?.closeDetail()
                 return@down true
@@ -1006,7 +1007,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             if (!event.isCanceled) handlePhysicalHostBack()
             return true
         }
-        val handled = presses.up(event.deviceId, keyCode, event.downTime, generation)
+        val handled = presses.up(event.deviceId, keyCode, event.downTime, keyDeliveryGeneration)
         if (quoteNext.quotedUp(event)) return false
         return handled || super.onKeyUp(keyCode, event)
     }
@@ -1028,6 +1029,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 oldStart = oldSelStart, oldEnd = oldSelEnd) == true) {
             mapper.reset()
             quoteNext.reset()
+            // 同じ入力先への解放は保持し、長押しの再処理だけを抑止します。
             generation++
         }
         render()
@@ -1050,7 +1052,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             )
             sessionTouchOrientation = newConfig.orientation
         }
-        generation++
+        advanceInputGeneration()
         mapper.reset()
         quoteNext.reset()
         val current = session
@@ -1111,12 +1113,17 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
 
     private fun resetDevice(deviceId: Int) {
         if (lastDevice == deviceId) {
-            generation++
+            advanceInputGeneration()
             mapper.reset()
             quoteNext.reset()
             lastDevice = null
             render()
         }
+    }
+
+    private fun advanceInputGeneration() {
+        generation++
+        keyDeliveryGeneration++
     }
 
     override fun onDestroy() {
@@ -1139,7 +1146,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         physicalPopupHost = null
         clearInlineAnnotation()
         annotationWorker.shutdown()
-        generation++
+        advanceInputGeneration()
         dictionarySubscription?.close()
         dictionarySubscription = null
         session?.close()
