@@ -36,6 +36,13 @@ class KeyPressLedgerTest {
         assertFalse(ledger.up(1, 29, 10))
     }
 
+    @Test fun `同じ配送先では選択変更後の反復を止めても未処理の解放を渡す`() {
+        val ledger = KeyPressLedger()
+        assertFalse(ledger.down(1, 29, 10, 1, 0, true, deliveryGeneration = 1) { false })
+        assertTrue(ledger.down(1, 29, 10, 2, 1, true, deliveryGeneration = 1) { error("再処理しません") })
+        assertFalse(ledger.up(1, 29, 10, deliveryGeneration = 1))
+    }
+
     @Test fun matchingDeviceAndTimestampAreRequired() {
         val ledger = KeyPressLedger()
         ledger.down(1, 29, 10, 1, 0, true) { true }

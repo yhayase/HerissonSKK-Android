@@ -31,6 +31,7 @@ import org.robolectric.util.ReflectionHelpers
 import se.haya.skk.core.BasicSkkAction
 import se.haya.skk.core.BasicSkkDictionary
 import se.haya.skk.core.DictionaryCandidate
+import se.haya.skk.core.InputMode
 import se.haya.skk.core.dictionary.DeferredDictionaryReadException
 import se.haya.skk.input.EditorSession
 import se.haya.skk.input.TouchKeyboardCommand
@@ -117,6 +118,63 @@ class PhysicalKeyServiceTest {
                 assertEquals("n", requireNotNull(current.configurationCheckpoint()).snapshotText)
                 shadowOf(Looper.getMainLooper()).idle()
                 assertEquals(1, events.count { it == "snapshot" })
+            }
+        }
+    }
+
+    @Test fun `外部の選択通知を受けても入力先へ渡した物理 Enter の解放を渡す`() =
+        withEditor(initialText = "ab", initialCursor = 2) { service, connection ->
+            val current = ReflectionHelpers.getField<EditorSession>(service, "session")
+            assertTrue(current.handle(BasicSkkAction.SetInputMode(InputMode.DIRECT)))
+            val text = requireNotNull(connection.editable)
+            // 入力先が c を挿入し、直後の Enter の押下と解放の間に選択を通知します。
+            text.append("c")
+            Selection.setSelection(text, 3)
+            val enter = key(KeyEvent.KEYCODE_ENTER, deviceId = 1, physical = true)
+            assertFalse(service.onKeyDown(enter.keyCode, enter))
+            assertEquals(2 to 2, current.expectedCursorSelection)
+
+            service.onUpdateSelection(2, 2, 3, 3, -1, -1)
+            assertEquals(3 to 3, current.expectedCursorSelection)
+
+            assertFalse("一致する Enter の解放を入力先に渡します",
+                service.onKeyUp(enter.keyCode, KeyEvent.changeAction(enter, KeyEvent.ACTION_UP)))
+            assertEquals("abc", text.toString())
+        }
+
+    @Test fun `外部の選択通知で処理済みの長押しを止めて解放も消費する`() =
+        withEditor { service, connection ->
+            val a = key(KeyEvent.KEYCODE_A, deviceId = 1, physical = true)
+            assertTrue(service.onKeyDown(a.keyCode, a))
+            val text = requireNotNull(connection.editable)
+            text.append("b")
+            Selection.setSelection(text, 2)
+            service.onUpdateSelection(1, 1, 2, 2, -1, -1)
+
+            val repeat = key(a.keyCode, downTime = a.downTime, repeat = 1, deviceId = a.deviceId, physical = true)
+            assertTrue(service.onKeyDown(a.keyCode, repeat))
+            assertTrue(service.onKeyUp(a.keyCode, KeyEvent.changeAction(a, KeyEvent.ACTION_UP)))
+            assertEquals("あb", text.toString())
+        }
+
+    @Test fun `入力先や配送条件の切替後は転送済みの長押しと解放を抑止する`() {
+        val boundaries = listOf<Pair<String, (SkkInputMethodService) -> Unit>>(
+            "入力開始" to { it.onStartInput(null, false) },
+            "入力終了" to { it.onFinishInput() },
+            "接続解除" to { it.onUnbindInput() },
+            "構成変更" to { it.onConfigurationChanged(Configuration(it.resources.configuration)) },
+            "使用中の機器の変更" to { it.onInputDeviceChanged(1) },
+        )
+        for ((label, crossBoundary) in boundaries) {
+            withEditor { service, _ ->
+                val enter = key(KeyEvent.KEYCODE_ENTER, deviceId = 1, physical = true)
+                assertFalse(label, service.onKeyDown(enter.keyCode, enter))
+                crossBoundary(service)
+
+                val repeat = key(enter.keyCode, downTime = enter.downTime, repeat = 1,
+                    deviceId = enter.deviceId, physical = true)
+                assertTrue(label, service.onKeyDown(enter.keyCode, repeat))
+                assertTrue(label, service.onKeyUp(enter.keyCode, KeyEvent.changeAction(enter, KeyEvent.ACTION_UP)))
             }
         }
     }
@@ -311,7 +369,10 @@ class PhysicalKeyServiceTest {
     private fun withEditor(
         events: MutableList<String>? = null,
         initialText: String = "",
-        createSession: (BaseInputConnection) -> EditorSession = { EditorSession(0, it, false, false, 0, 0) },
+        initialCursor: Int = 0,
+        createSession: (BaseInputConnection) -> EditorSession = {
+            EditorSession(0, it, false, false, initialCursor, initialCursor)
+        },
         block: (SkkInputMethodService, BaseInputConnection) -> Unit,
     ) {
         val controller = Robolectric.buildService(SkkInputMethodService::class.java).create()
@@ -339,7 +400,7 @@ class PhysicalKeyServiceTest {
         }
         val editable = requireNotNull(connection.editable)
         editable.append(initialText)
-        Selection.setSelection(editable, 0)
+        Selection.setSelection(editable, initialCursor)
         try {
             val current = createSession(connection)
             ReflectionHelpers.setField(service, "session", current)
