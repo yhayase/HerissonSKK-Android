@@ -325,8 +325,13 @@ class PhysicalInputTest {
             awaitIme(first) { scenario.onActivity { first.requestFocus() } }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             awaitText(first, "に") { type("Ni") }
-            // 同じアプリ内のフォーカス移動では Android が座標監視を再要求しないことがあります。
-            awaitEditorReady(second, UI_TIMEOUT_MS) { scenario.onActivity { second.requestFocus() } }
+            val secondHint = instrumentation.targetContext.getString(R.string.test_multiline_b)
+            // Android 側の接続が先に有効になるため、欄を切り替えるときは IME 側の入力先も確認します。
+            device.awaitUiStep(UI_TIMEOUT_MS, "物理入力先の切替", "SKK が入力欄「$secondHint」を開始",
+                action = {
+                    awaitEditorReady(second, UI_TIMEOUT_MS) { scenario.onActivity { second.requestFocus() } }
+                },
+                observe = ::activeImeEditorHint) { it == secondHint }
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             awaitText(second, "あ") { type("a") }
             assertEquals("に", text(first))
@@ -491,6 +496,21 @@ class PhysicalInputTest {
         android.os.ParcelFileDescriptor.AutoCloseInputStream(
             automation.executeShellCommand("settings get secure default_input_method")
         ).bufferedReader().use { it.readText().trim() }
+
+    private fun activeImeEditorHint(): String? =
+        ParcelFileDescriptor.AutoCloseInputStream(
+            automation.executeShellCommand("dumpsys -t 1 input_method"),
+        ).bufferedReader().use { reader ->
+            // IME のメインスレッドがダンプした現在の入力先を読みます。
+            reader.readText()
+                .substringAfter("\n  mInputStarted=true ", "")
+                .substringAfter("\n  mInputEditorInfo:\n", "")
+                .lineSequence()
+                .takeWhile { it.startsWith("    ") }
+                .map(String::trimStart)
+                .firstOrNull { it.startsWith("hintText=") }
+                ?.substringAfter("hintText=")?.substringBefore(" label=")
+        }
 
     private fun isServedEditor(editor: EditText): Boolean {
         if (!editor.hasFocus() || !editor.hasWindowFocus() || !editor.isAttachedToWindow) return false
