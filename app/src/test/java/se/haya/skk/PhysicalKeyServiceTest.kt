@@ -205,6 +205,40 @@ class PhysicalKeyServiceTest {
         assertTrue(service.onKeyUp(down.keyCode, KeyEvent.changeAction(down, KeyEvent.ACTION_UP)))
     }
 
+    @Test fun `入力先へ渡した削除の反復は後から始まった読みを編集しない`() =
+        withEditor(initialText = "abcdefg", initialCursor = 4) { service, connection ->
+            val down = key(KeyEvent.KEYCODE_DEL, deviceId = 1, physical = true)
+            assertFalse(service.onKeyDown(down.keyCode, down))
+            val text = requireNotNull(connection.editable)
+            text.delete(3, 4)
+            Selection.setSelection(text, 3)
+            service.onUpdateSelection(4, 4, 3, 3, -1, -1)
+
+            val k = key(KeyEvent.KEYCODE_K, meta = KeyEvent.META_SHIFT_ON, deviceId = down.deviceId, physical = true)
+            val a = key(KeyEvent.KEYCODE_A, deviceId = down.deviceId, physical = true)
+            for (stroke in listOf(k, a)) {
+                assertTrue(service.onKeyDown(stroke.keyCode, stroke))
+                assertTrue(service.onKeyUp(stroke.keyCode, KeyEvent.changeAction(stroke, KeyEvent.ACTION_UP)))
+            }
+            val current = ReflectionHelpers.getField<EditorSession>(service, "session")
+            assertEquals("か", current.engine.state.reading)
+            val beforeRepeat = text.toString()
+            val composing = BaseInputConnection.getComposingSpanStart(text) to BaseInputConnection.getComposingSpanEnd(text)
+            assertTrue(composing.first >= 0 && composing.second > composing.first)
+
+            val repeat = key(down.keyCode, downTime = down.downTime, repeat = 1, deviceId = down.deviceId, physical = true)
+            val handled = service.onKeyDown(repeat.keyCode, repeat)
+            val expired = key(down.keyCode, downTime = down.downTime, repeat = 2, deviceId = down.deviceId, physical = true)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(2_500))
+            val handledExpired = service.onKeyDown(expired.keyCode, expired)
+            val handledUp = service.onKeyUp(down.keyCode, KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
+
+            assertEquals(listOf(true, true, false), listOf(handled, handledExpired, handledUp))
+            assertEquals("か", current.engine.state.reading)
+            assertEquals(beforeRepeat, text.toString())
+            assertEquals(composing, BaseInputConnection.getComposingSpanStart(text) to BaseInputConnection.getComposingSpanEnd(text))
+        }
+
     @Test fun `入力先や配送条件の切替後は転送済みの長押しと解放を抑止する`() {
         val boundaries = listOf<Pair<String, (SkkInputMethodService) -> Unit>>(
             "入力開始" to { it.onStartInput(null, false) },

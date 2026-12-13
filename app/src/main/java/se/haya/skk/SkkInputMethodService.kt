@@ -823,7 +823,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         if (keyCode != KeyEvent.KEYCODE_BACK && event.eventTime > 0 &&
             SystemClock.uptimeMillis() - event.eventTime >= IME_EVENT_TIMEOUT_MS) {
             val handled = presses.down(event.deviceId, keyCode, event.downTime, generation,
-                event.repeatCount, repeatable, expired = true, deliveryGeneration = keyDeliveryGeneration) {
+                event.repeatCount, repeatable, expired = true, deliveryGeneration = keyDeliveryGeneration,
+                hasComposition = session?.hasComposition == true) {
                 quoteNext.consumeDown(event)
                 false
             }
@@ -860,7 +861,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             physicalHostAllowed = true
         }
         val handled = presses.down(event.deviceId, keyCode, event.downTime, generation,
-            event.repeatCount, repeatable, deliveryGeneration = keyDeliveryGeneration) {
+            event.repeatCount, repeatable, deliveryGeneration = keyDeliveryGeneration,
+            hasComposition = currentSession?.hasComposition == true) {
             if (keyCode == KeyEvent.KEYCODE_BACK && candidateStatusView?.annotationPopup?.isShowing == true) {
                 candidateStatusView?.closeDetail()
                 return@down true

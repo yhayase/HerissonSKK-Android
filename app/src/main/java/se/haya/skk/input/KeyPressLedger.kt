@@ -10,14 +10,14 @@ class KeyPressLedger {
 
     fun down(device: Int, code: Int, time: Long, generation: Long, repeat: Int,
              repeatable: Boolean, expired: Boolean = false, deliveryGeneration: Long = generation,
-             handle: () -> Boolean): Boolean {
+             hasComposition: Boolean = false, handle: () -> Boolean): Boolean {
         val key = Key(device, code)
         val previous = presses[key]
         if (repeat > 0 && previous?.time == time) {
             if (previous.deliveryGeneration != deliveryGeneration) return true
             if (previous.generation != generation) {
-                // 入力先が処理した削除と矢印は、選択変更後も同じ押下の反復を入力先へ渡します。
-                if (previous.handled) return true
+                // 新しい合成が始まっていないときは、入力先が処理した削除と矢印の反復を渡します。
+                if (previous.handled || hasComposition) return true
                 return when (code) {
                     KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
                     KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> false
