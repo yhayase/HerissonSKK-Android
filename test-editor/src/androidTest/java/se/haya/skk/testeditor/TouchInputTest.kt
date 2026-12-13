@@ -17,12 +17,7 @@ import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import androidx.test.uiautomator.By
-import androidx.test.uiautomator.Condition
 import androidx.test.uiautomator.UiDevice
-import androidx.test.uiautomator.UiScrollable
-import androidx.test.uiautomator.UiSelector
-import androidx.test.uiautomator.Until
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -37,13 +32,13 @@ import java.util.concurrent.TimeUnit
 @RunWith(AndroidJUnit4::class)
 class TouchInputTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
-    private val device = UiDevice.getInstance(instrumentation)
-    private val automation = instrumentation.uiAutomation.apply {
+    private val automation = instrumentation.awaitUiAutomation().apply {
         serviceInfo = serviceInfo.apply {
             flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
                 AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         }
     }
+    private val device = UiDevice.getInstance(instrumentation)
 
     /** 実際の別アプリの座標配送と表示領域を、両配列・座標通知不可の入力先で確認します。 */
     @Test fun candidateTransitionsPreserveHostTouchAndKeyboardGeometry() {
@@ -57,18 +52,21 @@ class TouchInputTest {
                     withCandidateEditor(intent, tenKey) { scenario, editor ->
                         val firstKey = if (tenKey) "ABC" else "q"
                         awaitKey(firstKey)
-                        device.waitForIdle()
                         // ボタンの上余白ではなく、複数の文字キーを持つ最初の行の境界を測ります。
-                        fun firstRow(): AccessibilityNodeInfo {
-                            var row: AccessibilityNodeInfo? = awaitKey(firstKey).parent
+                        fun firstRow(key: AccessibilityNodeInfo): AccessibilityNodeInfo? {
                             val peer = if (tenKey) "か" else "w"
-                            while (row != null && accessibilityDescendants(checkNotNull(row)).none {
-                                it.text?.toString() == peer || it.contentDescription?.toString() == peer
-                            }) row = row?.parent
-                            return checkNotNull(row) { "文字キー行を特定できません: $firstKey" }
+                            return generateSequence(key.parent) { it.parent }.firstOrNull { row ->
+                                accessibilityDescendants(row).any { node ->
+                                    node.isVisibleToUser && (node.text?.toString() == peer ||
+                                        node.contentDescription?.toString() == peer)
+                                }
+                            }
                         }
-                        val boundaryKey = Rect().also(awaitKey(firstKey)::getBoundsInScreen)
-                        val boundaryRegion = Rect().also(firstRow()::getBoundsInScreen)
+                        fun keyAndRow(): Pair<Rect, Rect>? {
+                            val key = findNode(firstKey, exact = true, visibleOnly = true, actionable = true) ?: return null
+                            val row = firstRow(key) ?: return null
+                            return Rect().also(key::getBoundsInScreen) to Rect().also(row::getBoundsInScreen)
+                        }
                         fun viewport(): Rect {
                             val frame = Rect()
                             scenario.onActivity { activity ->
@@ -86,17 +84,26 @@ class TouchInputTest {
                             }
                             return value
                         }
+                        fun awaitKeyboardBoundary(): Pair<Rect, Rect> {
+                            val state = device.awaitUiStep(UI_TIMEOUT_MS, "候補領域の境界取得",
+                                "操作可能な文字キーがあり、API 30 以降では Insets 上端と最初の文字行の上端が一致", observe = {
+                                    var imeTop: Int? = null
+                                    if (android.os.Build.VERSION.SDK_INT >= 30) scenario.onActivity { activity ->
+                                        imeTop = activity.window.decorView.rootWindowInsets?.let {
+                                            activity.windowManager.currentWindowMetrics.bounds.bottom -
+                                                it.getInsets(android.view.WindowInsets.Type.ime()).bottom
+                                        }
+                                    }
+                                    keyAndRow() to imeTop
+                                }) { (geometry, imeTop) ->
+                                geometry != null && (android.os.Build.VERSION.SDK_INT < 30 || imeTop == geometry.second.top)
+                            }
+                            return checkNotNull(state.first)
+                        }
+                        val (boundaryKey, boundaryRegion) = awaitKeyboardBoundary()
                         val boundaryViewport = viewport()
                         val hostFrame = Rect()
-                        scenario.onActivity { activity ->
-                            activity.window.decorView.getGlobalVisibleRect(hostFrame)
-                            if (android.os.Build.VERSION.SDK_INT >= 30) {
-                                val insets = activity.window.decorView.rootWindowInsets
-                                val imeTop = activity.windowManager.currentWindowMetrics.bounds.bottom -
-                                    checkNotNull(insets).getInsets(android.view.WindowInsets.Type.ime()).bottom
-                                assertEquals("IMEのInsetsと文字キー領域の境界が一致しません", boundaryRegion.top, imeTop)
-                            }
-                        }
+                        scenario.onActivity { it.window.decorView.getGlobalVisibleRect(hostFrame) }
                         val boundaryInsets = imeInsets()
                         // 空の候補用ウィンドウが透明でもタッチを奪う退行を、ホストへの配送で検出します。
                         val x = boundaryKey.centerX()
@@ -113,10 +120,15 @@ class TouchInputTest {
                                 }
                             }
                         }
+                        val started = SystemClock.elapsedRealtime()
                         try {
-                            assertTrue(device.click(x, y))
-                            assertTrue("空候補領域の座標タップが入力先へ届きません: $diagnostics",
-                                touchDelivered.await(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS))
+                            assertTrue("境界直上へ座標タップを配送できません: $diagnostics", device.click(x, y))
+                            if (!touchDelivered.await(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                                var last = "未観測"
+                                scenario.onActivity { last = it.receivedTouchDowns.toString() }
+                                throw AssertionError(stepTimeout("空候補領域へのタップ", "入力先に ($x,$y) が届く",
+                                    last, started, UI_TIMEOUT_MS))
+                            }
                         } finally {
                             scenario.onActivity {
                                 it.onTouchDown = null
@@ -124,31 +136,19 @@ class TouchInputTest {
                             }
                         }
                         // ホストでのタップ位置に依存せず、同じ入力接続へ戻します。
-                        assertTrue("入力先のIME接続が準備できません: $diagnostics", awaitEditorState(
-                            editor, UI_TIMEOUT_MS, action = {
-                                requestKeyboard(editor)
-                                instrumentation.waitForIdleSync()
-                                device.waitForIdle()
-                            },
-                        ) {
-                            editor.hasFocus() && editor.isAttachedToWindow &&
-                                editor.context.getSystemService(InputMethodManager::class.java).isActive(editor)
-                        })
+                        requestKeyboard(editor, firstKey)
                         // 境界タップで別の入力欄が選ばれた場合の再配置と、候補による変化を区別します。
-                        val initialKey = Rect().also(awaitKey(firstKey)::getBoundsInScreen)
-                        val region = Rect().also(firstRow()::getBoundsInScreen)
+                        val (initialKey, region) = awaitKeyboardBoundary()
                         val initialViewport = viewport()
                         val initialInsets = imeInsets()
                         diagnostics += " refocusedKey=$initialKey refocusedRegion=$region " +
                             "refocusedViewport=$initialViewport refocusedInsets=$initialInsets"
                         fun stableGeometry() {
-                            device.waitForIdle()
-                            assertEquals("候補の遷移でキー座標が移動しました", initialKey,
-                                Rect().also(awaitKey(firstKey)::getBoundsInScreen))
-                            assertEquals("候補の遷移で文字キー領域が移動しました", region,
-                                Rect().also(firstRow()::getBoundsInScreen))
-                            assertEquals("候補の遷移で入力先の表示領域が変わりました", initialViewport, viewport())
-                            assertEquals("候補の遷移でIMEのInsetsが変わりました", initialInsets, imeInsets())
+                            val expected = listOf(initialKey, region, initialViewport, initialInsets)
+                            device.awaitUiStep(UI_TIMEOUT_MS, "候補遷移後の配置", expected.toString(), observe = {
+                                val geometry = keyAndRow()
+                                listOf(geometry?.first, geometry?.second, viewport(), imeInsets())
+                            }) { it == expected }
                         }
                         fun candidatesAdjacent() {
                             val container = awaitImeId("candidate_status_container")
@@ -189,20 +189,25 @@ class TouchInputTest {
                         awaitNode("次の候補ページ", exact = true)
                         stableGeometry()
                         candidatesAdjacent()
+                        val conversion = awaitNode("日本", exact = false, actionable = true)
                         val now = SystemClock.uptimeMillis()
                         instrumentation.sendKeySync(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_G,
                             0, KeyEvent.META_CTRL_ON))
                         instrumentation.sendKeySync(KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP,
                             KeyEvent.KEYCODE_G, 0, KeyEvent.META_CTRL_ON))
                         awaitText(editor, "にほん")
+                        awaitCondition("変換を取り消した後に通常変換の候補が読みの予測候補へ置き換わる") {
+                            val next = findNode("日本", exact = false, visibleOnly = true, actionable = true)
+                            next != null && next != conversion && !conversion.refresh()
+                        }
                         stableGeometry()
                         candidatesAdjacent()
                         tapTextPrefix("日本")
                         awaitText(editor, "日本")
                         awaitNoComposition(editor)
-                        assertTrue("確定後も候補一覧が表示されています", device.wait(
-                            Until.gone(By.res(SKK_PACKAGE, "candidate_status_container")), UI_TIMEOUT_MS,
-                        ))
+                        awaitCondition("確定後に候補一覧が閉じる") {
+                            findVisibleImeId("candidate_status_container") == null
+                        }
                         stableGeometry()
                         tap(if (tenKey) "あ" else "a")
                         awaitText(editor, "日本あ")
@@ -247,7 +252,6 @@ class TouchInputTest {
     }
 
     private fun tapConversionSpace() {
-        device.waitForIdle()
         var control: AccessibilityNodeInfo? = null
         awaitCondition("画面キーボードの変換キーがありません") {
             control = automation.windows.sortedBy {
@@ -263,8 +267,7 @@ class TouchInputTest {
         }
         val bounds = Rect().also(checkNotNull(control)::getBoundsInScreen)
         assertTrue("変換キーの座標が空です", !bounds.isEmpty)
-        assertTrue("変換キーへタップを配送できません", device.click(bounds.centerX(), bounds.centerY()))
-        instrumentation.waitForIdleSync()
+        assertTrue("変換キーへタップを配送できません: $bounds", device.click(bounds.centerX(), bounds.centerY()))
     }
 
     private fun assertCompositionPreviewVisible(rows: Rect) {
@@ -342,7 +345,6 @@ class TouchInputTest {
             val counter = scenario.actionCounter()
             requestKeyboard(editor)
             awaitKey("q")
-            device.waitForIdle()
             automation.takeScreenshot()?.let { bitmap ->
                 java.io.File(instrumentation.targetContext.getExternalFilesDir(null), "touch-key-flick-hints.png")
                     .outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
@@ -350,12 +352,12 @@ class TouchInputTest {
             }
 
             touchRomaji("Nihon")
+            awaitText(editor, "にほn")
             tap("␣")
             awaitText(editor, "にほん")
             // 読みと予測候補は変換前にも存在するため、通常変換の表示完了後に座標を取ります。
             awaitNode("▶", exact = true)
-            device.waitForIdle()
-            val candidateBounds = Rect().also(awaitNode("日本", exact = false)::getBoundsInScreen)
+            val candidateBounds = Rect().also(awaitNode("日本", exact = false, actionable = true)::getBoundsInScreen)
             val annotation = "国名・限定試験辞書"
             fun annotationVisible(): Boolean = automation.windows.mapNotNull { it.root }
                 .filter { it.packageName?.toString() == SKK_PACKAGE }
@@ -374,21 +376,23 @@ class TouchInputTest {
             injectCandidateTouch(MotionEvent.ACTION_DOWN)
             var fingerDown = true
             try {
-                assertTrue("候補の注釈が表示されません", device.wait(
-                    Until.hasObject(By.pkg(SKK_PACKAGE).text(annotation)), UI_TIMEOUT_MS,
-                ))
+                device.awaitUiStep(UI_TIMEOUT_MS, "候補の長押し", "指離し前に注釈「$annotation」を表示",
+                    observe = ::annotationVisible) { it }
                 assertEquals("長押し中に候補を確定しません", "にほん", text(editor))
                 injectCandidateTouch(MotionEvent.ACTION_UP)
                 fingerDown = false
-                assertEquals("長押しの指離しで候補を確定しません", "にほん", text(editor))
+                // IME から入力先への変更通知も監視し、指離し直後の古い本文だけで通過しないようにします。
+                assertFalse("長押しの指離しで候補を確定しました", awaitEditorState(editor, 500) {
+                    editor.text.toString() != "にほん" ||
+                        android.view.inputmethod.BaseInputConnection.getComposingSpanStart(editor.text) < 0
+                })
                 assertTrue("指離しで注釈が閉じています", annotationVisible())
             } finally {
                 if (fingerDown) runCatching { injectCandidateTouch(MotionEvent.ACTION_CANCEL) }
             }
             assertTrue(device.pressBack())
-            assertTrue("戻る操作で注釈が閉じません", device.wait(
-                Until.gone(By.pkg(SKK_PACKAGE).text(annotation)), UI_TIMEOUT_MS,
-            ))
+            device.awaitUiStep(UI_TIMEOUT_MS, "注釈が開いている状態で戻る", "注釈「$annotation」が消える",
+                observe = ::annotationVisible) { !it }
             tap("確定")
             awaitText(editor, "日本")
             awaitNoComposition(editor)
@@ -396,8 +400,9 @@ class TouchInputTest {
 
             awaitKey("q")
             touchRomaji("Tesuto")
-            tap("␣")
             awaitText(editor, "日本てすと")
+            tap("␣")
+            awaitNode("次の候補ページ", exact = true)
             val shownCandidate = awaitNode("候補", exact = false).let {
                 (it.contentDescription ?: it.text).toString().substringBefore("、注釈: ")
             }
@@ -408,6 +413,7 @@ class TouchInputTest {
             awaitKey("q")
             touchRomaji("Nihon")
             tap("␣")
+            awaitNode("次の候補ページ", exact = true)
             tap("a")
             awaitText(editor, "日本${shownCandidate}日本あ")
             awaitNoComposition(editor)
@@ -424,7 +430,6 @@ class TouchInputTest {
             tap("␣")
             awaitImeText("▼にほん")
             awaitNode("日本", exact = false)
-            device.waitForIdle()
             automation.takeScreenshot()?.let { bitmap ->
                 java.io.File(instrumentation.targetContext.getExternalFilesDir(null), "registration-touch.png")
                     .outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
@@ -435,6 +440,9 @@ class TouchInputTest {
             tap("取消")
             awaitImeText("単語登録：みとろくぱみゅ")
             tap("取消")
+            awaitCondition("最後の登録を取り消した後に登録見出しが消える") {
+                !imeTextContains("単語登録：みとろくぱみゅ")
+            }
         }
     }
 
@@ -446,15 +454,26 @@ class TouchInputTest {
             awaitKey("q")
 
             touchRomaji("Nihon")
+            awaitText(password, "Nihon")
             tap("␣")
+            awaitText(password, "Nihon ")
             tap("⌫")
+            awaitText(password, "Nihon")
             tap("123")
             tap("1")
+            awaitText(password, "Nihon1")
             tap("+")
+            awaitText(password, "Nihon1+")
             tap("記号2")
-            listOf("\\", "{", "=").forEach(::tap)
+            var expected = "Nihon1+"
+            for (symbol in listOf("\\", "{", "=")) {
+                tap(symbol)
+                expected += symbol
+                awaitText(password, expected)
+            }
             tap("ABC")
             tap("q")
+            awaitText(password, "Nihon1+\\{=q")
             tap("⏎")
 
             awaitText(password, "Nihon1+\\{=q")
@@ -480,6 +499,7 @@ class TouchInputTest {
             tap("⌫")
             awaitText(editor, "")
             tap("␣")
+            awaitText(editor, " ")
             tap("⏎")
             awaitText(editor, " \n")
             tap("⌫")
@@ -517,6 +537,7 @@ class TouchInputTest {
             touchRomaji("Ni")
             awaitText(editor, "日本みとろに")
             tap("あ")
+            awaitKey("A")
             awaitNoComposition(editor)
             tap("q")
             awaitText(editor, "日本みとろにq")
@@ -530,6 +551,7 @@ class TouchInputTest {
             requestKeyboard(editor)
             awaitKey("q")
             tap("あ")
+            awaitKey("A")
             flick("q", up = true)
             flick(",", up = true)
             flick(".", up = true)
@@ -537,6 +559,7 @@ class TouchInputTest {
             tap("-")
             awaitText(editor, "Q!?/-")
             heldShiftLetter("n")
+            awaitText(editor, "Q!?/-N")
             tap("i")
             awaitText(editor, "Q!?/-Ni")
             awaitNoComposition(editor)
@@ -549,7 +572,7 @@ class TouchInputTest {
             requestKeyboard(editor)
             awaitKey("q")
             tap("あ")
-            device.waitForIdle()
+            awaitKey("A")
             val box = Rect().also(awaitKey("q")::getBoundsInScreen)
             val idlePixels = checkNotNull(flickGuidePixels(box))
             val down = SystemClock.uptimeMillis()
@@ -612,7 +635,6 @@ class TouchInputTest {
         launch().use { scenario ->
             val editor = scenario.editorStartingWith("送信")
             requestKeyboard(editor)
-            device.waitForIdle()
             val layoutSwitch = Rect().also(awaitKey("10キーへ切替")::getBoundsInScreen)
             val distance = minOf(layoutSwitch.width(), layoutSwitch.height())
             assertTrue("配列切替キーから地球儀へフリックできません", device.swipe(
@@ -620,26 +642,28 @@ class TouchInputTest {
                 layoutSwitch.centerX() + distance, layoutSwitch.centerY(), 10,
             ))
             // OS の ListView／RecyclerView や選択マークの実装には依存しません。
-            fun selectedImeRow(): AccessibilityNodeInfo? = automation.windows.firstNotNullOfOrNull { window ->
-                val root = window.root ?: return@firstNotNullOfOrNull null
-                if (root.packageName?.toString() != "android") return@firstNotNullOfOrNull null
-                val nodes = accessibilityDescendants(root).filter { it.isVisibleToUser }.toList()
-                if (nodes.none { it.text?.toString() == "HerissonSKK (for Android)" })
-                    return@firstNotNullOfOrNull null
-                nodes.firstOrNull { row ->
-                    row.isClickable && row.isEnabled && accessibilityDescendants(row).any { it.isChecked || it.isSelected } &&
-                        accessibilityDescendants(row).any {
+            fun pickerNodes(): List<AccessibilityNodeInfo> = automation.windows.asSequence().mapNotNull { it.root }
+                .filter { it.packageName?.toString() == "android" }
+                .map { root -> accessibilityDescendants(root).filter { it.isVisibleToUser }.toList() }
+                .firstOrNull { nodes -> nodes.any { it.text?.toString() == "HerissonSKK (for Android)" } }.orEmpty()
+            var selected: Rect? = null
+            awaitCondition("入力方法選択画面の選択中の行が操作可能") {
+                val row = pickerNodes().firstOrNull { node ->
+                    node.isClickable && node.isEnabled && accessibilityDescendants(node).any { it.isChecked || it.isSelected } &&
+                        accessibilityDescendants(node).any {
                             it.text?.toString() in listOf("HerissonSKK (for Android)", "日本語・SKK")
                         }
                 }
+                selected = row?.let { Rect().also(it::getBoundsInScreen) }?.takeUnless { it.isEmpty }
+                selected != null
             }
-            awaitCondition("入力方法選択画面の選択中の行が見つかりません") { selectedImeRow() != null }
             assertEquals("選択前に既定IMEが変わりました", selectedBefore,
                 shell("settings get secure default_input_method").trim())
-            val selected = Rect().also(requireNotNull(selectedImeRow())::getBoundsInScreen)
-            assertTrue(device.click(selected.centerX(), selected.centerY()))
-            awaitCondition("選択後に入力方法選択画面が閉じません") { selectedImeRow() == null }
-            awaitKey("10キーへ切替")
+            val bounds = checkNotNull(selected)
+            assertTrue("選択中の IME にタップを配送できません: $bounds", device.click(bounds.centerX(), bounds.centerY()))
+            awaitCondition("選択後に入力方法選択画面が閉じる") { pickerNodes().isEmpty() }
+            awaitEditorReady(editor, UI_TIMEOUT_MS)
+            device.awaitInitialImeKey(automation, "10キーへ切替")
             assertEquals("同じIMEの再選択で既定IMEが変わりました", selectedBefore,
                 shell("settings get secure default_input_method").trim())
         }
@@ -655,17 +679,11 @@ class TouchInputTest {
     }
 
     private fun tap(label: String) {
-        // ノードは表示アニメーション中にも現れるため、画面が落ち着いてから座標を取得します。
-        device.waitForIdle()
-        val node = awaitNode(label, exact = true)
-        val bounds = Rect().also(node::getBoundsInScreen)
-        assertTrue("キーをタップできません: $label $bounds", !bounds.isEmpty && node.isVisibleToUser)
-        device.click(bounds.centerX(), bounds.centerY())
-        instrumentation.waitForIdleSync()
+        val bounds = Rect().also(awaitNode(label, exact = true, actionable = true)::getBoundsInScreen)
+        assertTrue("「$label」のタップを配送できません: $bounds", device.click(bounds.centerX(), bounds.centerY()))
     }
 
     private fun saveScreenshot(name: String) {
-        device.waitForIdle()
         automation.takeScreenshot()?.let { bitmap ->
             java.io.File(instrumentation.targetContext.getExternalFilesDir(null), name).outputStream().use {
                 bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
@@ -683,11 +701,11 @@ class TouchInputTest {
         idlePixels: List<Pair<Int, Int>>? = null,
     ): FlickGuideColors {
         var observed: FlickGuideColors? = null
-        awaitCondition("フリックガイドの位置または強調行が一致しません: $selectedRow, $anchor") {
-            val pixels = flickGuidePixels(anchor) ?: return@awaitCondition false
-            if (pixels == idlePixels) return@awaitCondition false
+        device.awaitUiStep(UI_TIMEOUT_MS, "フリックガイドの描画", "座標=$anchor、強調行=$selectedRow、配色=$colors",
+            observe = { flickGuidePixels(anchor) }) { pixels ->
+            if (pixels == null || pixels == idlePixels) return@awaitUiStep false
             val palette = colors ?: FlickGuideColors(pixels[selectedRow].first, pixels[(selectedRow + 1) % 3].first)
-            if (palette.selected == palette.inactive) return@awaitCondition false
+            if (palette.selected == palette.inactive) return@awaitUiStep false
             val matches = pixels.withIndex().all { (row, pair) ->
                 val expected = if (row == selectedRow) palette.selected else palette.inactive
                 pair.first == expected && pair.second == expected
@@ -724,7 +742,6 @@ class TouchInputTest {
     }
 
     private fun heldShiftLetter(letter: String) {
-        device.waitForIdle()
         val shift = Rect().also(awaitKey("Shift")::getBoundsInScreen)
         val key = Rect().also(awaitKey(letter)::getBoundsInScreen)
         val down = SystemClock.uptimeMillis()
@@ -748,46 +765,51 @@ class TouchInputTest {
             intArrayOf(0, 1), listOf(shift, key))
         inject(MotionEvent.ACTION_POINTER_UP, intArrayOf(0, 1), listOf(shift, key))
         inject(MotionEvent.ACTION_UP, intArrayOf(1), listOf(key))
-        instrumentation.waitForIdleSync()
     }
 
     private fun flick(label: String, up: Boolean) {
-        device.waitForIdle()
         val node = awaitKey(label)
         val bounds = Rect().also(node::getBoundsInScreen)
         val distance = (bounds.height() * 0.7f).toInt().coerceAtLeast(12)
         assertTrue(device.swipe(bounds.centerX(), bounds.centerY(), bounds.centerX(),
             bounds.centerY() + if (up) -distance else distance, 5))
-        instrumentation.waitForIdleSync()
     }
 
     private fun tapTextPrefix(prefix: String) {
-        device.waitForIdle()
-        val node = awaitNode(prefix, exact = false)
-        val bounds = Rect().also(node::getBoundsInScreen)
-        assertTrue("候補をタップできません: $prefix $bounds", !bounds.isEmpty && node.isVisibleToUser)
-        device.click(bounds.centerX(), bounds.centerY())
-        instrumentation.waitForIdleSync()
+        val bounds = Rect().also(awaitNode(prefix, exact = false, actionable = true)::getBoundsInScreen)
+        assertTrue("候補「$prefix」のタップを配送できません: $bounds", device.click(bounds.centerX(), bounds.centerY()))
     }
 
-    private fun awaitKey(label: String): AccessibilityNodeInfo = awaitNode(label, exact = true)
+    private fun awaitKey(label: String): AccessibilityNodeInfo = awaitNode(label, exact = true, actionable = true)
 
-    private fun awaitNode(value: String, exact: Boolean, visibleOnly: Boolean = true): AccessibilityNodeInfo {
+    private fun awaitNode(
+        value: String,
+        exact: Boolean,
+        visibleOnly: Boolean = true,
+        actionable: Boolean = false,
+    ): AccessibilityNodeInfo {
         var found: AccessibilityNodeInfo? = null
-        awaitCondition("タッチUIに「$value」がありません") {
-            found = automation.windows.asSequence().mapNotNull { it.root }
-                .filter { it.packageName?.toString() == SKK_PACKAGE }
-                .flatMap { it.findAccessibilityNodeInfosByText(value).asSequence() }
-                .firstOrNull { node ->
-                    val text = node.text?.toString().orEmpty()
-                    val description = node.contentDescription?.toString().orEmpty()
-                    (!visibleOnly || node.isVisibleToUser) && (if (exact) text == value || description == value
-                    else text.startsWith(value) || description.startsWith(value))
-                }
+        awaitCondition("タッチUIに「$value」があります（完全一致=$exact、操作可能=$actionable）") {
+            found = findNode(value, exact, visibleOnly, actionable)
             found != null
         }
         return checkNotNull(found)
     }
+
+    private fun findNode(value: String, exact: Boolean, visibleOnly: Boolean, actionable: Boolean = false) =
+        automation.windows.asSequence().mapNotNull { it.root }
+            .filter { it.packageName?.toString() == SKK_PACKAGE }
+            .flatMap { it.findAccessibilityNodeInfosByText(value).asSequence() }
+            .firstOrNull { node ->
+                fun matches(): Boolean {
+                    val text = node.text?.toString().orEmpty()
+                    val description = node.contentDescription?.toString().orEmpty()
+                    return (!visibleOnly || node.isVisibleToUser) && (if (exact) text == value || description == value
+                        else text.startsWith(value) || description.startsWith(value))
+                }
+                matches() && (!actionable || (node.refresh() && matches() && node.isEnabled &&
+                    !Rect().also(node::getBoundsInScreen).isEmpty))
+            }
 
     private fun awaitImeText(value: String) = awaitCondition("IMEに「$value」が表示されません") {
         imeTextContains(value)
@@ -799,17 +821,21 @@ class TouchInputTest {
             root.findAccessibilityNodeInfosByText(value).isNotEmpty()
     }
 
-    private fun awaitNoComposition(editor: EditText) = assertTrue("候補タップで確定されません",
-        awaitEditorState(editor, UI_TIMEOUT_MS) {
-            android.view.inputmethod.BaseInputConnection.getComposingSpanStart(editor.text) == -1
-        },
-    )
+    private fun awaitNoComposition(editor: EditText) = expectEditorState(
+        editor, UI_TIMEOUT_MS, "確定", "未確定範囲なし",
+    ) {
+        android.view.inputmethod.BaseInputConnection.getComposingSpanStart(editor.text) == -1
+    }
 
     // フォーカス取得だけでは表示を要求しないため、入力先アプリとして明示的に要求します。
-    private fun requestKeyboard(editor: EditText) = instrumentation.runOnMainSync {
-        editor.requestFocus()
-        editor.context.getSystemService(InputMethodManager::class.java)
-            .showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+    private fun requestKeyboard(editor: EditText, label: String = "q") {
+        awaitEditorReady(editor, UI_TIMEOUT_MS) { instrumentation.runOnMainSync { editor.requestFocus() } }
+        var requested = false
+        instrumentation.runOnMainSync {
+            requested = editor.context.getSystemService(InputMethodManager::class.java)
+                .showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+        }
+        device.awaitInitialImeKey(automation, label, showRequested = requested)
     }
 
     private fun launch(): ActivityScenario<InputTestActivity> = ActivityScenario.launch(
@@ -845,8 +871,13 @@ class TouchInputTest {
 
     private fun awaitText(view: TextView, expected: String) = awaitEditorText(view, expected, UI_TIMEOUT_MS)
 
-    private fun awaitCondition(message: String, block: () -> Boolean) =
-        assertTrue(message, device.wait(Condition<UiDevice, Boolean> { block() }, UI_TIMEOUT_MS))
+    private fun awaitCondition(expected: String, block: () -> Boolean) {
+        val started = SystemClock.elapsedRealtime()
+        if (!device.waitForUiState(UI_TIMEOUT_MS, block)) {
+            throw AssertionError(stepTimeout("タッチUIの待機", expected,
+                "条件未成立。窓=${automation.windowObservation()}", started, UI_TIMEOUT_MS))
+        }
+    }
 
     private fun shell(command: String): String = android.os.ParcelFileDescriptor.AutoCloseInputStream(
         automation.executeShellCommand(command),

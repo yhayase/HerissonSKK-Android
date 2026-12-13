@@ -127,8 +127,8 @@ class CustomizationSettingsUiTest {
             cleanup { if (::store.isInitialized) store.close() }
             val drained = cleanup {
                 executor.shutdown()
-                assertTrue("設定の書き込み終了を待てません: ${fixture.path}",
-                    executor.awaitTermination(10, TimeUnit.SECONDS))
+                val terminated = executor.awaitTermination(10, TimeUnit.SECONDS)
+                assertTrue("${fixture.path} の後始末の期待値=書き込み終了、最後の観測値=$executor", terminated)
             }
             if (indexClosed && drained) {
                 cleanup { context.deleteSharedPreferences(preferences) }
@@ -144,7 +144,7 @@ class CustomizationSettingsUiTest {
         chooseCandidateLabelsWithKeyboard("1234567")
         assertStatus("変更はまだ保存されていません")
         assertEquals("asdfjkl", savedSettings().candidateDisplay.labels)
-        activateWithKeyboard(withId(R.id.settings_save))
+        returnToSettings("候補ラベルの保存後") { activateWithKeyboard(withId(R.id.settings_save)) }
         assertTitle("設定")
         assertEquals("1234567", savedSettings().candidateDisplay.labels)
 
@@ -154,7 +154,9 @@ class CustomizationSettingsUiTest {
         assertStatus("変更はまだ保存されていません")
         key(KeyEvent.KEYCODE_BACK)
         assertDialogText("変更を保存しますか？")
-        activateWithKeyboard(allOf(withId(android.R.id.button2), withText("破棄")), dialog = true)
+        returnToSettings("候補ラベルの変更の破棄後") {
+            activateWithKeyboard(allOf(withId(android.R.id.button2), withText("破棄")), dialog = true)
+        }
         assertTitle("設定")
         assertEquals("1234567", savedSettings().candidateDisplay.labels)
 
@@ -166,13 +168,13 @@ class CustomizationSettingsUiTest {
         assertStatus("標準値を表示しています。保存すると反映します。")
         assertCandidateLabels("asdfjkl")
         assertEquals("1234567", savedSettings().candidateDisplay.labels)
-        activateWithKeyboard(withId(R.id.settings_save))
+        returnToSettings("候補ラベルの標準値の保存後") { activateWithKeyboard(withId(R.id.settings_save)) }
         assertTitle("設定")
 
         openCandidatesWithKeyboard()
         assertCandidateLabels("asdfjkl")
         assertEquals("asdfjkl", savedSettings().candidateDisplay.labels)
-        key(KeyEvent.KEYCODE_BACK)
+        returnToSettings("未変更の候補設定を閉じた後") { key(KeyEvent.KEYCODE_BACK) }
         assertTitle("設定")
     }
 
@@ -202,7 +204,7 @@ class CustomizationSettingsUiTest {
         pressDialogButton(android.R.id.button3, "キャンセル")
         onView(withText("ka → か゚")).check(matches(isDisplayed()))
         assertEquals(CustomizationProfile.STANDARD, savedSettings().profile)
-        onView(withId(R.id.settings_save)).perform(click())
+        returnToSettings("ローマ字規則の保存後") { onView(withId(R.id.settings_save)).perform(click()) }
         assertTitle("設定")
 
         openPage("ローマ字の打ち方")
@@ -219,16 +221,46 @@ class CustomizationSettingsUiTest {
         assertStatus("標準値を表示しています。保存すると反映します。")
         onView(withText("ka → か゚")).check(doesNotExist())
         assertEquals(CustomizationProfile.CUSTOM, savedSettings().profile)
-        onView(withId(R.id.settings_save)).perform(click())
+        returnToSettings("ローマ字規則の標準値の保存後") { onView(withId(R.id.settings_save)).perform(click()) }
         assertTitle("設定")
         assertEquals(CustomizationProfile.STANDARD, savedSettings().profile)
         assertTrue(savedSettings().customRules.isEmpty())
     }
 
     private fun openCandidatesWithKeyboard() {
-        activateWithKeyboard(preferenceRow("候補の表示と選び方"))
-        assertTitle("候補の表示と選び方")
+        val title = "候補の表示と選び方"
+        activateWithKeyboard(preferenceRow(title))
+        // Enter の処理が終わっても、遷移先の Activity が表示されるまで時間がかかることがあります。
+        awaitCustomizationWindow(title)
+        assertTitle(title)
         onView(withId(R.id.settings_save)).check(matches(isEnabled()))
+    }
+
+    private fun awaitCustomizationWindow(title: String) {
+        val lifecycle = ActivityLifecycleMonitorRegistry.getInstance()
+        val timeoutMillis = 15_000L
+        val startedAt = SystemClock.uptimeMillis()
+        val deadline = startedAt + timeoutMillis
+        var observed = ""
+        do {
+            var ready = false
+            instrumentation.runOnMainSync {
+                val resumed = lifecycle.getActivitiesInStage(Stage.RESUMED)
+                val focused = resumed.any { it is CustomizationSettingsActivity && it.hasWindowFocus() }
+                val observedAt = SystemClock.uptimeMillis()
+                ready = focused && observedAt <= deadline
+                observed = resumed.joinToString(prefix = "[", postfix = "]") {
+                    "${it.javaClass.simpleName}(windowFocus=${it.hasWindowFocus()})"
+                } + "（開始から ${observedAt - startedAt} ms）"
+            }
+            if (ready) return
+            val remaining = deadline - SystemClock.uptimeMillis()
+            if (remaining > 0) SystemClock.sleep(minOf(50L, remaining))
+        } while (SystemClock.uptimeMillis() < deadline)
+        throw AssertionError(
+            "「$title」への遷移の期待値=${timeoutMillis} ms 以内に CustomizationSettingsActivity が RESUMED かつウィンドウにフォーカスあり、" +
+                "最後の RESUMED の観測値=$observed",
+        )
     }
 
     private fun chooseCandidateLabelsWithKeyboard(expected: String) {
@@ -272,7 +304,9 @@ class CustomizationSettingsUiTest {
                 matched = focused?.let { target.matches(it) && it.isFocused && it.isShown && it.isEnabled } == true
             }
             if (matched) return
-            check(visited.size < 40 && visited.add(focused)) { "Tab で対象に移動できません: $target" }
+            check(visited.size < 40 && visited.add(focused)) {
+                "Tab のフォーカスの期待値=$target、最後の観測値=$focused、確認済み=${visited.size} 件、ダイアログ=$dialog"
+            }
             key(KeyEvent.KEYCODE_TAB)
         }
     }
@@ -317,6 +351,10 @@ class CustomizationSettingsUiTest {
     private fun assertStatus(text: String) =
         onView(withId(R.id.settings_status)).check(matches(allOf(withText(text), isDisplayed())))
 
+    private fun returnToSettings(stage: String, action: () -> Unit) {
+        awaitSettingsFinished(CustomizationSettingsActivity::class.java, stage, action)
+    }
+
     private fun assertDialogText(text: String) = onView(withText(text)).inRoot(isDialog()).check(matches(isDisplayed()))
 
     private fun assertResetDialog() {
@@ -332,7 +370,8 @@ class CustomizationSettingsUiTest {
         return CustomizationStore(settingsFile, worker, callback).use { persisted ->
             persisted.loadAsync()
             onIdle()
-            assertEquals(CustomizationStoreStatus.Ready::class.java, persisted.status.javaClass)
+            assertEquals("保存済み設定 ${settingsFile.path} の再読込", CustomizationStoreStatus.Ready::class.java,
+                persisted.status.javaClass)
             persisted.snapshot
         }
     }

@@ -11,11 +11,12 @@ import shlex
 import shutil
 import subprocess
 import sys
-import time
 import uuid
 
 
 sys.dont_write_bytecode = True
+
+from emulator_state import wait_for_ime_state, wait_for_process_exit, wait_for_selected_ime
 
 PACKAGE = "se.haya.skk"
 TEST_PACKAGE = f"{PACKAGE}.test"
@@ -95,7 +96,7 @@ def main():
         ime_state_touched = True
         quiesce_ime(adb, fallback)
         adb("shell", "am", "force-stop", PACKAGE)
-        wait_for_process_exit(adb)
+        wait_for_process_exit(adb, PACKAGE)
 
         mutation_started = True
         phase_results["install_baseline"] = adb("install", "-r", "-d", str(baseline_apk), timeout=600)
@@ -116,7 +117,7 @@ def main():
             try:
                 quiesce_ime(adb, fallback)
                 adb("shell", "am", "force-stop", PACKAGE)
-                wait_for_process_exit(adb)
+                wait_for_process_exit(adb, PACKAGE)
                 phase_results["recovery_install_current"] = adb(
                     "install", "-r", str(current_apk), timeout=600)
                 current_restored = True
@@ -125,6 +126,7 @@ def main():
         if mutation_started and current_restored:
             try:
                 adb("shell", "am", "force-stop", PACKAGE)
+                wait_for_process_exit(adb, PACKAGE)
                 cleanup_fixture(adb, fixture_id)
             except BaseException as error:
                 recovery_errors.append(f"fixture の削除: {error}")
@@ -296,9 +298,10 @@ def quiesce_ime(adb, fallback):
     selected = adb("shell", "settings", "get", "secure", "default_input_method").strip()
     if selected != fallback:
         adb("shell", "ime", "set", fallback)
+        wait_for_selected_ime(adb, fallback)
     if IME in adb("shell", "ime", "list", "-s").splitlines():
         adb("shell", "ime", "disable", IME)
-    wait_for_ime_state(adb, fallback, False)
+    wait_for_ime_state(adb, IME, fallback, False)
 
 
 def restore_ime_state(adb, previous, enabled):
@@ -308,25 +311,7 @@ def restore_ime_state(adb, previous, enabled):
         adb("shell", "ime", "set", previous)
     if not enabled:
         adb("shell", "ime", "disable", IME)
-    wait_for_ime_state(adb, previous if previous and previous != "null" else None, enabled)
-
-
-def wait_for_ime_state(adb, selected, enabled):
-    for _ in range(50):
-        actual_selected = adb("shell", "settings", "get", "secure", "default_input_method").strip()
-        actual_enabled = IME in adb("shell", "ime", "list", "-s").splitlines()
-        if (selected is None or actual_selected == selected) and actual_enabled == enabled:
-            return
-        time.sleep(0.1)
-    raise RuntimeError("IME の選択・有効状態が安定しませんでした")
-
-
-def wait_for_process_exit(adb):
-    for _ in range(50):
-        if not adb("shell", "pidof", PACKAGE, check=False).strip():
-            return
-        time.sleep(0.1)
-    raise RuntimeError("試験対象プロセスが停止しませんでした")
+    wait_for_ime_state(adb, IME, previous if previous and previous != "null" else None, enabled)
 
 
 def cleanup_fixture(adb, fixture_id):

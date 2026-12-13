@@ -17,6 +17,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import se.haya.skk.core.DictionaryQuery
 import se.haya.skk.core.dictionary.BackupRecord
 import se.haya.skk.core.dictionary.COMPLETE_DICTIONARY_BACKUP_VERSION
@@ -52,13 +53,15 @@ class DictionaryCrashRecoveryTest {
         val barrier = CountDownLatch(1)
         val connected = CountDownLatch(1)
         val binderDied = CountDownLatch(1)
-        var childPid: Int? = null
+        val childPid = AtomicReference<Int>()
+        val lastResponse = AtomicReference<String>("通知なし")
         var connectedComponent: ComponentName? = null
         var remote: Messenger? = null
         var bound = false
         val callback = Messenger(Handler(Looper.getMainLooper()) { message ->
+            lastResponse.set("what=${message.what}, pid=${message.data.getInt(DictionaryCrashTestService.CHILD_PID, NO_PID)}")
             if (message.what == DictionaryCrashTestService.ROWS_CHANGED) {
-                childPid = message.data.getInt(DictionaryCrashTestService.CHILD_PID, NO_PID)
+                childPid.set(message.data.getInt(DictionaryCrashTestService.CHILD_PID, NO_PID))
                 barrier.countDown()
             }
             true
@@ -89,21 +92,25 @@ class DictionaryCrashRecoveryTest {
             val oldBytes = SQLiteDictionaryRepository(context, databaseName).use { export(it) }
             val oldRevision = SQLiteDictionaryRepository(context, databaseName).use { it.dictionaryRevision() }
             bound = context.bindService(Intent().setComponent(serviceComponent), connection, Context.BIND_AUTO_CREATE)
-            assertTrue("クラッシュ試験サービスへ接続できません", bound)
-            assertTrue("サービス接続がタイムアウトしました", connected.await(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+            assertTrue("bindService の期待値=true、観測値=$bound、service=$serviceComponent", bound)
+            val serviceConnected = connected.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            assertTrue("サービス接続の期待値=$serviceComponent の通知、最後の観測値=$connectedComponent", serviceConnected)
             assertEquals(serviceComponent, connectedComponent)
             remote!!.send(Message.obtain(null, operation).apply {
                 data = Bundle().apply { putString(DictionaryCrashTestService.DATABASE_NAME, databaseName) }
                 replyTo = callback
             })
-            assertTrue("作業プロセスが行更新後の停止点へ到達しません", barrier.await(TIMEOUT_SECONDS, TimeUnit.SECONDS))
+            val reachedBarrier = barrier.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            assertTrue("操作 $operation の停止点の期待値=ROWS_CHANGED、最後の観測値=${lastResponse.get()}", reachedBarrier)
             context.unbindService(connection)
             bound = false
             // BIND_AUTO_CREATE による再起動を防いだ後、終了直前の PID を再確認します。
-            val verifiedPid = verifyChildPid(requireNotNull(childPid) { "作業プロセスから PID が届きません" })
+            val verifiedPid = verifyChildPid(requireNotNull(childPid.get()) { "作業プロセスから PID が届きません" })
             Process.killProcess(verifiedPid)
-            assertTrue("作業プロセスの Binder 終了が届きません", binderDied.await(TIMEOUT_SECONDS, TimeUnit.SECONDS))
-            await("作業プロセスの終了") { !childProcessExists() }
+            val notified = binderDied.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            assertTrue("作業プロセスの期待値=Binder 終了通知、観測値=通知:$notified, pid:$verifiedPid, 実行中:${runningChildPid()}",
+                notified)
+            awaitChildProcessExit("作業プロセスの終了")
             if (operation == DictionaryCrashTestService.RESTORE_AFTER_COMMIT) {
                 assertRestoredFixture(databaseName, oldRevision)
             } else {
@@ -122,9 +129,9 @@ class DictionaryCrashRecoveryTest {
             try {
                 if (bound) context.unbindService(connection)
                 context.stopService(Intent().setComponent(serviceComponent))
-                val knownOrRunningChild = childPid?.takeIf(::isVerifiedChildPid) ?: runningChildPid()
+                val knownOrRunningChild = childPid.get()?.takeIf(::isVerifiedChildPid) ?: runningChildPid()
                 if (knownOrRunningChild != null) Process.killProcess(knownOrRunningChild)
-                await("作業プロセスの後始末") { !childProcessExists() }
+                awaitChildProcessExit("作業プロセスの後始末")
                 check(java.io.File(context.cacheDir, "crash-$databaseName").let { !it.exists() || it.deleteRecursively() })
                 check(context.deleteDatabase(databaseName)) { "試験用データベースを削除できません" }
             } catch (failure: Throwable) {
@@ -197,7 +204,8 @@ class DictionaryCrashRecoveryTest {
 
     private fun verifyChildPid(pid: Int): Int {
         assertNotEquals("作業プロセスが計測プロセスと同一です", Process.myPid(), pid)
-        assertTrue("作業 PID が宣言済みの同一 UID 子プロセスではありません", isVerifiedChildPid(pid))
+        assertTrue("終了対象の期待値=$childProcessName (uid=$appUid)、観測値=通知された pid:$pid, 実行中:${runningChildPid()}",
+            isVerifiedChildPid(pid))
         return pid
     }
 
@@ -209,16 +217,18 @@ class DictionaryCrashRecoveryTest {
         it.uid == appUid && it.processName == childProcessName && it.pid != Process.myPid()
     }?.pid
 
-    private fun childProcessExists(): Boolean = runningChildPid() != null
-
     @Suppress("DEPRECATION")
     private fun runningProcesses(): List<ActivityManager.RunningAppProcessInfo> =
         (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).runningAppProcesses.orEmpty()
 
-    private fun await(name: String, condition: () -> Boolean) {
+    private fun awaitChildProcessExit(stage: String) {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS)
-        while (!condition() && System.nanoTime() < deadline) Thread.sleep(POLL_MILLIS)
-        check(condition()) { "$name がタイムアウトしました" }
+        var pid = runningChildPid()
+        while (pid != null && System.nanoTime() < deadline) {
+            Thread.sleep(POLL_MILLIS)
+            pid = runningChildPid()
+        }
+        assertEquals("$stage 後の $childProcessName の PID", null, pid)
     }
 
     private fun document(text: String) = SkkDictionaryCodec.parseText(text)

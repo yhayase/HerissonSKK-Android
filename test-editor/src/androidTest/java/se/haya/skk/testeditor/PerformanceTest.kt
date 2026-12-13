@@ -12,6 +12,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -30,8 +32,9 @@ import java.util.concurrent.TimeoutException
 @RunWith(AndroidJUnit4::class)
 class PerformanceTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
-    private val automation get() = instrumentation.uiAutomation
+    private val automation by lazy { instrumentation.awaitUiAutomation() }
     private val target = "se.haya.skk.benchmark"
+    private val device by lazy { UiDevice.getInstance(instrumentation) }
 
     @Test fun measure() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("performance") == "true")
@@ -43,6 +46,28 @@ class PerformanceTest {
         require(fallback.matches(Regex("[A-Za-z0-9_.$/]+")) && fallback.substringBefore('/') != target)
         val startupSamples = sampleCount("startup_samples", 30, 30)
         val inputSamples = sampleCount("input_samples", 1000, 1000)
+        withBenchmarkKeyboard { measure(fallback, startupSamples, inputSamples) }
+    }
+
+    private fun withBenchmarkKeyboard(block: () -> Unit) {
+        val previous = shell("settings get secure show_ime_with_hard_keyboard").trim()
+        require(previous.isEmpty() || previous == "null" || previous.all(Char::isDigit)) {
+            "画面キーボードのシステム設定を読み取れません: $previous"
+        }
+        java.io.Closeable {
+            if (previous != "1") {
+                if (previous.isEmpty() || previous == "null") shell("settings delete secure show_ime_with_hard_keyboard")
+                else shell("settings put secure show_ime_with_hard_keyboard $previous")
+            }
+        }.use {
+            if (previous != "1") shell("settings put secure show_ime_with_hard_keyboard 1")
+            device.awaitUiStep(UI_TIMEOUT_MS, "測定用の画面キーボード設定", "物理接続時も表示する設定=1",
+                observe = { shell("settings get secure show_ime_with_hard_keyboard").trim() }) { it == "1" }
+            withTouchKeysThroughSettings(instrumentation, target, block)
+        }
+    }
+
+    private fun measure(fallback: String, startupSamples: Int, inputSamples: Int) {
         val cold = mutableListOf<Double>()
         val warm = mutableListOf<Double>()
         for ((name, samples) in listOf("cold" to cold, "warm" to warm)) {
@@ -52,9 +77,9 @@ class PerformanceTest {
                     shell("ime set $fallback")
                     awaitBoundIme(fallback)
                     shell("am force-stop $target")
-                    assertTrue("初回起動の前に IME が起動しています", shell("pidof $target").isBlank())
+                    awaitImeProcess(running = false)
                 } else {
-                    assertTrue("起動済みの IME が終了しています", shell("pidof $target").isNotBlank())
+                    awaitImeProcess(running = true)
                 }
                 val started = SystemClock.elapsedRealtimeNanos()
                 if (name == "cold") {
@@ -83,24 +108,33 @@ class PerformanceTest {
             val samples = mutableListOf<Double>()
             repeat(20 + inputSamples) { index ->
                 val drawn = CountDownLatch(1)
+                val expected = "あ".repeat(index + 1)
+                val last = java.util.concurrent.atomic.AtomicReference("未描画")
                 var elapsed = 0.0
                 var started = 0L
                 lateinit var listener: ViewTreeObserver.OnDrawListener
                 instrumentation.runOnMainSync {
-                    val length = editor.length() + 1
                     listener = ViewTreeObserver.OnDrawListener {
-                        if (editor.length() == length && drawn.count > 0) {
-                            elapsed = (SystemClock.elapsedRealtimeNanos() - started) / 1e6
-                            drawn.countDown()
+                        val observedAt = SystemClock.elapsedRealtimeNanos()
+                        if (drawn.count > 0) {
+                            if (android.text.TextUtils.equals(editor.text, expected)) {
+                                elapsed = (observedAt - started) / 1e6
+                                drawn.countDown()
+                            } else {
+                                last.set("描画本文=「${editor.text}」")
+                            }
                         }
                     }
                     editor.viewTreeObserver.addOnDrawListener(listener)
                 }
+                val waitStarted = SystemClock.elapsedRealtime()
                 started = SystemClock.elapsedRealtimeNanos()
                 try {
                     key(KeyEvent.KEYCODE_A)
-                    assertTrue("合成入力が描画されませんでした", drawn.await(5, TimeUnit.SECONDS))
-                    instrumentation.runOnMainSync { assertEquals("あ".repeat(index + 1), editor.text.toString()) }
+                    if (!drawn.await(INPUT_DRAW_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                        throw AssertionError(stepTimeout("入力描画の測定 ${index + 1} 回目", "描画本文=「$expected」",
+                            last.get(), waitStarted, INPUT_DRAW_TIMEOUT_MS))
+                    }
                     if (index >= 20) samples += elapsed
                 } finally {
                     instrumentation.runOnMainSync { editor.viewTreeObserver.removeOnDrawListener(listener) }
@@ -109,7 +143,6 @@ class PerformanceTest {
             report("injection_to_draw_ms", samples)
             memory("after_input")
         }
-        instrumentation.waitForIdleSync()
         memory("editor_closed")
     }
 
@@ -121,18 +154,24 @@ class PerformanceTest {
             scenario.onActivity { activity = it }
             block(activity)
         }
-        instrumentation.waitForIdleSync()
+    }
+
+    private fun awaitImeProcess(running: Boolean) {
+        device.awaitUiStep(UI_TIMEOUT_MS, "測定用のIMEプロセス",
+            "実行中=$running", observe = { shell("pidof $target").trim() }) { it.isNotBlank() == running }
     }
 
     private fun focus(activity: InputTestActivity, editor: EditText) {
-        lateinit var state: EditorState
+        val started = SystemClock.elapsedRealtime()
+        var state: EditorState? = null
         val ready = awaitEditorState(editor, UI_TIMEOUT_MS, action = {
             instrumentation.runOnMainSync { editor.requestFocus() }
         }) {
-            state = editorState(activity, editor)
-            state.ready
+            val manager = activity.getSystemService(InputMethodManager::class.java)
+            editorState(activity, editor).also { state = it }.ready && manager.isActive(editor) && manager.isAcceptingText
         }
-        assertTrue("入力欄のウィンドウとフォーカスが準備できませんでした。$state", ready)
+        if (!ready) throw AssertionError(stepTimeout("測定用の入力欄", "表示とフォーカスの準備が完了",
+            state.toString(), started, UI_TIMEOUT_MS))
     }
 
     private data class EditorState(
@@ -168,10 +207,11 @@ class PerformanceTest {
         shell(command).lineSequence().filter { line -> keys.any { it in line } }.joinToString("\n")
 
     private fun awaitBoundIme(expected: String) {
-        var state = ""
         // 待避先のサービスの bind 完了は dumpsys で確認してから起動時間を測り始めます。
-        val bound = UiDevice.getInstance(instrumentation).waitForUiState(UI_TIMEOUT_MS) {
-            state = diagnostic("dumpsys input_method", listOf("mCurMethodId=", "mCurId=", "mCurMethod="))
+        device.awaitUiStep(UI_TIMEOUT_MS, "待避用 IME の準備",
+            "選択した $expected に bind 済み", observe = {
+                diagnostic("dumpsys input_method", listOf("mCurMethodId=", "mCurId=", "mCurMethod="))
+            }) { state ->
             val lines = state.lineSequence().map(String::trim).toList()
             val selected = lines.any { it == "mCurMethodId=$expected" }
             val connected = lines.any {
@@ -181,17 +221,23 @@ class PerformanceTest {
             val methodCreated = lines.any { it.startsWith("mCurMethod=") && !it.endsWith("=null") }
             selected && connected && methodCreated
         }
-        assertTrue("待避用 IME の接続が確立しませんでした。\n$state", bound)
     }
 
     private fun awaitStatus(activity: InputTestActivity, editor: EditText): Long {
+        val started = SystemClock.elapsedRealtime()
         val automation = automation
         val observed = CompletableFuture<Long>()
+        var showRequested = false
         fun observeStatus() {
             if (!observed.isDone && automation.windows.any { window ->
                     val root = window.root
-                    root?.packageName?.toString() == target &&
-                        root.findAccessibilityNodeInfosByViewId("$target:id/input_status").isNotEmpty()
+                    window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD && root?.packageName?.toString() == target &&
+                        listOf("あ", "ア").any { label ->
+                            root.findAccessibilityNodeInfosByText(label).any { node ->
+                                node.isVisibleToUser && node.isEnabled &&
+                                    (node.text?.toString() == label || node.contentDescription?.toString() == label)
+                            }
+                        }
                 }) {
                 observed.complete(SystemClock.elapsedRealtimeNanos())
             }
@@ -202,9 +248,23 @@ class PerformanceTest {
             }
         }
         val ended = try {
-            // リスナーの登録時点ですでに表示されている場合も、実際に表示を観測した時刻を採用します。
-            observeStatus()
-            observed.get(UI_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            instrumentation.runOnMainSync {
+                showRequested = activity.getSystemService(InputMethodManager::class.java)
+                    .showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+            }
+            // 入力窓の公開を示すイベントが先行した場合も、操作可能なキーを実際に観測した時刻を記録します。
+            val deadline = started + INITIAL_TOUCH_IME_TIMEOUT_MS
+            while (!observed.isDone) {
+                observeStatus()
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0) throw TimeoutException()
+                try {
+                    observed.get(minOf(remaining, 50), TimeUnit.MILLISECONDS)
+                } catch (_: TimeoutException) {
+                    continue
+                }
+            }
+            observed.get()
         } catch (_: TimeoutException) {
             null
         } finally {
@@ -212,9 +272,7 @@ class PerformanceTest {
             observed.cancel(false)
         }
         if (ended != null) return ended
-        val windows = automation.windows.joinToString { window ->
-            "type=${window.type}, package=${window.root?.packageName}, status=${window.root?.findAccessibilityNodeInfosByViewId("$target:id/input_status")?.size}"
-        }
+        val windows = automation.windowObservation()
         val inputMethod = diagnostic("dumpsys input_method", listOf(
             "mCurMethodId=", "mInputStarted=", "mShowInputRequested=", "mDecorViewVisible=",
             "mCandidatesVisibility=", "mSelectedMethodId=", "mCurFocusedWindow=",
@@ -227,8 +285,8 @@ class PerformanceTest {
         ))
         lateinit var editorSnapshot: EditorState
         instrumentation.runOnMainSync { editorSnapshot = editorState(activity, editor) }
-        throw AssertionError("測定用 IME の状態表示が現れませんでした。$editorSnapshot\n" +
-            "$windows\n$inputMethod\n$activities\n$window")
+        throw AssertionError(stepTimeout("測定用 IME の起動", "測定用IMEの入力窓にかなモードキーが表示される",
+            "表示要求=$showRequested、$editorSnapshot\n$windows", started, INITIAL_TOUCH_IME_TIMEOUT_MS) + "\n$inputMethod\n$activities\n$window")
     }
 
     private fun report(name: String, values: List<Double>) {
@@ -267,6 +325,7 @@ class PerformanceTest {
         if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
 
     private companion object {
+        const val INPUT_DRAW_TIMEOUT_MS = 5_000L
         const val UI_TIMEOUT_MS = 10_000L
     }
 }

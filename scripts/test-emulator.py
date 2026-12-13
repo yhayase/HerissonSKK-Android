@@ -7,9 +7,9 @@ import json
 from pathlib import Path
 import re
 import subprocess
-import time
 
 from emulator_instrumentation import instrumentation_succeeded, run_instrumentation
+from emulator_state import select_test_ime, wait_for_ime_state
 
 
 def main():
@@ -20,10 +20,10 @@ def main():
         parser.error("実機の入力設定を変更しないため、専用エミュレーターを指定してください")
     root = Path(__file__).resolve().parents[1]
 
-    def adb(*arguments):
+    def adb(*arguments, timeout=180):
         return subprocess.run(["adb", "-s", args.serial, *arguments], check=True,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              timeout=180).stdout
+                              timeout=timeout).stdout
 
     ime = "se.haya.skk/.SkkInputMethodService"
     previous = adb("shell", "settings", "get", "secure", "default_input_method").strip()
@@ -41,20 +41,16 @@ def main():
         # 選択中の IME を更新すると Android 側に旧接続が残るため、先に切り替えます。
         if previous == ime:
             print(adb("shell", "ime", "set", fallback), end="")
+            wait_for_ime_state(adb, ime, fallback, enabled)
         for apk in apks:
             print(adb("install", "-r", str(root / apk)), end="")
-        deadline = time.monotonic() + 15
-        while ime not in adb("shell", "ime", "list", "-a", "-s").splitlines():
-            if time.monotonic() > deadline:
-                raise SystemExit("IME の登録が反映されませんでした")
-            time.sleep(0.2)
-        print(adb("shell", "ime", "enable", ime), end="")
-        print(adb("shell", "ime", "set", ime), end="")
+        select_test_ime(adb, ime)
         result = run_instrumentation(
             args.serial,
-            "se.haya.skk.testeditor.PhysicalInputTest,se.haya.skk.testeditor.CoreUnicodeTest",
+            ("se.haya.skk.testeditor.PhysicalInputTest,se.haya.skk.testeditor.CoreUnicodeTest,"
+             "se.haya.skk.testeditor.UiAutomationStartupTest"),
             "se.haya.skk.testeditor.test/androidx.test.runner.AndroidJUnitRunner",
-            # CPU が制限された環境では全 17 件に約 410 秒かかります。
+            # CPU が制限された環境では物理入力と Unicode の 17 件に約 410 秒かかります。
             timeout=600,
         )
         report = root / "test-editor/build/reports/emulator-instrumentation.txt"
@@ -81,6 +77,7 @@ def main():
         finally:
             if not enabled:
                 adb("shell", "ime", "disable", ime)
+            wait_for_ime_state(adb, ime, previous if previous and previous != "null" else None, enabled)
 
 
 if __name__ == "__main__":

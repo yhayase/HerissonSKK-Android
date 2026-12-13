@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / "build/reports/android-ci"
 SAF_SETTINGS_TIMEOUT = re.compile(
     r"^\s*(?:INSTRUMENTATION_STATUS: stack=|Caused by: |Suppressed: )?"
-    r"java\.lang\.AssertionError: 辞書管理の保存後に設定画面へ戻りません\s*$",
+    r"java\.lang\.AssertionError: (?:辞書管理の保存後に設定画面へ戻りません\s*$|"
+    r"辞書管理の保存（期待=前面の設定一覧「設定」、)",
     re.MULTILINE,
 )
 CUSTOMIZATION_CLASSES = (

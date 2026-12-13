@@ -94,7 +94,7 @@ class CompleteBackupSafE2eTest {
             selectDownloads()
             setFileName(fileName(backupPath))
             clickDocumentsViewId("android:id/button1", "DocumentsUI の保存ボタンがありません")
-            awaitDocumentsUiClosed()
+            awaitDocumentsUiClosed("完全バックアップの保存先を決定")
             assertAppStatus("完全辞書バックアップを保存しました。")
             assertTrue("完全バックアップが作成されません", readFile(backupPath).isNotEmpty())
 
@@ -112,7 +112,7 @@ class CompleteBackupSafE2eTest {
             clickAppText("完全辞書バックアップから復元")
             awaitDocumentsNode("DocumentsUI が開きません") { it }
             assertTrue("DocumentsUI の戻る操作を送信できません", device.pressBack())
-            awaitDocumentsUiClosed()
+            awaitDocumentsUiClosed("ファイル選択の取り消し")
             assertAppStatus("ファイルの選択を取り消しました。辞書は変更していません。")
             assertEquals(restoredRevision, repository.dictionaryRevision())
 
@@ -125,7 +125,7 @@ class CompleteBackupSafE2eTest {
             clickAppText("完全辞書バックアップから復元")
             selectDownloads()
             openFile(fileName(malformedPath))
-            awaitDocumentsUiClosed()
+            awaitDocumentsUiClosed("不正なバックアップファイルの選択")
             assertAppStatus("バックアップの形式または内容が不正です。 辞書は変更していません。")
             assertEquals(restoredRevision, repository.dictionaryRevision())
             assertEquals(restoredCandidates, manager.readBlocking { manager.lookup(DictionaryQuery("かな")) }.map { it.text })
@@ -142,7 +142,8 @@ class CompleteBackupSafE2eTest {
             cleanup { manager.close() }
             cleanup {
                 serial.shutdown()
-                assertTrue("辞書管理器を終了できません", serial.awaitTermination(10, TimeUnit.SECONDS))
+                val terminated = serial.awaitTermination(10, TimeUnit.SECONDS)
+                assertTrue("辞書管理器の後始末の期待値=終了、最後の観測値=$serial", terminated)
             }
             cleanup { context.deleteDatabase(databaseName) }
             cleanup { removeFiles(backupPath, malformedPath) }
@@ -220,32 +221,42 @@ class CompleteBackupSafE2eTest {
         val latch = CountDownLatch(1)
         var status: DictionaryManagerStatus? = null
         manager.loadAsync { status = it; latch.countDown() }
-        assertTrue("辞書管理器の読込が完了しません", latch.await(CALLBACK_TIMEOUT_SECONDS, TimeUnit.SECONDS))
-        assertTrue("辞書管理器の読込に失敗しました: $status", status is DictionaryManagerStatus.Ready)
+        val delivered = latch.await(CALLBACK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        assertTrue("辞書管理器の読込の期待値=Ready の通知、観測値=通知:$delivered, status:${manager.status}",
+            delivered && status is DictionaryManagerStatus.Ready)
     }
 
     private fun managerSources(manager: DictionaryManager): List<DictionarySourceInfo> {
         val latch = CountDownLatch(1)
         var result: DictionaryManagerWriteResult<List<DictionarySourceInfo>>? = null
         manager.listSources { result = it; latch.countDown() }
-        assertTrue("辞書一覧の取得が完了しません", latch.await(CALLBACK_TIMEOUT_SECONDS, TimeUnit.SECONDS))
-        return (result as DictionaryManagerWriteResult.Applied).value
+        val delivered = latch.await(CALLBACK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        val applied = result as? DictionaryManagerWriteResult.Applied
+        assertTrue("復元後の辞書一覧の期待値=Applied の通知、観測値=通知:$delivered, result:$result",
+            delivered && applied != null)
+        return checkNotNull(applied).value
     }
 
     private fun managerSuppressions(manager: DictionaryManager): CandidateSuppressionSnapshot {
         val latch = CountDownLatch(1)
         var result: DictionaryManagerWriteResult<CandidateSuppressionSnapshot>? = null
         manager.listSuppressions { result = it; latch.countDown() }
-        assertTrue("非表示指定の取得が完了しません", latch.await(CALLBACK_TIMEOUT_SECONDS, TimeUnit.SECONDS))
-        return (result as DictionaryManagerWriteResult.Applied).value
+        val delivered = latch.await(CALLBACK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        val applied = result as? DictionaryManagerWriteResult.Applied
+        assertTrue("復元後の非表示指定の期待値=Applied の通知、観測値=通知:$delivered, result:$result",
+            delivered && applied != null)
+        return checkNotNull(applied).value
     }
 
     private fun restoreFrom(fileName: String, confirm: Boolean) {
         clickAppText("完全辞書バックアップから復元")
         selectDownloads()
         openFile(fileName)
-        awaitDocumentsUiClosed()
-        onView(withText("現在の辞書全体を置き換えます")).inRoot(isDialog()).check(matches(isDisplayed()))
+        awaitDocumentsUiClosed("復元元 $fileName の選択")
+        val title = "現在の辞書全体を置き換えます"
+        val preview = device.wait(Until.hasObject(By.pkg(context.packageName).text(title)), UI_TIMEOUT_MS)
+        if (!preview) throw AssertionError("$fileName を検証した後の期待値=$title\n${visibleWindows()}")
+        onView(withText(title)).inRoot(isDialog()).check(matches(isDisplayed()))
         val action = if (confirm) withText("辞書全体を置き換える") else withId(android.R.id.button2)
         onView(action).inRoot(isDialog()).perform(click())
     }
@@ -265,7 +276,7 @@ class CompleteBackupSafE2eTest {
             }
         }
         assertTrue(
-            "DocumentsUI の保存名を設定できません",
+            "DocumentsUI の保存名の設定を受理することを期待します: file=$fileName, text=${edit.text}",
             edit.performAction(
                 AccessibilityNodeInfo.ACTION_SET_TEXT,
                 Bundle().apply {
@@ -273,7 +284,7 @@ class CompleteBackupSafE2eTest {
                 },
             ),
         )
-        awaitDocumentsNode("DocumentsUI の保存名が更新されません") { root ->
+        awaitDocumentsNode("DocumentsUI の保存名の期待値=$fileName") { root ->
             root.findAccessibilityNodeInfosByViewId("android:id/title").firstOrNull {
                 it.className?.toString() == EditText::class.java.name && it.text?.toString() == fileName
             }
@@ -282,21 +293,26 @@ class CompleteBackupSafE2eTest {
 
     private fun openFile(fileName: String) {
         val picker = awaitDocumentsNode("DocumentsUI が開きません") { it }.packageName.toString()
-        device.findObject(By.pkg(picker).desc(Pattern.compile("List view|リスト表示")))?.click()
+        val listToggle = By.pkg(picker).desc(Pattern.compile("List view|リスト表示"))
+        device.findObject(listToggle)?.let { toggle ->
+            toggle.click()
+            val changed = device.wait(Until.gone(listToggle), UI_TIMEOUT_MS)
+            if (!changed) throw AssertionError("$fileName を開く前の期待値=DocumentsUI のリスト表示\n${visibleWindows()}")
+        }
         val selector = By.pkg(picker).res("android", "title").text(fileName)
         val list = device.wait(Until.findObject(By.res(picker, "dir_list")), UI_TIMEOUT_MS)
-            ?: throw AssertionError("Downloads のファイル一覧がありません")
+            ?: throw AssertionError("$fileName を開く前の期待値=Downloads のファイル一覧\n${visibleWindows()}")
         val file = list.findObject(selector)
             ?: list.scrollUntil(Direction.UP, Until.findObject(selector))
             ?: list.scrollUntil(Direction.DOWN, Until.findObject(selector))
-            ?: throw AssertionError("Downloads にファイルが表示されません: $fileName")
+            ?: throw AssertionError("Downloads のファイル選択の期待値=$fileName\n${visibleWindows()}")
         file.click()
         // ファイル行を選んだ時点で確定する端末と、「開く」が表示される端末があります。
         val open = By.pkg(picker).text(Pattern.compile("開く|Open|OPEN")).enabled(true)
-        assertTrue("ファイル選択後の画面を識別できません: $fileName",
-            device.wait(Condition<UiDevice, Boolean> {
-                automation.windows.none { isDocumentsUi(it.root) } || device.hasObject(open)
-            }, UI_TIMEOUT_MS))
+        val ready = device.wait(Condition<UiDevice, Boolean> {
+            automation.windows.none { isDocumentsUi(it.root) } || device.hasObject(open)
+        }, UI_TIMEOUT_MS)
+        if (!ready) throw AssertionError("$fileName の選択後の期待値=終了または有効な開くボタン\n${visibleWindows()}")
         device.findObject(open)?.click()
     }
 
@@ -320,7 +336,7 @@ class CompleteBackupSafE2eTest {
     private fun assertAppStatus(text: String) {
         val status = withId(R.id.settings_status)
         // 保存先へのストリーム書き込みは Activity の別 executor で実行されます。
-        awaitSettingsDraw(status, text) { (it as TextView).text.toString() == text }
+        awaitSettingsDraw(status, "完全バックアップの結果表示", text) { (it as TextView).text.toString() == text }
         onView(status).check(matches(withText(text))).check(matches(isDisplayed()))
     }
 
@@ -342,10 +358,11 @@ class CompleteBackupSafE2eTest {
         assertTrue(message, node.performAction(AccessibilityNodeInfo.ACTION_CLICK))
     }
 
-    private fun awaitDocumentsUiClosed() {
-        assertTrue("DocumentsUI が結果を返しません", device.wait(
+    private fun awaitDocumentsUiClosed(stage: String) {
+        val closed = device.wait(
             Condition<UiDevice, Boolean> { automation.windows.none { isDocumentsUi(it.root) } }, UI_TIMEOUT_MS,
-        ))
+        )
+        if (!closed) throw AssertionError("$stage の期待値=DocumentsUI が閉じる\n${visibleWindows()}")
     }
 
     private fun awaitDocumentsNode(
@@ -354,11 +371,14 @@ class CompleteBackupSafE2eTest {
     ): AccessibilityNodeInfo = device.wait(Condition<UiDevice, AccessibilityNodeInfo?> {
         automation.windows.asSequence().mapNotNull { it.root }
             .filter(::isDocumentsUi).mapNotNull(find).firstOrNull()
-    }, UI_TIMEOUT_MS) ?: throw AssertionError(message + "\n" + automation.windows.joinToString { window ->
-        "package=${window.root?.packageName}, nodes=${descendants(window.root).map { node ->
-            "${node.viewIdResourceName}:${node.text}:editable=${node.isEditable}"
+    }, UI_TIMEOUT_MS) ?: throw AssertionError("$message\n${visibleWindows()}")
+
+    private fun visibleWindows() = automation.windows.joinToString(prefix = "最後の観測値=[", postfix = "]") { window ->
+        val root = window.root
+        "package=${root?.packageName}, nodes=${descendants(root).map { node ->
+            "${node.viewIdResourceName}:${node.text}:description=${node.contentDescription}:enabled=${node.isEnabled}"
         }.take(16)}"
-    })
+    }
 
     private fun isDocumentsUi(root: AccessibilityNodeInfo?): Boolean =
         root?.packageName?.toString() in DOCUMENTS_UI_PACKAGES

@@ -27,6 +27,7 @@ class InputTestActivity : Activity() {
 
     /** フォーカスと入力接続の変化を試験へ通知します。 */
     interface EditorConnectionEvents {
+        val inputConnectionSerial: Int
         var onEditorConnectionChanged: (() -> Unit)?
     }
 
@@ -62,6 +63,7 @@ class InputTestActivity : Activity() {
             layout.addView(object : EditText(this), ImeConnectionProbe, EditorConnectionEvents {
                 private val connectionSerial = AtomicInteger()
                 private val monitoredSerial = AtomicInteger()
+                override val inputConnectionSerial: Int get() = connectionSerial.get()
                 override val imeConnectionReady: Boolean
                     get() = connectionSerial.get().let { it > 0 && monitoredSerial.get() == it }
                 override var onEditorConnectionChanged: (() -> Unit)? = null

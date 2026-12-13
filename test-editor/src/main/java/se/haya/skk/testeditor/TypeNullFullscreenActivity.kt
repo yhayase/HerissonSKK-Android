@@ -13,8 +13,9 @@ import android.view.inputmethod.InputConnection
 class TypeNullFullscreenActivity : Activity() {
     lateinit var input: View
         private set
-    var inputConnectionCreated = false
+    var inputConnectionStarts = 0
         private set
+    val inputConnectionCreated: Boolean get() = inputConnectionStarts > 0
     var createdInputType = Int.MIN_VALUE
         private set
     internal var onInputConnectionChanged: (() -> Unit)? = null
@@ -42,7 +43,7 @@ class TypeNullFullscreenActivity : Activity() {
             }
 
             override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-                inputConnectionCreated = true
+                inputConnectionStarts++
                 outAttrs.inputType = if (editableInput) InputType.TYPE_CLASS_TEXT else InputType.TYPE_NULL
                 createdInputType = outAttrs.inputType
                 outAttrs.imeOptions = EditorInfo.IME_ACTION_NONE

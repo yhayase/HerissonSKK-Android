@@ -114,8 +114,9 @@ class DictionaryPerformanceAndroidTest {
                     result = it
                     completed.countDown()
                 }
-                assertTrue("個人学習の公開が期限内に完了しません", completed.await(90, TimeUnit.SECONDS))
-                assertEquals(PersonalWriteResult.Applied, result)
+                val published = completed.await(90, TimeUnit.SECONDS)
+                if (!published) throw AssertionError("個人学習の計測の期待値=Applied の通知、最後の観測値=${manager.status}")
+                assertEquals("個人学習の計測での公開結果", PersonalWriteResult.Applied, result)
             }
             assertEquals(fullReadsBeforeLearning, repository.readStats.fullSnapshotReads)
             assertEquals(keyReadsBeforeLearning, repository.readStats.keyReads)
@@ -125,7 +126,8 @@ class DictionaryPerformanceAndroidTest {
         } finally {
             manager.close()
             serial.shutdown()
-            serial.awaitTermination(90, TimeUnit.SECONDS)
+            val terminated = serial.awaitTermination(90, TimeUnit.SECONDS)
+            assertTrue("性能計測後の期待値=辞書管理器の終了、最後の観測値=$serial", terminated)
             pssAfterCloseKb = Debug.getPss()
             // close 後の PSS は GC や OS の回収を強制せず、参考値としてだけ報告します。
             check(databaseName.startsWith("dictionary-performance-"))
@@ -148,8 +150,10 @@ class DictionaryPerformanceAndroidTest {
             status = it
             completed.countDown()
         }
-        assertTrue("辞書読み込みの公開が期限内に完了しません", completed.await(90, TimeUnit.SECONDS))
-        assertTrue(status is DictionaryManagerStatus.Ready)
+        val published = completed.await(90, TimeUnit.SECONDS)
+        if (!published || status !is DictionaryManagerStatus.Ready) {
+            throw AssertionError("初回読込の計測の期待値=Ready の通知、観測値=通知:$published, status:${manager.status}")
+        }
     }
 
     private fun fixture(entryCount: Int): Fixture {

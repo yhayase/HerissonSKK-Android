@@ -70,27 +70,59 @@ class CustomizationRunnerTest(unittest.TestCase):
             if method:
                 arguments += ["--test-method", method]
                 target += f"#{method}"
+            diagnostic_token = "123abc"
+            archive_bytes = b"diagnostic archive\x00\xff"
+            events = []
+
+            def run_adb(command, **_):
+                if command[3:5] == ["shell", "-T"] and " tar " in command[-1]:
+                    events.append("collect")
+                    self.assertEqual(
+                        ["run-as", package, "tar", "-C", "files/ten-key-ui-polish/failures", "-cf", "-", diagnostic_token],
+                        shlex.split(command[-1]),
+                    )
+                    # メソッド指定時は端末に診断がない条件も通し、元のタイムアウトと復元を確認します。
+                    return completed(1, stderr=b"not found") if method else completed(stdout=archive_bytes)
+                return completed(stdout=fallback + "\n")
+
             with self.subTest(target=target, actions=actions), tempfile.TemporaryDirectory() as directory, \
                     mock.patch.dict(os.environ, {"GITHUB_ACTIONS": actions}), \
                     mock.patch.object(sys, "argv", arguments), \
                     mock.patch.object(RUNNER, "__file__", str(Path(directory) / "scripts" / SCRIPT.name)), \
                     mock.patch.object(RUNNER, "load_completion_parser"), \
-                    mock.patch.object(RUNNER.subprocess, "run", return_value=completed(stdout=fallback + "\n")) as adb, \
+                    mock.patch.object(RUNNER.subprocess, "run", side_effect=run_adb) as adb, \
+                    mock.patch.object(RUNNER, "select_test_ime"), \
+                    mock.patch.object(RUNNER, "wait_for_process_exit"), \
                     mock.patch.object(RUNNER, "quiesce_ime") as quiesce, \
                     mock.patch.object(RUNNER, "capture_state", return_value=backup), \
                     mock.patch.object(RUNNER, "reset_dictionary") as reset, \
                     mock.patch.object(RUNNER, "run_instrumentation", side_effect=SystemExit(124)) as instrument, \
-                    mock.patch.object(RUNNER, "restore_state") as restore, \
+                    mock.patch.object(RUNNER, "restore_state", side_effect=lambda *_: events.append("restore")) as restore, \
                     mock.patch.object(RUNNER, "restore_ime_state") as restore_ime, \
-                    mock.patch("builtins.print"):
+                    mock.patch.object(RUNNER, "uuid4", return_value=mock.Mock(hex=diagnostic_token)), \
+                    mock.patch("builtins.print") as output:
                 with self.assertRaises(SystemExit) as error:
                     RUNNER.main()
                 self.assertEqual(124, error.exception.code)
+                ten_key = qualified_class == RUNNER.TEN_KEY_INPUT_TEST
+                options = {"extras": {"tenKeyFailureRun": diagnostic_token}} if ten_key else {}
                 instrument.assert_called_once_with(
                     "emulator-5558", target,
                     f"{package}.test/androidx.test.runner.AndroidJUnitRunner",
-                    timeout=timeout,
+                    timeout=timeout, **options,
                 )
+                archives = list(Path(directory).rglob("ten-key-failure-artifacts.tar"))
+                if ten_key:
+                    self.assertEqual(["collect", "restore"], events)
+                    if method:
+                        self.assertEqual([], archives)
+                        self.assertTrue(any("診断を回収できません" in call.args[0] for call in output.call_args_list))
+                    else:
+                        self.assertEqual(1, len(archives))
+                        self.assertEqual(archive_bytes, archives[0].read_bytes())
+                else:
+                    self.assertNotIn("collect", events)
+                    self.assertEqual([], archives)
                 commands = [tuple(call.args[0][3:]) for call in adb.call_args_list]
                 settings_removed = {command_path(command) for command in commands
                                     if len(command) == 3 and command[:2] == ("shell", "-T") and " rm " in command[-1]}
@@ -265,7 +297,7 @@ class CustomizationRunnerTest(unittest.TestCase):
         enabled = {RUNNER.IME, "com.example/.FallbackIme"}
         calls = []
 
-        def adb(*arguments):
+        def adb(*arguments, **_):
             nonlocal selected
             calls.append(arguments)
             if arguments[1:4] == ("settings", "get", "secure"):
@@ -278,8 +310,7 @@ class CustomizationRunnerTest(unittest.TestCase):
                 enabled.discard(arguments[3])
             return ""
 
-        with mock.patch.object(RUNNER.time, "sleep"):
-            RUNNER.quiesce_ime(adb, "com.example/.FallbackIme")
+        RUNNER.quiesce_ime(adb, "com.example/.FallbackIme")
         self.assertLess(calls.index(("shell", "ime", "set", "com.example/.FallbackIme")),
                         calls.index(("shell", "ime", "disable", RUNNER.IME)))
 
