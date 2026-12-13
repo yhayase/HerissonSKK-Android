@@ -157,6 +157,88 @@ class PhysicalKeyServiceTest {
             assertEquals("あb", text.toString())
         }
 
+    @Test fun `入力先の選択通知を挟んでも物理の削除と矢印の反復を入力先へ渡す`() {
+        val directions = mapOf(
+            KeyEvent.KEYCODE_DEL to -1,
+            KeyEvent.KEYCODE_DPAD_LEFT to -1,
+            KeyEvent.KEYCODE_DPAD_RIGHT to 1,
+            KeyEvent.KEYCODE_DPAD_UP to -1,
+            KeyEvent.KEYCODE_DPAD_DOWN to 1,
+        )
+        for ((code, step) in directions) {
+            withEditor(initialText = "abcdef", initialCursor = 3) { service, connection ->
+                val label = KeyEvent.keyCodeToString(code)
+                val current = ReflectionHelpers.getField<EditorSession>(service, "session")
+                val text = requireNotNull(connection.editable)
+                val down = key(code, deviceId = 1, physical = true)
+                assertFalse(label, service.onKeyDown(code, down))
+
+                for (count in 1..2) {
+                    // 入力先の既定処理と選択通知が、次の反復の前に届きます。
+                    val oldCursor = 3 + (count - 1) * step
+                    val newCursor = oldCursor + step
+                    if (code == KeyEvent.KEYCODE_DEL) text.delete(newCursor, oldCursor)
+                    Selection.setSelection(text, newCursor)
+                    service.onUpdateSelection(oldCursor, oldCursor, newCursor, newCursor, -1, -1)
+                    assertEquals(label, newCursor to newCursor, current.expectedCursorSelection)
+
+                    val repeat = key(code, downTime = down.downTime, repeat = count, deviceId = down.deviceId, physical = true)
+                    if (count == 2) ShadowSystemClock.advanceBy(Duration.ofMillis(2_500))
+                    assertFalse(label, service.onKeyDown(code, repeat))
+                }
+                assertFalse(label, service.onKeyUp(code, KeyEvent.changeAction(down, KeyEvent.ACTION_UP)))
+            }
+        }
+    }
+
+    @Test fun `読みの削除は IME が反復と解放を処理する`() = withEditor { service, _ ->
+        val current = ReflectionHelpers.getField<EditorSession>(service, "session")
+        assertTrue(current.handle(BasicSkkAction.Text("Kanakana")))
+        assertEquals("かなかな", current.engine.state.reading)
+        val down = key(KeyEvent.KEYCODE_DEL, deviceId = 1, physical = true)
+        assertTrue(service.onKeyDown(down.keyCode, down))
+        assertEquals("かなか", current.engine.state.reading)
+
+        val repeat = key(down.keyCode, downTime = down.downTime, repeat = 1, deviceId = down.deviceId, physical = true)
+        assertTrue(service.onKeyDown(repeat.keyCode, repeat))
+        assertEquals("かな", current.engine.state.reading)
+        assertTrue(service.onKeyUp(down.keyCode, KeyEvent.changeAction(down, KeyEvent.ACTION_UP)))
+    }
+
+    @Test fun `入力先へ渡した削除の反復は後から始まった読みを編集しない`() =
+        withEditor(initialText = "abcdefg", initialCursor = 4) { service, connection ->
+            val down = key(KeyEvent.KEYCODE_DEL, deviceId = 1, physical = true)
+            assertFalse(service.onKeyDown(down.keyCode, down))
+            val text = requireNotNull(connection.editable)
+            text.delete(3, 4)
+            Selection.setSelection(text, 3)
+            service.onUpdateSelection(4, 4, 3, 3, -1, -1)
+
+            val k = key(KeyEvent.KEYCODE_K, meta = KeyEvent.META_SHIFT_ON, deviceId = down.deviceId, physical = true)
+            val a = key(KeyEvent.KEYCODE_A, deviceId = down.deviceId, physical = true)
+            for (stroke in listOf(k, a)) {
+                assertTrue(service.onKeyDown(stroke.keyCode, stroke))
+                assertTrue(service.onKeyUp(stroke.keyCode, KeyEvent.changeAction(stroke, KeyEvent.ACTION_UP)))
+            }
+            val current = ReflectionHelpers.getField<EditorSession>(service, "session")
+            assertEquals("か", current.engine.state.reading)
+            val beforeRepeat = text.toString()
+            val composing = BaseInputConnection.getComposingSpanStart(text) to BaseInputConnection.getComposingSpanEnd(text)
+            assertTrue(composing.first >= 0 && composing.second > composing.first)
+
+            val repeat = key(down.keyCode, downTime = down.downTime, repeat = 1, deviceId = down.deviceId, physical = true)
+            val handled = service.onKeyDown(repeat.keyCode, repeat)
+            val expired = key(down.keyCode, downTime = down.downTime, repeat = 2, deviceId = down.deviceId, physical = true)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(2_500))
+            val handledExpired = service.onKeyDown(expired.keyCode, expired)
+            val handledUp = service.onKeyUp(down.keyCode, KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
+
+            assertEquals(listOf(true, true, false), listOf(handled, handledExpired, handledUp))
+            assertEquals("か", current.engine.state.reading)
+            assertEquals(beforeRepeat, text.toString())
+            assertEquals(composing, BaseInputConnection.getComposingSpanStart(text) to BaseInputConnection.getComposingSpanEnd(text))
+        }
+
     @Test fun `入力先や配送条件の切替後は転送済みの長押しと解放を抑止する`() {
         val boundaries = listOf<Pair<String, (SkkInputMethodService) -> Unit>>(
             "入力開始" to { it.onStartInput(null, false) },
@@ -167,14 +249,23 @@ class PhysicalKeyServiceTest {
         )
         for ((label, crossBoundary) in boundaries) {
             withEditor { service, _ ->
-                val enter = key(KeyEvent.KEYCODE_ENTER, deviceId = 1, physical = true)
-                assertFalse(label, service.onKeyDown(enter.keyCode, enter))
+                val presses = listOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DEL).map { code ->
+                    key(code, deviceId = 1, physical = true).also {
+                        assertFalse(label, service.onKeyDown(code, it))
+                    }
+                }
                 crossBoundary(service)
 
-                val repeat = key(enter.keyCode, downTime = enter.downTime, repeat = 1,
-                    deviceId = enter.deviceId, physical = true)
-                assertTrue(label, service.onKeyDown(enter.keyCode, repeat))
-                assertTrue(label, service.onKeyUp(enter.keyCode, KeyEvent.changeAction(enter, KeyEvent.ACTION_UP)))
+                for (down in presses) {
+                    val repeat = key(down.keyCode, downTime = down.downTime, repeat = 1,
+                        deviceId = down.deviceId, physical = true)
+                    assertTrue(label, service.onKeyDown(down.keyCode, repeat))
+                    val expiredRepeat = key(down.keyCode, downTime = down.downTime, repeat = 2,
+                        deviceId = down.deviceId, physical = true)
+                    ShadowSystemClock.advanceBy(Duration.ofMillis(2_500))
+                    assertTrue(label, service.onKeyDown(down.keyCode, expiredRepeat))
+                    assertTrue(label, service.onKeyUp(down.keyCode, KeyEvent.changeAction(down, KeyEvent.ACTION_UP)))
+                }
             }
         }
     }

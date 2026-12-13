@@ -823,7 +823,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         if (keyCode != KeyEvent.KEYCODE_BACK && event.eventTime > 0 &&
             SystemClock.uptimeMillis() - event.eventTime >= IME_EVENT_TIMEOUT_MS) {
             val handled = presses.down(event.deviceId, keyCode, event.downTime, generation,
-                event.repeatCount, repeatable, expired = true, deliveryGeneration = keyDeliveryGeneration) {
+                event.repeatCount, repeatable, expired = true, deliveryGeneration = keyDeliveryGeneration,
+                hasComposition = session?.hasComposition == true) {
                 quoteNext.consumeDown(event)
                 false
             }
@@ -860,7 +861,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             physicalHostAllowed = true
         }
         val handled = presses.down(event.deviceId, keyCode, event.downTime, generation,
-            event.repeatCount, repeatable, deliveryGeneration = keyDeliveryGeneration) {
+            event.repeatCount, repeatable, deliveryGeneration = keyDeliveryGeneration,
+            hasComposition = currentSession?.hasComposition == true) {
             if (keyCode == KeyEvent.KEYCODE_BACK && candidateStatusView?.annotationPopup?.isShowing == true) {
                 candidateStatusView?.closeDetail()
                 return@down true
@@ -1029,7 +1031,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 oldStart = oldSelStart, oldEnd = oldSelEnd) == true) {
             mapper.reset()
             quoteNext.reset()
-            // 同じ入力先への解放は保持し、長押しの再処理だけを抑止します。
+            // 選択変更で長押しの再処理を止めても、同じ入力先への配送は保持します。
             generation++
         }
         render()
