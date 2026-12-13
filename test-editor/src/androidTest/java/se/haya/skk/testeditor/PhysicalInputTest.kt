@@ -261,9 +261,17 @@ class PhysicalInputTest {
     }
 
     /** 固定候補の操作試験は学習を抑止し、保存の受入試験と分離します。 */
-    private fun launchWithoutLearning(): ActivityScenario<InputTestActivity> = ActivityScenario.launch(
+    private fun launchWithoutLearning(
+        initial: Pair<String, Int>? = null,
+    ): ActivityScenario<InputTestActivity> = ActivityScenario.launch(
         android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
-            .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true),
+            .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
+            .apply {
+                initial?.let { (body, cursor) ->
+                    putExtra(InputTestActivity.EXTRA_INITIAL_TEXT, body)
+                    putExtra(InputTestActivity.EXTRA_INITIAL_SELECTION, cursor)
+                }
+            },
     )
 
     private fun withSendEditor(block: (EditText, TextView) -> Unit) {
@@ -310,6 +318,90 @@ class PhysicalInputTest {
             key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
             awaitComposition(editor, "日本", 0, 2) { type("Nihon ") }
             awaitComposition(editor, "日本\n", -1, -1) { key(KeyEvent.KEYCODE_ENTER) }
+        }
+    }
+
+    @Test fun physicalBackspaceRepeatsInCommittedText() = assertPhysicalPresses(
+        KeyEvent.KEYCODE_DEL, "abcdefg\n1234567" to 4,
+        listOf("abcefg\n1234567" to 3, "abefg\n1234567" to 2, "aefg\n1234567" to 1),
+    )
+
+    @Test fun physicalLeftRepeatsInCommittedText() = assertPhysicalArrow(KeyEvent.KEYCODE_DPAD_LEFT, -1)
+
+    @Test fun physicalRightRepeatsInCommittedText() = assertPhysicalArrow(KeyEvent.KEYCODE_DPAD_RIGHT, 1)
+
+    @Test fun physicalUpRepeatsInCommittedText() = assertPhysicalArrow(KeyEvent.KEYCODE_DPAD_UP, -8)
+
+    @Test fun physicalDownRepeatsInCommittedText() = assertPhysicalArrow(KeyEvent.KEYCODE_DPAD_DOWN, 8)
+
+    @Test fun physicalLetterRepeatsThroughSkk() = assertPhysicalPresses(
+        KeyEvent.KEYCODE_A, "" to 0, listOf("あ" to 1, "ああ" to 2, "あああ" to 3), forwarded = false,
+    )
+
+    private fun assertPhysicalArrow(code: Int, offset: Int) {
+        // 各行の幅をそろえ、上下左右に3回移動できる中央から始めます。
+        val body = List(7) { "1234567" }.joinToString("\n")
+        val cursor = 27
+        assertPhysicalPresses(code, body to cursor, (1..3).map { body to cursor + it * offset })
+    }
+
+    private fun assertPhysicalPresses(
+        code: Int,
+        initial: Pair<String, Int>,
+        steps: List<Pair<String, Int>>,
+        forwarded: Boolean = true,
+    ) {
+        val keyName = KeyEvent.keyCodeToString(code)
+        for (downs in listOf(steps.take(1), steps)) {
+            // 本文設定による入力接続の再作成と競合しないよう、接続前に初期状態を用意します。
+            launchWithoutLearning(initial).use { scenario ->
+                val editor = scenario.editorStartingWith("複数行 A")
+                awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
+                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+                var first = 0
+                scenario.onActivity { first = it.receivedKeys.size }
+                fun awaitState(step: String, state: Pair<String, Int>, action: () -> Unit = {}) {
+                    val (body, cursor) = state
+                    expectEditorState(editor, UI_TIMEOUT_MS, "$keyName $step",
+                        "本文「$body」、選択 $cursor:$cursor、未確定範囲なし", action = action) {
+                        editor.text.toString() == body && editor.selectionStart == cursor &&
+                            editor.selectionEnd == cursor &&
+                            BaseInputConnection.getComposingSpanStart(editor.text) == -1 &&
+                            BaseInputConnection.getComposingSpanEnd(editor.text) == -1
+                    }
+                }
+                awaitState("押下前", initial)
+                val downTime = SystemClock.uptimeMillis()
+                fun send(action: Int, repeat: Int) = instrumentation.sendKeySync(
+                    KeyEvent(downTime, SystemClock.uptimeMillis(), action, code, repeat, 0,
+                        KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD),
+                )
+                try {
+                    try {
+                        // 同じ押下を維持し、各 DOWN による編集が反映されてから次を送ります。
+                        downs.forEachIndexed { repeat, state ->
+                            awaitState("DOWN repeatCount=$repeat", state) { send(KeyEvent.ACTION_DOWN, repeat) }
+                        }
+                    } finally {
+                        send(KeyEvent.ACTION_UP, 0)
+                    }
+                    awaitState("UP", downs.last())
+                    scenario.onActivity { activity ->
+                        val delivered = activity.receivedKeys.drop(first)
+                        val expected = if (forwarded) {
+                            downs.indices.map { KeyEvent.ACTION_DOWN to it } + (KeyEvent.ACTION_UP to 0)
+                        } else emptyList()
+                        assertEquals("$keyName の配送 $delivered", expected, delivered.map { it.action to it.repeatCount })
+                        assertTrue("$keyName の押下情報 $delivered", delivered.all {
+                            it.keyCode == code && it.downTime == downTime && it.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD
+                        })
+                    }
+                } catch (failure: AssertionError) {
+                    var delivered = emptyList<KeyEvent>()
+                    scenario.onActivity { delivered = it.receivedKeys.drop(first) }
+                    throw AssertionError("${failure.message}\n入力先へ届いたキー=$delivered", failure)
+                }
+            }
         }
     }
 
