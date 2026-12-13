@@ -1,5 +1,6 @@
 package se.haya.skk.input
 
+import android.view.KeyEvent
 import se.haya.skk.core.BasicSkkAction
 import se.haya.skk.core.BasicSkkDictionary
 import se.haya.skk.core.BasicSkkEngine
@@ -38,9 +39,34 @@ class KeyPressLedgerTest {
 
     @Test fun `同じ配送先では選択変更後の反復を止めても未処理の解放を渡す`() {
         val ledger = KeyPressLedger()
-        assertFalse(ledger.down(1, 29, 10, 1, 0, true, deliveryGeneration = 1) { false })
-        assertTrue(ledger.down(1, 29, 10, 2, 1, true, deliveryGeneration = 1) { error("再処理しません") })
-        assertFalse(ledger.up(1, 29, 10, deliveryGeneration = 1))
+        for (code in listOf(KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_ENTER)) {
+            val repeatable = code != KeyEvent.KEYCODE_ENTER
+            assertFalse(ledger.down(1, code, 10, 1, 0, repeatable, deliveryGeneration = 1) { false })
+            assertTrue(ledger.down(1, code, 10, 2, 1, repeatable, deliveryGeneration = 1) { error("再処理しません") })
+            assertFalse(ledger.up(1, code, 10, deliveryGeneration = 1))
+        }
+    }
+
+    @Test fun `未処理の削除と矢印は選択変更後も同じ配送先へ反復を渡す`() {
+        val ledger = KeyPressLedger()
+        for (code in listOf(KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN)) {
+            assertFalse(ledger.down(1, code, 10, 1, 0, true, deliveryGeneration = 1) { false })
+            assertFalse("選択変更後の反復を入力先に渡します ($code)",
+                ledger.down(1, code, 10, 2, 1, true, deliveryGeneration = 1) { error("再処理しません") })
+            assertFalse("期限を過ぎた反復も同じ入力先に渡します ($code)",
+                ledger.down(1, code, 10, 3, 2, true, expired = true, deliveryGeneration = 1) { error("再処理しません") })
+            assertFalse(ledger.up(1, code, 10, deliveryGeneration = 1))
+        }
+    }
+
+    @Test fun `処理済みの削除は選択変更後に反復を渡さない`() {
+        val ledger = KeyPressLedger()
+        val code = KeyEvent.KEYCODE_DEL
+        assertTrue(ledger.down(1, code, 10, 1, 0, true, deliveryGeneration = 1) { true })
+        assertTrue(ledger.down(1, code, 10, 2, 1, true, deliveryGeneration = 1) { error("再処理しません") })
+        assertTrue(ledger.down(1, code, 10, 2, 2, true, expired = true, deliveryGeneration = 1) { error("再処理しません") })
+        assertTrue(ledger.up(1, code, 10, deliveryGeneration = 1))
     }
 
     @Test fun matchingDeviceAndTimestampAreRequired() {

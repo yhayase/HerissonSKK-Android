@@ -1,5 +1,7 @@
 package se.haya.skk.input
 
+import android.view.KeyEvent
+
 /** 押下時の処理結果をキーアップまで保持します。セッションをまたぐ長押しも再入力しません。 */
 class KeyPressLedger {
     private data class Key(val device: Int, val code: Int)
@@ -12,7 +14,16 @@ class KeyPressLedger {
         val key = Key(device, code)
         val previous = presses[key]
         if (repeat > 0 && previous?.time == time) {
-            if (previous.generation != generation) return true
+            if (previous.deliveryGeneration != deliveryGeneration) return true
+            if (previous.generation != generation) {
+                // 入力先が処理した削除と矢印は、選択変更後も同じ押下の反復を入力先へ渡します。
+                if (previous.handled) return true
+                return when (code) {
+                    KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> false
+                    else -> true
+                }
+            }
             if (previous.handled && repeatable) {
                 // この反復だけを入力先へ渡し、解放に使う最初の押下結果は保持します。
                 if (expired) return false

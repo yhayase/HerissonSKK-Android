@@ -1029,7 +1029,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 oldStart = oldSelStart, oldEnd = oldSelEnd) == true) {
             mapper.reset()
             quoteNext.reset()
-            // 同じ入力先への解放は保持し、長押しの再処理だけを抑止します。
+            // 選択変更で長押しの再処理を止めても、同じ入力先への配送は保持します。
             generation++
         }
         render()
