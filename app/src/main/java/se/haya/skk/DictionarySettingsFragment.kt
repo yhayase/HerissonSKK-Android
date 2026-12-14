@@ -175,6 +175,12 @@ class DictionarySettingsFragment : PreferenceFragmentCompat() {
             host::exportPersonal,
         ))
 
+        personalCategory.addPreference(action(
+            "予測履歴を消去",
+            "q で確定したカタカナと、予測用の単語・連続する二語の集計を消去します。",
+            host::confirmClearPredictionHistory,
+        ))
+
         val backupCategory = category(screen, "完全バックアップ")
         backupCategory.addPreference(action(
             "全辞書をバックアップ・復元",

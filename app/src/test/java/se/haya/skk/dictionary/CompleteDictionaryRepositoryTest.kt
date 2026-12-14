@@ -124,6 +124,7 @@ class CompleteDictionaryRepositoryTest {
                     if (enabled && it == point) error("試験用障害")
                 }).use { target ->
                     target.replacePersonal(document("かな /保持/"))
+                    target.recordPredictionHistory("かな", "カナ", "前", true) { true }
                     before = export(target)
                     revision = target.dictionaryRevision()
                     enabled = true
@@ -272,6 +273,7 @@ class CompleteDictionaryRepositoryTest {
             db.execSQL("UPDATE dictionary_source_versions SET last_generation=7 WHERE source_id='removed'")
             db.execSQL("DROP TABLE dictionary_metadata")
             db.execSQL("DROP TABLE candidate_usage")
+            db.execSQL("DROP TABLE prediction_history")
             rebuildLegacySources(db)
             rebuildLegacyCandidates(db)
             db.execSQL("ALTER TABLE candidate_suppressions RENAME TO modern_suppressions")
@@ -288,6 +290,7 @@ class CompleteDictionaryRepositoryTest {
         SQLiteDatabase.openDatabase(context.getDatabasePath(databaseName).path, null, SQLiteDatabase.OPEN_READWRITE).use { db ->
             db.execSQL("DROP TABLE dictionary_metadata")
             db.execSQL("DROP TABLE candidate_usage")
+            db.execSQL("DROP TABLE prediction_history")
             db.execSQL("DROP TABLE candidate_suppressions")
             db.execSQL("DROP TABLE dictionary_source_versions")
             rebuildLegacySources(db)

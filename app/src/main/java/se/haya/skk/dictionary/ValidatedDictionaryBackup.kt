@@ -70,6 +70,7 @@ class ValidatedDictionaryBackup private constructor(
                     db.execSQL("CREATE TABLE suppressions(source TEXT NOT NULL, entry TEXT NOT NULL, text TEXT NOT NULL, okuri TEXT NOT NULL, date_expression INTEGER NOT NULL CHECK(date_expression IN (0,1)), PRIMARY KEY(source,entry,text,okuri,date_expression))")
                     db.execSQL("CREATE TABLE versions(source TEXT PRIMARY KEY NOT NULL, generation INTEGER NOT NULL)")
                     db.execSQL("CREATE TABLE usages(reading TEXT NOT NULL, template TEXT NOT NULL, okuri TEXT NOT NULL, committed TEXT NOT NULL, sequence INTEGER NOT NULL, date_expression INTEGER NOT NULL CHECK(date_expression IN (0,1)), PRIMARY KEY(reading,template,okuri,committed,date_expression), UNIQUE(sequence))")
+                    db.createPredictionHistory()
                     db.beginTransaction()
                     try {
                         var recordNumber = 0L
@@ -93,6 +94,7 @@ class ValidatedDictionaryBackup private constructor(
                                     is BackupRecord.Candidate -> db.execSQL("INSERT INTO candidates VALUES(?,?,?,?,?,?,?,?,?,?)", arrayOf<Any?>(record.sourceId, record.entryKey, record.ordinal, record.text, record.annotation, record.okuriCondition ?: "", record.section.serializedName, record.entryOrder, if (record.annotationIsPersonal) 1 else 0, if (record.dateExpression) 1 else 0))
                                     is BackupRecord.Suppression -> db.execSQL("INSERT INTO suppressions VALUES(?,?,?,?,?)", arrayOf<Any?>(record.sourceId, record.entryKey, record.templateText, record.okuriCondition ?: "", if (record.dateExpression) 1 else 0))
                                     is BackupRecord.SourceVersion -> db.execSQL("INSERT INTO versions VALUES(?,?)", arrayOf<Any?>(record.sourceId, record.lastGeneration))
+                                    is BackupRecord.History -> db.insertHistory(record.entry)
                                     is BackupRecord.Usage -> db.execSQL("INSERT INTO usages VALUES(?,?,?,?,?,?)", arrayOf<Any?>(record.readingKey, record.templateText, record.okuriCondition ?: "", record.committedText, record.lastUsedSequence, if (record.dateExpression) 1 else 0))
                                     else -> Unit
                                 }

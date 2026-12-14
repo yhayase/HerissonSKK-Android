@@ -21,6 +21,7 @@ import se.haya.skk.core.CompletionFailure
 import se.haya.skk.core.PredictionCancellation
 import se.haya.skk.core.PredictionCandidate
 import se.haya.skk.core.PredictionHistoryTarget
+import se.haya.skk.core.PredictionHistoryEntry
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchFailure
 import se.haya.skk.core.PredictionSearchResult
@@ -770,6 +771,37 @@ class SQLiteDictionaryRepository internal constructor(
 
 
     @Synchronized
+    internal fun recordPredictionHistory(
+        reading: String, surface: String, previousWord: String?, katakana: Boolean, mayWrite: () -> Boolean,
+    ) {
+        val database = helper.writableDatabase
+        database.inTransaction {
+            if (!mayWrite()) throw PersonalDataPolicyRejectedException()
+            database.recordHistory(reading, surface, previousWord, katakana)
+            failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
+        }
+    }
+
+    @Synchronized
+    internal fun clearPredictionHistory() {
+        val database = helper.writableDatabase
+        database.inTransaction {
+            database.delete("prediction_history", null, null)
+        }
+    }
+
+    @Synchronized
+    internal fun predictionHistory(
+        prefix: String, previousWord: String?, exact: Boolean, expectedRevision: Long,
+    ): List<PredictionHistoryEntry> {
+        val database = helper.readableDatabase
+        return database.inReadTransaction {
+            checkReadRevision(database, expectedRevision)
+            database.readHistory(prefix, previousWord, exact)
+        }
+    }
+
+    @Synchronized
     fun predictionUsage(target: PredictionHistoryTarget, expectedRevision: Long): Long? {
         val database = helper.readableDatabase
         return database.inReadTransaction {
@@ -890,7 +922,14 @@ class SQLiteDictionaryRepository internal constructor(
                         usages = Math.addExact(usages, 1)
                     }
                 }
-                yield(BackupRecord.End(sources.size, candidates, suppressions, versions, usages))
+                var historyCount = 0
+                database.rawQuery("SELECT * FROM prediction_history ORDER BY reading,surface,previous_word", null).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        yield(BackupRecord.History(cursor.historyEntry()))
+                        historyCount++
+                    }
+                }
+                yield(BackupRecord.End(sources.size, candidates, suppressions, versions, usages, historyCount))
             }
             CompleteDictionaryBackupCodec().write(records, output)
         }
@@ -916,6 +955,10 @@ class SQLiteDictionaryRepository internal constructor(
                 database.delete(TABLE_SOURCES, null, null)
                 database.delete(TABLE_SUPPRESSIONS, null, null)
                 database.delete(TABLE_USAGE, null, null)
+                database.delete("prediction_history", null, null)
+                staging.rawQuery("SELECT * FROM prediction_history", null).use { cursor ->
+                    while (cursor.moveToNext()) database.insertHistory(cursor.historyEntry())
+                }
                 validated.sources.forEach { source -> insertSource(database, source.copy(generation = generations.getValue(source.id).generation)) }
                 val maximumOrders = linkedMapOf<String, Long>()
                 staging.rawQuery("SELECT source,MAX(entry_order) FROM candidates GROUP BY source", null).use { cursor ->
@@ -1425,6 +1468,7 @@ class SQLiteDictionaryRepository internal constructor(
             createVersion3Tables(database)
             createVersion5Tables(database)
             migrateVersion7(database)
+            database.createPredictionHistory()
             val personal = ContentValues().apply {
                 put(COLUMN_ID, PERSONAL_SOURCE_ID)
                 put(COLUMN_NAME, PERSONAL_SOURCE_NAME)
@@ -1442,7 +1486,7 @@ class SQLiteDictionaryRepository internal constructor(
         }
 
         override fun onUpgrade(database: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            require(oldVersion in 1..6 && newVersion == 7)
+            require(oldVersion in 1..7 && newVersion == 8)
             if (oldVersion == 1) {
                 createVersion2Tables(database)
                 database.execSQL("INSERT INTO $TABLE_SOURCE_VERSIONS SELECT $COLUMN_ID, $COLUMN_GENERATION FROM $TABLE_SOURCES")
@@ -1451,7 +1495,8 @@ class SQLiteDictionaryRepository internal constructor(
             if (oldVersion < 4) database.execSQL("ALTER TABLE $TABLE_SOURCES ADD COLUMN $COLUMN_ORIGIN_URL TEXT")
             if (oldVersion < 5) createVersion5Tables(database)
             if (oldVersion < 6) migrateVersion6(database)
-            migrateVersion7(database)
+            if (oldVersion < 7) migrateVersion7(database)
+            database.createPredictionHistory()
         }
 
         private fun migrateVersion7(database: SQLiteDatabase) {
@@ -1559,7 +1604,7 @@ class SQLiteDictionaryRepository internal constructor(
         const val PERSONAL_SOURCE_ID = "personal"
         private const val PERSONAL_SOURCE_NAME = "個人辞書"
         private const val DEFAULT_DATABASE_NAME = "skk-dictionaries.db"
-        private const val DATABASE_VERSION = 7
+        private const val DATABASE_VERSION = 8
         private const val MISSING_GENERATION = -1L
         private const val KIND_PERSONAL = 0
         private const val KIND_SYSTEM = 1

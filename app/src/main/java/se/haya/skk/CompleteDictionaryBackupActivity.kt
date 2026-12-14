@@ -150,7 +150,7 @@ class CompleteDictionaryBackupActivity : SettingsPageActivity() {
         val summary = value.summary
         preview = MaterialAlertDialogBuilder(this)
             .setTitle("現在の辞書全体を置き換えます")
-            .setMessage("辞書 ${summary.sourceCount} 件、候補 ${summary.candidateCount} 件、非表示指定 ${summary.suppressionCount} 件を復元します。現在の辞書と非表示指定は置き換わります。入力中の候補・登録・削除確認は終了します。")
+            .setMessage("辞書 ${summary.sourceCount} 件、候補 ${summary.candidateCount} 件、非表示指定 ${summary.suppressionCount} 件、使用履歴 ${summary.usageCount} 件、予測履歴 ${summary.historyCount} 件を復元します。現在の辞書、非表示指定、履歴は置き換わります。入力中の候補・登録・削除確認は終了します。")
             .setNegativeButton(android.R.string.cancel) { _, _ -> cancelPreview() }
             .setOnCancelListener { cancelPreview() }
             .setPositiveButton("辞書全体を置き換える") { _, _ -> applyRestore() }

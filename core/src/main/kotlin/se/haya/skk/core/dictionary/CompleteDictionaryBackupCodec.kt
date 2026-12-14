@@ -1,5 +1,7 @@
 package se.haya.skk.core.dictionary
 
+import se.haya.skk.core.PredictionHistoryEntry
+
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -188,8 +190,21 @@ class CompleteDictionaryBackupCodec(
                     if ((version ?: 0) >= 5) fields.boolean("dateExpression", recordNumber) else false,
                 )
             }
+            "history" -> {
+                if ((version ?: 0) < 6) fail(recordNumber, CompleteDictionaryBackupError.UNKNOWN_RECORD_TYPE)
+                fields.requireExactly(recordNumber, "type", "reading", "surface", "previousWord", "count", "lastUsedSequence", "katakana")
+                BackupRecord.History(PredictionHistoryEntry(
+                    fields.string("reading", recordNumber),
+                    fields.string("surface", recordNumber),
+                    fields.nullableString("previousWord", recordNumber),
+                    fields.int("count", recordNumber),
+                    fields.long("lastUsedSequence", recordNumber),
+                    fields.boolean("katakana", recordNumber),
+                ))
+            }
             "end" -> {
-                if ((version ?: 0) >= 3) fields.requireExactly(recordNumber, "type", "sourceCount", "candidateCount", "suppressionCount", "sourceVersionCount", "usageCount")
+                if ((version ?: 0) >= 6) fields.requireExactly(recordNumber, "type", "sourceCount", "candidateCount", "suppressionCount", "sourceVersionCount", "usageCount", "historyCount")
+                else if ((version ?: 0) >= 3) fields.requireExactly(recordNumber, "type", "sourceCount", "candidateCount", "suppressionCount", "sourceVersionCount", "usageCount")
                 else fields.requireExactly(recordNumber, "type", "sourceCount", "candidateCount", "suppressionCount", "sourceVersionCount")
                 BackupRecord.End(
                     fields.int("sourceCount", recordNumber),
@@ -197,6 +212,7 @@ class CompleteDictionaryBackupCodec(
                     fields.int("suppressionCount", recordNumber),
                     fields.int("sourceVersionCount", recordNumber),
                     if ((version ?: 0) >= 3) fields.int("usageCount", recordNumber) else 0,
+                    if ((version ?: 0) >= 6) fields.int("historyCount", recordNumber) else 0,
                 )
             }
             else -> fail(recordNumber, CompleteDictionaryBackupError.UNKNOWN_RECORD_TYPE)
@@ -236,10 +252,16 @@ class CompleteDictionaryBackupCodec(
                 number("lastUsedSequence", record.lastUsedSequence)
                 if ((version ?: 0) >= 5) bool("dateExpression", record.dateExpression)
             }
+            is BackupRecord.History -> with(record.entry) {
+                field("type", "history"); field("reading", reading); field("surface", surface)
+                nullableField("previousWord", previousWord); number("count", count)
+                number("lastUsedSequence", lastUsedSequence); bool("katakana", katakana)
+            }
             is BackupRecord.End -> {
                 field("type", "end"); number("sourceCount", record.sourceCount); number("candidateCount", record.candidateCount)
                 number("suppressionCount", record.suppressionCount); number("sourceVersionCount", record.sourceVersionCount)
                 if ((version ?: 0) >= 3) number("usageCount", record.usageCount)
+                if ((version ?: 0) >= 6) number("historyCount", record.historyCount)
             }
         }
         append('}')
@@ -275,7 +297,7 @@ class CompleteDictionaryBackupCodec(
 }
 
 private class RecordValidator(private val limits: CompleteDictionaryBackupLimits) {
-    private enum class Section { START, SOURCES, CANDIDATES, SUPPRESSIONS, VERSIONS, USAGES, END }
+    private enum class Section { START, SOURCES, CANDIDATES, SUPPRESSIONS, VERSIONS, USAGES, HISTORY, END }
     private data class SourceState(val index: Int, val generation: Long, var versionSeen: Boolean = false)
 
     private var section = Section.START
@@ -288,6 +310,8 @@ private class RecordValidator(private val limits: CompleteDictionaryBackupLimits
     private var suppressionCount = 0
     private var sourceVersionCount = 0
     private var usageCount = 0
+    private var historyCount = 0
+    private var previousHistory: List<String?>? = null
     private var previousCandidateSource = -1
     private var previousCandidateKey: String? = null
     private var nextOrdinal = 0
@@ -309,6 +333,7 @@ private class RecordValidator(private val limits: CompleteDictionaryBackupLimits
             is BackupRecord.Suppression -> acceptSuppression(record)
             is BackupRecord.SourceVersion -> acceptVersion(record)
             is BackupRecord.Usage -> acceptUsage(record)
+            is BackupRecord.History -> acceptHistory(record.entry)
             is BackupRecord.End -> acceptEnd(record)
         }
     }
@@ -416,10 +441,26 @@ private class RecordValidator(private val limits: CompleteDictionaryBackupLimits
         if (
             record.sourceCount != sources.size || record.candidateCount != candidateCount ||
             record.suppressionCount != suppressionCount || record.sourceVersionCount != sourceVersionCount ||
-            record.usageCount != usageCount
+            record.usageCount != usageCount || record.historyCount != historyCount
         ) fail(recordNumber, CompleteDictionaryBackupError.COUNT_MISMATCH)
-        summary = BackupSummary(producerVersion!!, sources.size, candidateCount, suppressionCount, sourceVersionCount, usageCount)
+        summary = BackupSummary(producerVersion!!, sources.size, candidateCount, suppressionCount, sourceVersionCount, usageCount, historyCount)
         section = Section.END
+    }
+
+    private fun acceptHistory(entry: PredictionHistoryEntry) {
+        if ((formatVersion ?: 0) < 6) order()
+        moveTo(Section.HISTORY)
+        if (historyCount >= PredictionHistoryEntry.MAX_ENTRIES) limit()
+        if (!entry.isValid() || entry.lastUsedSequence == 0L) invalid()
+        val identity = listOf(entry.reading, entry.surface, entry.previousWord)
+        if (identity.any { (it?.length ?: 0) > limits.maxStringChars }) limit()
+        previousHistory?.let {
+            val comparison = compareNullableTuple(identity, it)
+            if (comparison < 0) order()
+            if (comparison == 0) fail(recordNumber, CompleteDictionaryBackupError.DUPLICATE_IDENTITY)
+        }
+        previousHistory = identity
+        historyCount++
     }
 
     private fun acceptUsage(record: BackupRecord.Usage) {

@@ -6,6 +6,7 @@ import se.haya.skk.core.CompletionQuery
 import se.haya.skk.core.DictionaryCandidate
 import se.haya.skk.core.DictionaryQuery
 import se.haya.skk.core.PredictionHistoryTarget
+import se.haya.skk.core.PredictionHistoryEntry
 import se.haya.skk.core.PredictionCancellation
 import se.haya.skk.core.PredictionCancelledException
 import se.haya.skk.core.PredictionQuery
@@ -31,11 +32,13 @@ internal class SQLiteSkkDictionary(
     private val metadata: DictionaryMetadata,
     private val fallbackSystems: List<SkkDictionarySource>,
 ) : BasicSkkDictionary {
+    private data class HistoryQuery(val prefix: String, val previousWord: String?, val exact: Boolean)
     private data class Key(
         val reading: String? = null,
         val completion: CompletionQuery? = null,
         val prediction: PredictionQuery? = null,
         val usage: PredictionHistoryTarget? = null,
+        val history: HistoryQuery? = null,
     )
     private data class ScopedKey(val owner: Any, val key: Key)
     private data class UsageValue(val sequence: Long?)
@@ -93,6 +96,17 @@ internal class SQLiteSkkDictionary(
             (target.readingKey.length + target.templateText.length + target.committedText.length).toLong())
     }.let { (it as UsageValue).sequence }
 
+    @Suppress("UNCHECKED_CAST")
+    fun predictionHistory(prefix: String, previousWord: String?, exact: Boolean): List<PredictionHistoryEntry> {
+        val key = Key(history = HistoryQuery(prefix, previousWord, exact))
+        return get(key) {
+            val result = repository.predictionHistory(prefix, previousWord, exact, metadata.revision)
+            Cached(result, result.size, keyChars(key) + result.sumOf {
+                it.reading.length.toLong() + it.surface.length + (it.previousWord?.length ?: 0)
+            })
+        } as List<PredictionHistoryEntry>
+    }
+
     private fun get(key: Key, read: () -> Cached): Any {
         PredictionCancellation.check()
         if (keyChars(key) > DictionaryCacheStats.MAX_RETAINED_CHARS) {
@@ -141,6 +155,7 @@ internal class SQLiteSkkDictionary(
         key.reading != null -> key.reading.length.toLong()
         key.completion != null -> key.completion.prefix.length.toLong()
         key.prediction != null -> key.prediction.prefix.length.toLong()
+        key.history != null -> key.history.prefix.length.toLong() + (key.history.previousWord?.length ?: 0)
         else -> key.usage!!.let { (it.readingKey.length + it.templateText.length + it.committedText.length).toLong() }
     }
 
