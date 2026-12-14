@@ -63,6 +63,71 @@ class PredictionPrefixIntegrationTest {
         hasMore = true,
     )
 
+    @Test fun `取り込んだ長い候補で全範囲が上限に達しても確定できた最初の16件を保持する`() {
+        val name = "prediction-bounded-screen-" + UUID.randomUUID() + ".db"
+        databases += name
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            val short = List(17) { "短い候補" + it }
+            val long = List(40) { "長".repeat(510) + it.toString().padStart(2, '0') }
+            val entries = (short + long).mapIndexed { index, surface ->
+                SkkDictionaryEntry("ぬめ" + index.toString().padStart(2, '0'), listOf(SkkDictionaryCandidate(surface)))
+            }
+            repository.importSystem("system", "試験辞書", SkkDictionaryDocument(entries, SkkDictionaryEncoding.UTF8))
+            val revision = repository.dictionaryRevision()
+            assertEquals(PredictionSearchResult.Indeterminate(PredictionSearchFailure.RESULT_LIMIT),
+                repository.predict(PredictionQuery("ぬめ"), revision))
+
+            for (fitsInitial in listOf(true, false)) {
+                val background = QueueExecutor()
+                val callbacks = QueueExecutor()
+                val searched = mutableListOf<Int>()
+                val dictionary = object : BasicSkkDictionary {
+                    override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+                    override fun predict(query: PredictionQuery): PredictionSearchResult {
+                        searched += query.limit
+                        val bounded = if (fitsInitial) query else query.copy(totalResultCharsLimit = 600)
+                        return repository.predict(bounded, revision)
+                    }
+                }
+                val connection = BaseInputConnection(View(context), true)
+                Selection.setSelection(connection.editable, 0)
+                val session = EditorSession(1, connection, false, true, 0, 0, dictionary, screenPredictionEnabled = true,
+                    dictionaryExecutor = background, callbackExecutor = callbacks, candidatePageSizeProvider = { 8 })
+                session.setTouchCandidatePresentation(true)
+                session.handleTouch(BasicSkkAction.TouchText("ぬめ", boundary = true))
+                assertEquals(PredictionSearchFailure.PENDING, session.view.prediction?.failure)
+                background.runAll()
+                callbacks.runAll()
+
+                assertEquals(listOf(64, 16), searched)
+                val page = checkNotNull(session.view.prediction)
+                assertEquals(null, page.fallbackText)
+                if (fitsInitial) {
+                    assertEquals(null, page.failure)
+                    assertEquals(short.take(16), page.items.map { it.committedText })
+                    assertEquals(8, page.pageSize)
+                    assertTrue(page.canNextPage)
+                    session.handleTouch(BasicSkkAction.NextCandidatePage)
+                    val next = checkNotNull(session.view.prediction)
+                    assertEquals(8, next.pageStart)
+                    assertEquals(page.items, next.items)
+                    assertEquals(false, next.canNextPage)
+                    session.handleTouch(BasicSkkAction.PreviousCandidatePage)
+                    assertEquals(page.items, session.view.prediction?.items)
+                    assertEquals(0, session.view.prediction?.pageStart)
+                } else {
+                    assertEquals(PredictionSearchFailure.RESULT_LIMIT, page.failure)
+                    assertTrue(page.items.isEmpty())
+                    assertEquals(false, page.canNextPage)
+                }
+                assertEquals(0, background.size)
+                assertEquals("ぬめ", connection.editable.toString())
+                assertEquals(listOf(64, 16), searched)
+                session.close()
+            }
+        }
+    }
+
     @Test fun `最初の16件を公開してから必要な追加検索を予約し同じ検索で次ページへ進む`() {
         val background = QueueExecutor()
         val callbacks = QueueExecutor()

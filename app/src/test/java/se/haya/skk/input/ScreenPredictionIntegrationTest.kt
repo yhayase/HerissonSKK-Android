@@ -51,6 +51,8 @@ class ScreenPredictionIntegrationTest {
         var throwExtract = false
         var exposeSpans = true
         var deletions = 0
+        var composingWrites = 0
+        var commits = 0
 
         override fun getEditable(): android.text.Editable = checkNotNull(super.getEditable())
 
@@ -80,8 +82,15 @@ class ScreenPredictionIntegrationTest {
         override fun setComposingRegion(start: Int, end: Int): Boolean =
             !refuseRegion && super.setComposingRegion(start, end)
 
-        override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean =
-            !refuseCommit && super.commitText(text, newCursorPosition)
+        override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            commits++
+            return !refuseCommit && super.commitText(text, newCursorPosition)
+        }
+
+        override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            composingWrites++
+            return super.setComposingText(text, newCursorPosition)
+        }
 
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
             deletions++
@@ -91,7 +100,8 @@ class ScreenPredictionIntegrationTest {
 
     private class Fixture(protected: Boolean = false, learningAllowed: Boolean = true, initial: String = "",
         pageSize: Int = 64, builtIn: Boolean = false, extraTerms: Map<String, String> = emptyMap(),
-        romanRules: RomanRuleSet = RomanRuleSet.standard, dynamicCompletion: Boolean = false) {
+        romanRules: RomanRuleSet = RomanRuleSet.standard, dynamicCompletion: Boolean = false,
+        registration: Boolean = false) {
         val connection = Connection().also {
             it.editable.append(initial)
             Selection.setSelection(it.editable, initial.length)
@@ -137,6 +147,7 @@ class ScreenPredictionIntegrationTest {
             }
         }
         val session = EditorSession(1, connection, protected, learningAllowed, initial.length, initial.length, dictionary,
+            registrationSaver = if (registration) ({ _, _ -> error("登録本文を入力するだけでは保存しません") }) else null,
             candidateLearner = { request, complete -> learned += request; complete(RegistrationSaveOutcome.Applied) },
             romanRuleSet = romanRules, completionConfig = CompletionConfig(dynamicEnabled = dynamicCompletion),
             screenPredictionEnabled = true, predictionLearner = { entry, previous -> history += entry to previous },
@@ -710,5 +721,41 @@ class ScreenPredictionIntegrationTest {
         assertEquals("。そしの、", f.text)
         assertNull(f.session.view.prediction)
         assertEquals(history, f.history)
+    }
+
+    @Test fun `登録内の辞書予測と読み候補は入力先を書き換えず現在の登録本文へ入る`() {
+        for (fallback in listOf(false, true)) {
+            val f = Fixture(initial = "前", registration = true)
+            f.touch("みとうろく", boundary = true)
+            f.session.handleTouchSpaceOrConvert()
+            assertEquals("", f.session.view.registration?.body)
+            val expectedBody = if (fallback) "ぬねぬね" else "試験別候補"
+            f.touch(if (fallback) expectedBody else "かき", boundary = true)
+            f.drain()
+            val prediction = checkNotNull(f.session.view.prediction)
+            val action = if (fallback) {
+                assertEquals(expectedBody, prediction.fallbackText)
+                BasicSkkAction.CommitPrediction(0, expectedView = prediction)
+            } else f.tap(expectedBody)
+            val editorText = f.text
+            val editorSelection = Selection.getSelectionStart(f.connection.editable)
+            val writes = f.connection.composingWrites
+            val commits = f.connection.commits
+            val checkpoint = checkNotNull(f.session.configurationCheckpoint())
+
+            assertTrue(f.session.handleTouch(action))
+
+            assertEquals(expectedBody, f.session.view.registration?.body)
+            assertNull(f.session.view.registration?.innerComposing)
+            assertEquals(editorText, f.text)
+            assertEquals(editorSelection, Selection.getSelectionStart(f.connection.editable))
+            assertEquals(writes, f.connection.composingWrites)
+            assertEquals(commits, f.connection.commits)
+            assertSame(checkpoint, f.session.configurationCheckpoint())
+            assertTrue(f.learned.isEmpty())
+            assertTrue(f.history.isEmpty())
+            f.session.handleTouch(action)
+            assertEquals(expectedBody, f.session.view.registration?.body)
+        }
     }
 }

@@ -1248,7 +1248,16 @@ class EditorSession(
 
     private fun applyResult(result: BasicSkkResult, afterAcknowledgment: ((() -> Unit) -> Unit)? = null,
         directReplacementLength: Int? = null, tappedPhase: PredictionPhase? = null): Boolean {
-        if (!result.handled || tappedPhase != null && result.commit == null) return false
+        if (!result.handled) return false
+        val registrationTap = tappedPhase == PredictionPhase.READING && view.registration != null &&
+            result.view.registration != null && result.commit == null
+        if (tappedPhase != null && result.commit == null && !registrationTap) return false
+        if (registrationTap) {
+            // 登録本文の確定は登録枠に吸収済みのため、入力先の未確定範囲には触れません。
+            view = result.view
+            notice = result.notice
+            return true
+        }
         clearTouchComposition()
         cachedConfigurationCheckpoint = null
         publishEditState(invalidate = true)

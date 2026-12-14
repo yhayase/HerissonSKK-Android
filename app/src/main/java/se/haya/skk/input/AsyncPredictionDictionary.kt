@@ -158,7 +158,7 @@ internal class AsyncPredictionDictionary(
                 PredictionCancellation.check()
                 try {
                     val result = scope.run {
-                        if (query.screen == null) loadAllPrefixes(query) else loadScreenPrediction(query)
+                        if (query.screen == null) loadAllPrefixes(query) else loadBoundedScreenPrediction(query)
                     }
                     return if (result == pending()) unavailable() else result
                 } catch (pending: DeferredDictionaryReadException) {
@@ -179,6 +179,19 @@ internal class AsyncPredictionDictionary(
         } finally {
             scope.close()
         }
+    }
+
+    private fun loadBoundedScreenPrediction(query: PredictionQuery): PredictionSearchResult {
+        val widened = loadScreenPrediction(query)
+        if (query.limit <= INITIAL_SCREEN_LIMIT || widened !is PredictionSearchResult.Indeterminate ||
+            (widened.failure != PredictionSearchFailure.RESULT_LIMIT &&
+                widened.failure != PredictionSearchFailure.WORK_LIMIT)) return widened
+
+        // 全ページ分が上限に収まらない場合でも、確定できた先頭取得分は同じ問い合わせに保存します。
+        val initial = loadScreenPrediction(query.copy(limit = INITIAL_SCREEN_LIMIT))
+        return if (initial is PredictionSearchResult.Ready) {
+            initial.copy(items = initial.items.take(INITIAL_SCREEN_LIMIT), hasMore = false)
+        } else initial
     }
 
     private fun loadScreenPrediction(query: PredictionQuery): PredictionSearchResult {
@@ -327,6 +340,7 @@ internal class AsyncPredictionDictionary(
     private fun unavailable() = PredictionSearchResult.Indeterminate(PredictionSearchFailure.UNAVAILABLE)
 
     private companion object {
+        const val INITIAL_SCREEN_LIMIT = 16
         const val MAX_DEFERRED_RETRIES = 256
         const val MAX_ENTRIES = 8
         const val MAX_RETAINED_CHARS = 512L * 1024

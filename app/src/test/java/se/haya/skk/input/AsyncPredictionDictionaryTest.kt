@@ -94,8 +94,8 @@ class AsyncPredictionDictionaryTest {
 
     @Test fun `画面予測は辞書の未判定を返し成功済みの接尾辞や語彙で埋めない`() {
         for (direct in listOf(false, true)) {
-            for (failure in listOf(PredictionSearchFailure.WORK_LIMIT, PredictionSearchFailure.UNAVAILABLE,
-                PredictionSearchFailure.PENDING)) {
+            for (failure in listOf(PredictionSearchFailure.WORK_LIMIT, PredictionSearchFailure.RESULT_LIMIT,
+                PredictionSearchFailure.UNAVAILABLE, PredictionSearchFailure.PENDING)) {
                 val background = QueueExecutor()
                 val callbacks = QueueExecutor()
                 val searched = mutableListOf<PredictionQuery>()
@@ -128,8 +128,12 @@ class AsyncPredictionDictionaryTest {
                     else failure
                 assertEquals(PredictionSearchResult.Indeterminate(expectedFailure), dictionary.predict(query))
                 assertEquals(0, historyReads)
-                assertEquals(if (direct) listOf("あぷ", "ぷ") else listOf("あぷ"), searched.map { it.prefix })
-                assertEquals(if (direct) listOf(10 to 100, 10 to 100) else listOf(20 to 200),
+                val limits = if (failure == PredictionSearchFailure.WORK_LIMIT ||
+                    failure == PredictionSearchFailure.RESULT_LIMIT) listOf(64, 16) else listOf(64)
+                val prefixes = if (direct) listOf("あぷ", "ぷ") else listOf("あぷ")
+                assertEquals(limits.flatMap { limit -> prefixes.map { it to limit } },
+                    searched.map { it.prefix to it.limit })
+                assertEquals(List(searched.size) { 20 / prefixes.size to 200 / prefixes.size },
                     searched.map { it.workLimit to it.totalResultCharsLimit })
                 dictionary.close()
             }
