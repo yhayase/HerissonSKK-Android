@@ -1,0 +1,172 @@
+画面キーボードの予測データ
+
+青空文庫に収録された著作権の切れた作品を形態素単位に分かち書きし、読み、表記、品詞と出現回数を集計しました。本文からルビ・入力者注・書誌情報を除き、表記と読みを NFC にそろえています。元の本文、文の順序、入力された個人の文章は同梱しません。現代の語と定型句の補足一覧には本体コードと同じ MIT ライセンスを適用します。
+青空文庫収録ファイルの取り扱い規準
+https://www.aozora.gr.jp/guide/kijyunn.html
+
+出典と制作情報
+
+次の 11 作品から語彙・頻度を集計しました。入力・校正・底本の詳しい情報は各図書カードのリンク先にあります。
+
+芥川龍之介『河童』（初出 1927 年）
+https://www.aozora.gr.jp/cards/000879/card69.html
+底本：「河童・或る阿呆の一生」旺文社文庫、旺文社
+入力：もりみつじゅんじ
+校正：かとうかおり
+1999年1月24日公開
+2012年3月20日修正
+
+葉山嘉樹『海に生くる人々』（初出 1926 年）
+https://www.aozora.gr.jp/cards/000031/card863.html
+底本：「海に生くる人々」岩波文庫、岩波書店
+入力：大野裕
+校正：かとうかおり
+2000年3月7日公開
+2006年3月26日修正
+
+泉鏡花『婦系図』（初出 1907 年）
+https://www.aozora.gr.jp/cards/000050/card1087.html
+底本：「泉鏡花集成12」ちくま文庫、筑摩書房
+入力：真先芳秋
+校正：かとうかおり
+2000年8月17日公開
+2009年2月1日修正
+
+田山花袋『田舎教師』（初出 1909 年）
+https://www.aozora.gr.jp/cards/000214/card1668.html
+底本：「田舎教師　他一編」旺文社文庫、旺文社
+入力：林　幸雄
+校正：松永正敏
+2007年2月2日作成
+2020年3月7日修正
+
+中里介山『大菩薩峠 01 甲源一刀流の巻』（初出 1913 年）
+https://www.aozora.gr.jp/cards/000283/card1726.html
+底本：「大菩薩峠１」ちくま文庫、筑摩書房
+入力：(株)モモ
+校正：原田頌子
+2001年5月8日公開
+2004年2月22日修正
+
+宮本百合子『伸子』（初出 1924 年）
+https://www.aozora.gr.jp/cards/000311/card2015.html
+底本：「宮本百合子全集　第三巻」新日本出版社
+入力：柴田卓治
+校正：もりみつじゅんじ、地田尚
+2011年3月8日作成
+
+森鴎外『青年』（初出 1910 年）
+https://www.aozora.gr.jp/cards/000129/card2522.html
+底本：「青年」新潮文庫、新潮社
+入力：砂場清隆
+校正：藤田禎宏
+2000年12月22日公開
+2013年7月25日修正
+
+島田清次郎『地上 地に潜むもの』（初出 1919 年）
+https://www.aozora.gr.jp/cards/000595/card46166.html
+底本：「地上――地に潜むもの」季節社
+入力：西村達人
+校正：松永正敏
+2006年3月28日作成
+2015年4月12日修正
+
+幸田露伴『五重塔』（初出 1891 年）
+https://www.aozora.gr.jp/cards/000051/card50351.html
+底本：「日本の文学　1　坪内逍遙　二葉亭四迷　幸田露伴」中央公論社
+入力：佐野良二
+校正：川山隆
+2009年9月11日作成
+2013年3月31日修正
+
+有島武郎『或る女 1（前編）』（初出 1919 年）
+https://www.aozora.gr.jp/cards/000025/card201.html
+底本：「或る女　前編」岩波文庫、岩波書店
+入力：真先芳秋
+校正：渥美浩子
+1999年10月17日公開
+2013年1月8日修正
+
+二葉亭四迷『浮雲』（初出 1887 年）
+https://www.aozora.gr.jp/cards/000006/card1869.html
+底本：「浮雲」新潮文庫、新潮社
+入力：佐野暢之、任天堂
+校正：門田裕志、小林繁雄
+2008年12月1日作成
+
+生成に使用した辞書の通知
+
+MeCab 0.996 と IPADIC 2.7.0-20070801 を分かち書きに使用しました。解析器や辞書のファイルはアプリに同梱しません。
+配布元: https://taku910.github.io/mecab/
+以下は IPADIC の著作権表示・許諾・無保証の原文です。
+
+Copyright 2000, 2001, 2002, 2003 Nara Institute of Science
+and Technology.  All Rights Reserved.
+
+Use, reproduction, and distribution of this software is permitted.
+Any copy of this software, whether in its original form or modified,
+must include both the above copyright notice and the following
+paragraphs.
+
+Nara Institute of Science and Technology (NAIST),
+the copyright holders, disclaims all warranties with regard to this
+software, including all implied warranties of merchantability and
+fitness, in no event shall NAIST be liable for
+any special, indirect or consequential damages or any damages
+whatsoever resulting from loss of use, data or profits, whether in an
+action of contract, negligence or other tortuous action, arising out
+of or in connection with the use or performance of this software.
+
+A large portion of the dictionary entries
+originate from ICOT Free Software.  The following conditions for ICOT
+Free Software applies to the current dictionary as well.
+
+Each User may also freely distribute the Program, whether in its
+original form or modified, to any third party or parties, PROVIDED
+that the provisions of Section 3 ("NO WARRANTY") will ALWAYS appear
+on, or be attached to, the Program, which is distributed substantially
+in the same form as set out herein and that such intended
+distribution, if actually made, will neither violate or otherwise
+contravene any of the laws and regulations of the countries having
+jurisdiction over the User or the intended distribution itself.
+
+NO WARRANTY
+
+The program was produced on an experimental basis in the course of the
+research and development conducted during the project and is provided
+to users as so produced on an experimental basis.  Accordingly, the
+program is provided without any warranty whatsoever, whether express,
+implied, statutory or otherwise.  The term "warranty" used herein
+includes, but is not limited to, any warranty of the quality,
+performance, merchantability and fitness for a particular purpose of
+the program and the nonexistence of any infringement or violation of
+any right of any third party.
+
+Each user of the program will agree and understand, and be deemed to
+have agreed and understood, that there is no warranty whatsoever for
+the program and, accordingly, the entire risk arising from or
+otherwise connected with the program is assumed by the user.
+
+Therefore, neither ICOT, the copyright holder, or any other
+organization that participated in or was otherwise related to the
+development of the program and their respective officials, directors,
+officers and other employees shall be held liable for any and all
+damages, including, without limitation, general, special, incidental
+and consequential damages, arising out of or otherwise in connection
+with the use or inability to use the program or any product, material
+or result produced or otherwise obtained by using the program,
+regardless of whether they have been advised of, or otherwise had
+knowledge of, the possibility of such damages at any time during the
+project or thereafter.  Each user will be deemed to have agreed to the
+foregoing by his or her commencement of use of the program.  The term
+"use" as used herein includes, but is not limited to, the use,
+modification, copying and distribution of the program and the
+production of secondary products from the program.
+
+In the case where the program, whether in its original form or
+modified, was distributed or delivered to or received by a user from
+any person, organization or entity other than ICOT, unless it makes or
+grants independently of ICOT any specific warranty to the user in
+writing, such person, organization or entity, will also be exempted
+from and not be held liable to the user for any such damages as noted
+above as far as the program is concerned.

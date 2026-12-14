@@ -12,9 +12,9 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 
-REQUIRED_NOTICES = {"META-INF/HerissonSKK-MIT.txt", "META-INF/license-scope.txt", "META-INF/icon-usage.txt", "META-INF/icu-LICENSE.txt", "META-INF/Apache-2.0.txt", "META-INF/third-party-notices.txt", "META-INF/external-dictionaries.txt", "META-INF/GPL-2.0.txt", "META-INF/Project-X0213.txt"}
+REQUIRED_NOTICES = {"META-INF/HerissonSKK-MIT.txt", "META-INF/license-scope.txt", "META-INF/icon-usage.txt", "META-INF/icu-LICENSE.txt", "META-INF/Apache-2.0.txt", "META-INF/third-party-notices.txt", "META-INF/external-dictionaries.txt", "META-INF/GPL-2.0.txt", "META-INF/Project-X0213.txt", "META-INF/Screen-Prediction.txt"}
 
-REQUIRED_DATA = {"se/haya/skk/core/dictionary/euc-jis-2004-std.txt"}
+REQUIRED_DATA = {"se/haya/skk/core/dictionary/euc-jis-2004-std.txt", "se/haya/skk/core/prediction/screen-v1.tsv.gz"}
 
 DEBUG_APKS = (
     "app/build/outputs/apk/debug/app-debug.apk",
