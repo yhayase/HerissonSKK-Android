@@ -1,15 +1,20 @@
 package se.haya.skk.input
 
 import java.io.Closeable
+import java.io.IOException
 import java.util.LinkedHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import se.haya.skk.core.BasicSkkDictionary
+import se.haya.skk.core.DictionaryCandidate
+import se.haya.skk.core.PredictionCandidate
 import se.haya.skk.core.PredictionCancellation
 import se.haya.skk.core.PredictionCancelledException
+import se.haya.skk.core.PredictionHistoryTarget
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchFailure
 import se.haya.skk.core.PredictionSearchResult
+import se.haya.skk.core.ScreenPredictionRanker
 import se.haya.skk.core.rankPredictionCandidates
 import se.haya.skk.core.predictionCandidateRetainedChars
 import se.haya.skk.core.dictionary.DeferredDictionaryReadException
@@ -38,8 +43,11 @@ internal class AsyncPredictionDictionary(
     private val backgroundExecutor: Executor,
     private val callbackExecutor: Executor,
     private val currentRevision: () -> AsyncPredictionRevision,
+    private val predictionHistoryAllowed: Boolean = true,
     private val onReady: (AsyncPredictionRevision, PredictionQuery) -> Unit,
 ) : BasicSkkDictionary by delegate, Closeable {
+    override fun predictionHistory(prefix: String, previousWord: String?, exact: Boolean) =
+        if (predictionHistoryAllowed) delegate.predictionHistory(prefix, previousWord, exact) else emptyList()
     private data class CacheKey(val dictionaryRevision: Long, val query: PredictionQuery)
     private data class Demand(val revision: AsyncPredictionRevision, val query: PredictionQuery) {
         val key = CacheKey(revision.dictionary, query)
@@ -58,7 +66,7 @@ internal class AsyncPredictionDictionary(
         @Synchronized get() = AsyncPredictionCacheStats(cache.size, retainedChars)
 
     override fun predict(query: PredictionQuery): PredictionSearchResult {
-        val demand = Demand(currentRevision(), query)
+        val demand = Demand(currentRevision(), if (query.screen == null) query else query.copy(limit = PredictionQuery.MAX_RESULTS))
         var startWorker = false
         val obsolete = synchronized(this) {
             if (!active) return unavailable()
@@ -68,7 +76,7 @@ internal class AsyncPredictionDictionary(
         obsolete?.cancel()
         synchronized(this) {
             if (!active) return unavailable()
-            cache[demand.key]?.let { return it.result }
+            cache[demand.key]?.let { return firstResults(it.result, query.limit) }
             if (!workerRunning) {
                 workerRunning = true
                 startWorker = true
@@ -88,9 +96,14 @@ internal class AsyncPredictionDictionary(
         // 同期実行する試験用Executorでは、executeから戻る前に読込が完了する場合があります。
         return synchronized(this) {
             if (!active) unavailable()
-            else cache[demand.key]?.result ?: pending()
+            else cache[demand.key]?.let { firstResults(it.result, query.limit) } ?: pending()
         }
     }
+
+    private fun firstResults(result: PredictionSearchResult, limit: Int) =
+        if (result is PredictionSearchResult.Ready && result.items.size > limit) {
+            result.copy(items = result.items.subList(0, limit), hasMore = true)
+        } else result
 
     /** 入力の進行だけで予測が不要になった場合も、進行中の I/O を中止します。 */
     fun invalidateRevision() {
@@ -142,7 +155,9 @@ internal class AsyncPredictionDictionary(
             repeat(MAX_DEFERRED_RETRIES) {
                 PredictionCancellation.check()
                 try {
-                    val result = scope.run { loadAllPrefixes(query) }
+                    val result = scope.run {
+                        if (query.screen == null) loadAllPrefixes(query) else loadScreenPrediction(query)
+                    }
                     return if (result == pending()) unavailable() else result
                 } catch (pending: DeferredDictionaryReadException) {
                     PredictionCancellation.check()
@@ -156,9 +171,43 @@ internal class AsyncPredictionDictionary(
         } catch (_: RuntimeException) {
             PredictionCancellation.check()
             unavailable()
+        } catch (_: IOException) {
+            PredictionCancellation.check()
+            unavailable()
         } finally {
             scope.close()
         }
+    }
+
+    private fun loadScreenPrediction(query: PredictionQuery): PredictionSearchResult {
+        val screen = checkNotNull(query.screen)
+        val prefixes = screen.prefixes
+        val skkQuery = query.copy(screen = null)
+        val searches = if (screen.direct) prefixes.associateWith { prefix ->
+            skkQuery.copy(prefix = prefix, alternativePrefixes = emptyList(),
+                workLimit = query.workLimit / prefixes.size,
+                totalResultCharsLimit = query.totalResultCharsLimit / prefixes.size)
+        } else if (prefixes.isNotEmpty()) mapOf(prefixes.first() to skkQuery) else emptyMap()
+        val skk = linkedMapOf<String, List<PredictionCandidate>>()
+        for ((prefix, search) in searches) {
+            when (val result = loadAllPrefixes(search)) {
+                is PredictionSearchResult.Ready -> skk[prefix] = result.items
+                PredictionSearchResult.ConfirmedEmpty -> Unit
+                is PredictionSearchResult.Indeterminate -> return result
+            }
+        }
+        val history = prefixes.flatMap { predictionHistory(it, screen.context.previousWord, exact = false) }
+            .distinct()
+        val ranked = screenRanker.rank(screen, skk, history)
+        val items = ranked.items.map { item ->
+            item.skk?.copy(replaceLength = item.replaceLength) ?: PredictionCandidate(
+                DictionaryCandidate(item.surface, predictionOnly = true), item.surface,
+                PredictionHistoryTarget(item.reading, item.surface, null, item.surface),
+                replaceLength = item.replaceLength,
+            )
+        }
+        return if (items.isEmpty()) PredictionSearchResult.ConfirmedEmpty
+            else PredictionSearchResult.Ready(items, ranked.hasMore)
     }
 
     private fun loadAllPrefixes(query: PredictionQuery): PredictionSearchResult {
@@ -265,5 +314,6 @@ internal class AsyncPredictionDictionary(
         const val MAX_DEFERRED_RETRIES = 256
         const val MAX_ENTRIES = 8
         const val MAX_RETAINED_CHARS = 512L * 1024
+        val screenRanker by lazy(ScreenPredictionRanker::load)
     }
 }

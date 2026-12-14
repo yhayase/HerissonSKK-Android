@@ -30,6 +30,9 @@ import se.haya.skk.core.CandidateDeletionCompletion
 import se.haya.skk.core.DictionaryCandidate
 import se.haya.skk.core.TouchCandidatePageMeasurement
 import se.haya.skk.core.dictionary.DictionaryReadScope
+import se.haya.skk.core.PredictionHistoryEntry
+import se.haya.skk.core.ScreenPredictionContext
+import se.haya.skk.core.ScreenPredictionQuery
 import se.haya.skk.core.dictionary.DeferredDictionaryReadException
 import se.haya.skk.dictionary.BuiltinDictionary
 
@@ -67,6 +70,8 @@ class EditorSession(
     private val ownsKilledText: (String) -> Boolean = { true },
     private val callbackExecutor: Executor = Executor { Handler(Looper.getMainLooper()).post(it) },
     private val dictionaryExecutor: Executor = DICTIONARY_EXECUTOR,
+    private val screenPredictionEnabled: Boolean = false,
+    private val predictionLearner: ((PredictionHistoryEntry, String?) -> Unit)? = null,
     editPortFactory: (InputConnection, Long, () -> EditorEditState, Executor,
         (EditorEditState, Int) -> Boolean) -> EditorEditPort = { input, token, state, callbacks, before ->
         EditorEditPort(input, token, state, callbacks, beforeRequest = before,
@@ -77,8 +82,13 @@ class EditorSession(
     private val editPortFactory = editPortFactory
     private val predictionRevision = AtomicReference(AsyncPredictionRevision(generation, 0, 0))
     private var predictionGrowthPosted = false
+    private var screenContext = ScreenPredictionContext()
+    private data class DirectKana(val text: String, val end: Int, val connectionEpoch: Long,
+        val beforeLast: ScreenPredictionContext)
+    private var directKana: DirectKana? = null
     private val predictionDictionary = AsyncPredictionDictionary(
         dictionary, dictionaryExecutor, callbackExecutor, predictionRevision::get,
+        predictionHistoryAllowed = learningAllowed,
     ) { revision, _ -> refreshPredictionIfCurrent(revision) }
     val engine = BasicSkkEngine(predictionDictionary, RegistrationPolicy(
         enabled = registrationSaver != null,
@@ -278,8 +288,12 @@ class EditorSession(
         }
     }
 
-    private fun readEditorSnapshot(input: InputConnection = connection, maxChars: Int = 8192): ExtractedText? =
-        input.getExtractedText(ExtractedTextRequest().apply { hintMaxChars = maxChars }, 0)
+    private fun readEditorSnapshot(input: InputConnection = connection, maxChars: Int = 8192,
+        styled: Boolean = false): ExtractedText? =
+        input.getExtractedText(ExtractedTextRequest().apply {
+            hintMaxChars = maxChars
+            if (styled) flags = InputConnection.GET_TEXT_WITH_STYLES
+        }, 0)
             ?.takeIf { it.text != null && it.startOffset >= 0 && it.partialStartOffset < 0 &&
                 it.selectionStart in 0..it.text.length && it.selectionEnd in 0..it.text.length &&
                 it.startOffset.toLong() + it.text.length <= Int.MAX_VALUE }
@@ -419,6 +433,7 @@ class EditorSession(
         editPort.close()
         connectionEpoch++
         connection = newConnection
+        clearScreenPrediction()
         clearTouchComposition()
         synchronized(externalSelections) { externalSelections.clear() }
         queuedExternalCommands.clear()
@@ -556,6 +571,7 @@ class EditorSession(
             }
         }
         // 選択範囲や表示行からの移動先は、物理矢印と同じく入力先に任せます。
+        clearScreenPrediction()
         if (expectedSelections.none { it.blocksExternalEditing }) editPort.expectNativeNavigation()
         return sendTouchNavigation(keyCode)
     }
@@ -578,7 +594,10 @@ class EditorSession(
         if (engine.state.phase != InputPhase.IDLE || view.registration != null) {
             return handleTouch(BasicSkkAction.CycleTouchKana, forwardConfirmedEnter = false)
         }
-        val snapshot = readEditorSnapshot() ?: return false
+        val tail = directKana
+        clearScreenPrediction()
+        val snapshot = readEditorSnapshot(styled = tail != null) ?: return false
+        val owned = tail?.takeIf { matchesDirectKana(it, snapshot) }
         val originalText = snapshot.text.toString()
         val cursor = snapshot.selectionStart
         val absolute = snapshot.startOffset + cursor
@@ -619,6 +638,9 @@ class EditorSession(
             expectedSelections.clear()
             expectedSelections.addAll(confirmed)
             publishEditState()
+            if (owned != null && owned.connectionEpoch == connectionEpoch) {
+                showDirectPrediction(owned.text.dropLast(1), owned.beforeLast, replacement)
+            }
         }
         refreshConfigurationCheckpoint()
         return true
@@ -649,6 +671,7 @@ class EditorSession(
     fun setTouchCandidatePresentation(enabled: Boolean): Boolean {
         if (touchCandidatePresentation == enabled) return true
         touchCandidatePresentation = enabled
+        if (!enabled) clearScreenPrediction()
         if (!active || failed || protectedInput) return true
         return handleTouch(BasicSkkAction.SetTouchPrediction(enabled))
     }
@@ -706,7 +729,7 @@ class EditorSession(
     fun handleTouchSpaceOrConvert(fullWidthSpace: Boolean = false): Boolean {
         if (deferTouchSemantic { handleTouchSpaceOrConvert(fullWidthSpace) }) return true
         return when {
-            view.prediction != null -> handleTouch(BasicSkkAction.ConvertNext)
+            view.prediction?.replacesDirectInput == false -> handleTouch(BasicSkkAction.ConvertNext)
             view.candidate != null || view.registration?.innerCandidate != null -> handleTouchText(" ")
             protectedInput || engine.state.phase == InputPhase.IDLE ->
                 handleTouch(BasicSkkAction.Text(if (fullWidthSpace) "　" else " ", interpretCommands = false))
@@ -754,13 +777,13 @@ class EditorSession(
         if (!active || failed || protectedInput || view.deletion != null || engine.state.registrationSaving) return false
         val confirmation = when {
             view.candidate != null || view.registration?.innerCandidate != null -> touchPageHeadAction()
-            view.prediction != null || engine.state.phase != InputPhase.IDLE ||
+            view.prediction?.replacesDirectInput == false || engine.state.phase != InputPhase.IDLE ||
                 engine.state.pendingRomaji.isNotEmpty() -> BasicSkkAction.Enter
             else -> null
         }
         if (confirmation != null && !handleTouch(confirmation, forwardConfirmedEnter = false)) return false
         if (!active || failed || view.candidate != null || view.registration?.innerCandidate != null ||
-            view.prediction != null ||
+            view.prediction?.replacesDirectInput == false ||
             engine.state.phase != InputPhase.IDLE || engine.state.pendingRomaji.isNotEmpty()) return false
         return handleTouch(BasicSkkAction.SetInputMode(mode))
     }
@@ -825,8 +848,9 @@ class EditorSession(
         return down || up
     }
 
-    private fun dispatchEditorEnter(): Boolean =
-        if (!touchEditorNoEnterAction &&
+    private fun dispatchEditorEnter(): Boolean {
+        clearScreenPrediction()
+        return if (!touchEditorNoEnterAction &&
             touchEditorAction != android.view.inputmethod.EditorInfo.IME_ACTION_NONE &&
             touchEditorAction != android.view.inputmethod.EditorInfo.IME_ACTION_UNSPECIFIED) {
             connection.performEditorAction(touchEditorAction)
@@ -835,6 +859,7 @@ class EditorSession(
         } else {
             connection.commitText("\n", 1)
         }
+    }
 
     private fun shouldForwardConfirmedEnter(): Boolean =
         engine.state.registrationDepth == 0 && !engine.state.registrationSaving &&
@@ -875,13 +900,43 @@ class EditorSession(
         }
         val predictionPageAction = view.prediction != null &&
             (action == BasicSkkAction.NextCandidatePage || action == BasicSkkAction.PreviousCandidatePage)
+        val screenTap = action as? BasicSkkAction.CommitPrediction
+        var verifyScreenReading = false
+        val replacementLength = if (screenPredictionEnabled && screenTap != null) {
+            val prediction = view.prediction ?: return true
+            val item = prediction.items.getOrNull(screenTap.index)
+            if (!dispatchingTouch || screenTap.expectedView !== prediction || screenTap.expectedCandidate !== item ||
+                (item != null && screenTap.index !in prediction.pageStart until prediction.pageStart + prediction.pageSize) ||
+                (item == null && (screenTap.index != 0 || prediction.fallbackText == null))) return true
+            verifyScreenReading = !prediction.replacesDirectInput
+            if (prediction.replacesDirectInput) item?.replaceLength ?: return true else null
+        } else null
+        val actionStartsAt = if (composingStart >= 0) composingStart else selectionStart.takeIf { it == selectionEnd }
+        val touchKanaInput = dispatchingTouch && (action is BasicSkkAction.TouchText ||
+            action is BasicSkkAction.Text && engine.state.mode in setOf(
+                se.haya.skk.core.InputMode.HIRAGANA, se.haya.skk.core.InputMode.KATAKANA, se.haya.skk.core.InputMode.HALFWIDTH))
+        if (screenPredictionEnabled && !predictionPageAction && screenTap == null) {
+            if (!dispatchingTouch && directKana != null) {
+                directKana = null
+                screenContext = ScreenPredictionContext()
+            }
+            engine.configureScreenPrediction(screenContext.takeIf {
+                dispatchingTouch && touchCandidatePresentation && action !is BasicSkkAction.SetTouchPrediction
+            })
+        }
         if (action != BasicSkkAction.RefreshPrediction && !predictionPageAction) advancePredictionInputRevision()
         publishEditState(invalidate = true)
         val deleteCommittedCandidate = action == BasicSkkAction.Backspace &&
             engine.state.registrationDepth == 0 && view.candidate?.menu?.isEmpty() == true
         val result = engine.dispatch(action)
         val handled = applyResult(result,
-            afterAcknowledgment?.takeIf { result.commit == null || action is BasicSkkAction.Text })
+            afterAcknowledgment?.takeIf { result.commit == null || action is BasicSkkAction.Text },
+            replacementLength, verifyScreenReading)
+        if (screenPredictionEnabled && active && !failed && handled && !predictionPageAction) {
+            updateScreenPrediction(result, touchKanaInput, actionStartsAt, replacedLength = replacementLength ?: 0)
+        } else if (screenPredictionEnabled && !result.handled && view.prediction !== result.view.prediction) {
+            view = view.copy(prediction = result.view.prediction)
+        }
         if (handled && deleteCommittedCandidate && active && !failed) {
             result.commit?.let { committed ->
                 val plan = se.haya.skk.core.editing.Editing.plan(
@@ -916,6 +971,105 @@ class EditorSession(
     private fun advancePredictionInputRevision() {
         predictionRevision.updateAndGet { it.copy(input = it.input + 1) }
         predictionDictionary.invalidateRevision()
+    }
+
+    private fun clearScreenPrediction() {
+        if (!screenPredictionEnabled) return
+        directKana = null
+        screenContext = ScreenPredictionContext()
+        engine.configureScreenPrediction(null)
+        advancePredictionInputRevision()
+        engine.resetPredictionDemand()
+        if (view.prediction != null) refreshPredictionStateOnly()
+    }
+
+    private fun directReplacementStart(length: Int): Int? {
+        val tail = directKana ?: return null
+        if (length !in 1..tail.text.length) return null
+        val snapshot = runCatching {
+            readEditorSnapshot(maxChars = PredictionHistoryEntry.MAX_WORD_CHARS, styled = true)
+        }.getOrNull() ?: return null
+        if (directKana !== tail || !matchesDirectKana(tail, snapshot)) return null
+        return tail.end - length
+    }
+
+    private fun matchesDirectKana(tail: DirectKana, snapshot: ExtractedText): Boolean {
+        if (hasComposition || composingStart >= 0 || externalPending || tail.connectionEpoch != connectionEpoch ||
+            tail.end != selectionStart || tail.end != selectionEnd) return false
+        val cursor = snapshot.selectionStart
+        if (cursor != snapshot.selectionEnd || snapshot.startOffset + cursor != tail.end || cursor < tail.text.length ||
+            !tail.text.contentEquals(snapshot.text.subSequence(cursor - tail.text.length, cursor))) return false
+        return composingSpansWithin(snapshot.text, allowed = IntRange.EMPTY)
+    }
+
+    private fun composingSpansWithin(text: CharSequence, allowed: IntRange): Boolean {
+        val spans = text as? android.text.Spanned ?: return true
+        return spans.getSpans(0, spans.length, Any::class.java).none {
+            spans.getSpanFlags(it) and android.text.Spanned.SPAN_COMPOSING != 0 &&
+                (spans.getSpanStart(it) !in allowed || spans.getSpanEnd(it) !in allowed)
+        }
+    }
+
+    private fun restoreScreenReadingRegion(): Boolean {
+        val input = connection
+        val epoch = connectionEpoch
+        val start = composingStart
+        val end = composingEnd
+        val reading = lastEditorText
+        if (!hasEditorComposition || start < 0 || selectionStart !in start..end || selectionStart != selectionEnd ||
+            reading.length !in 1..MAX_REBIND_TEXT_CHARS || end - start != reading.length) return false
+        val snapshot = runCatching {
+            readEditorSnapshot(input, maxChars = reading.length, styled = true)
+        }.getOrNull() ?: return false
+        val localStart = start - snapshot.startOffset
+        val localEnd = end - snapshot.startOffset
+        if (input !== connection || epoch != connectionEpoch || start != composingStart || end != composingEnd ||
+            reading != lastEditorText || snapshot.startOffset + snapshot.selectionStart != selectionStart ||
+            snapshot.startOffset + snapshot.selectionEnd != selectionEnd ||
+            localStart < 0 || localEnd > snapshot.text.length ||
+            !reading.contentEquals(snapshot.text.subSequence(localStart, localEnd)) ||
+            !composingSpansWithin(snapshot.text, allowed = localStart..localEnd)) return false
+        return runCatching { input.setComposingRegion(start, end) }.getOrDefault(false)
+    }
+
+    private fun updateScreenPrediction(result: BasicSkkResult, touchKanaInput: Boolean, start: Int?, replacedLength: Int) {
+        val text = result.commit ?: return
+        val history = result.predictionCommit
+        if (history != null) {
+            if (learningAllowed) predictionLearner?.invoke(history, screenContext.previousWord(replacedLength))
+            screenContext = if (text == history.surface) screenContext.afterCommit(text, replacedLength)
+                else ScreenPredictionContext()
+            directKana = null
+            if (replacedLength > 0) {
+                engine.configureScreenPrediction(null)
+                engine.resetPredictionDemand()
+                refreshPredictionStateOnly()
+            }
+            return
+        }
+        val direct = touchKanaInput && touchCandidatePresentation && start != null && start >= 0 &&
+            !hasComposition && composingStart < 0 &&
+            se.haya.skk.core.TouchKana.canonical(text).all {
+                it in 'ぁ'..'ゖ' || it == 'ー' || it in 'ｦ'..'ﾟ'
+            }
+        if (!direct) {
+            directKana = null
+            screenContext = ScreenPredictionContext()
+            return
+        }
+        val previous = directKana?.takeIf { it.end == start && it.connectionEpoch == connectionEpoch }
+        if (directKana != null && previous == null) screenContext = ScreenPredictionContext()
+        showDirectPrediction(previous?.text.orEmpty(), screenContext, text)
+    }
+
+    private fun showDirectPrediction(previous: String, context: ScreenPredictionContext, text: String) {
+        val tail = (previous + text).takeLast(PredictionHistoryEntry.MAX_WORD_CHARS)
+        directKana = DirectKana(tail, selectionEnd, connectionEpoch, context.afterDirectKana(text.dropLast(1)))
+        val query = ScreenPredictionQuery(context, text, direct = true)
+        screenContext = context.afterDirectKana(text)
+        engine.configureScreenPrediction(screenContext, query)
+        refreshPredictionStateOnly()
+        schedulePredictionFirstPageGrowth(notifyPublished = true)
     }
 
     /** 辞書公開版の変更後に、現在の読みだけを新しい版へ問い合わせ直します。 */
@@ -970,6 +1124,7 @@ class EditorSession(
     }
 
     private fun submitExternal(command: EditCommand) {
+        clearScreenPrediction()
         publishEditState()
         val revision = editState.get().revision
         val submittedConnectionEpoch = connectionEpoch
@@ -1045,15 +1200,31 @@ class EditorSession(
         }
     }
 
-    private fun applyResult(result: BasicSkkResult, afterAcknowledgment: ((() -> Unit) -> Unit)? = null): Boolean {
-        if (!result.handled) return false
+    private fun applyResult(result: BasicSkkResult, afterAcknowledgment: ((() -> Unit) -> Unit)? = null,
+        directReplacementLength: Int? = null, verifyScreenReading: Boolean = false): Boolean {
+        if (!result.handled || directReplacementLength != null && result.commit == null) return false
         clearTouchComposition()
         cachedConfigurationCheckpoint = null
         publishEditState(invalidate = true)
-        view = result.view
-        notice = result.notice
         connection.beginBatchEdit()
         try {
+            if (verifyScreenReading && !restoreScreenReadingRegion()) {
+                preserveTextInternal(invalidateQueuedInput = true, removeMarker = false)
+                return false
+            }
+            if (directReplacementLength != null) {
+                val start = directReplacementStart(directReplacementLength)
+                if (start == null || !runCatching { connection.setComposingRegion(start, selectionStart) }.getOrDefault(false)) {
+                    clearScreenPrediction()
+                    return false
+                }
+                composingStart = start
+                composingEnd = selectionStart
+                // 確定要求に失敗した場合も、設定済みの範囲を終了します。
+                hasEditorComposition = true
+            }
+            view = result.view
+            notice = result.notice
             result.commit?.let { text ->
                 expectReplacement(text.length, composing = false)
                 if (!connection.commitText(text, 1)) return fail()
@@ -1309,7 +1480,7 @@ class EditorSession(
 
     private fun preserveTextInternal(invalidateQueuedInput: Boolean, snapshot: ExtractedText? =
         if (expiredPhysicalKeyPassed || (invalidateQueuedInput && expiredPhysicalKeyAwaitingDictionary))
-            configurationExtractedText(connection) else null): Boolean {
+            configurationExtractedText(connection) else null, removeMarker: Boolean = true): Boolean {
         if (expiredPhysicalKeyPassed || (invalidateQueuedInput && expiredPhysicalKeyAwaitingDictionary)) {
             updateSelectionFrom(snapshot)
         }
@@ -1320,7 +1491,7 @@ class EditorSession(
         clearTouchComposition()
         publishEditState(invalidate = true)
         val finish = hasEditorComposition || composingStart >= 0
-        val markerRemoved = removeCompositionMarker()
+        val markerRemoved = if (removeMarker) removeCompositionMarker() else lastEditorMarkerLength == 0
         clearCoreComposition()
         if (!markerRemoved) notice = "入力先の変更を確認できないため、表示記号を除去できませんでした"
         expectedSelections.clear()
@@ -1397,6 +1568,7 @@ class EditorSession(
     }
 
     private fun clearCoreComposition() {
+        clearScreenPrediction()
         advancePredictionInputRevision()
         view = engine.resetComposition()
         notice = null

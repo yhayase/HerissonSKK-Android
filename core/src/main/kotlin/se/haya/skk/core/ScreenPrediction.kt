@@ -81,6 +81,7 @@ data class ScreenPredictionQuery(
     val context: ScreenPredictionContext,
     val typed: String = "",
     val direct: Boolean = false,
+    val alternativePrefixes: List<String> = emptyList(),
 ) {
     internal data class View(
         val prefix: String,
@@ -93,7 +94,10 @@ data class ScreenPredictionQuery(
         if (typed.length > PredictionHistoryEntry.MAX_WORD_CHARS ||
             typed.isNotEmpty() && !PredictionHistoryEntry.validWord(typed)
         ) return emptyList()
-        if (typed.isEmpty() || !direct) return listOf(View(typed, typed.length, context.contextKeys()))
+        if (typed.isEmpty()) return listOf(View(typed, 0, context.contextKeys()))
+        if (!direct) return (alternativePrefixes + typed).distinct().map {
+            View(it, typed.length, context.contextKeys())
+        }
         val tail = context.directPrefix(typed)
         // 半角の濁点・半濁点は直前のかなと同じ接尾辞に含めます。
         val suffixes = (1..minOf(DIRECT_SUFFIXES * 2, tail.codePointCount(0, tail.length)))

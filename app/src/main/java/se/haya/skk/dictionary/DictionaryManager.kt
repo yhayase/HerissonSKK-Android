@@ -224,8 +224,8 @@ class DictionaryManager(
     ) = savePersonalCandidate(key, candidate, originAllowsSaving, captureInputWriteContext(), null, callback = callback)
 
     /** 読みが空の場合は直前の一語に続いた語だけを返します。 */
-    fun predictionHistory(
-        prefix: String, previousWord: String? = null, exact: Boolean = false,
+    override fun predictionHistory(
+        prefix: String, previousWord: String?, exact: Boolean,
     ): List<PredictionHistoryEntry> = readForCaller {
         val current = published
         if (current.inputWritesBlocked) emptyList()

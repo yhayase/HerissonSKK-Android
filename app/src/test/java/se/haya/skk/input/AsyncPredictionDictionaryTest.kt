@@ -14,6 +14,8 @@ import se.haya.skk.core.PredictionCancellation
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchFailure
 import se.haya.skk.core.PredictionSearchResult
+import se.haya.skk.core.ScreenPredictionContext
+import se.haya.skk.core.ScreenPredictionQuery
 import se.haya.skk.core.dictionary.DeferredDictionaryReadException
 import se.haya.skk.core.dictionary.CandidateSelection
 import se.haya.skk.core.dictionary.SelectedCandidateOrigin
@@ -88,6 +90,50 @@ class AsyncPredictionDictionaryTest {
         assertEquals(0, notifications)
         callbacks.runNext()
         assertEquals(1, notifications)
+    }
+
+    @Test fun `画面予測は辞書の未判定を返し成功済みの接尾辞や語彙で埋めない`() {
+        for (direct in listOf(false, true)) {
+            for (failure in listOf(PredictionSearchFailure.WORK_LIMIT, PredictionSearchFailure.UNAVAILABLE,
+                PredictionSearchFailure.PENDING)) {
+                val background = QueueExecutor()
+                val callbacks = QueueExecutor()
+                val searched = mutableListOf<PredictionQuery>()
+                var historyReads = 0
+                val delegate = object : BasicSkkDictionary {
+                    override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+                    override fun predict(query: PredictionQuery): PredictionSearchResult {
+                        searched += query
+                        return if (direct && query.prefix == "あぷ") ready("アプリ")
+                            else PredictionSearchResult.Indeterminate(failure)
+                    }
+
+                    override fun predictionHistory(prefix: String, previousWord: String?, exact: Boolean):
+                        List<se.haya.skk.core.PredictionHistoryEntry> {
+                        historyReads++
+                        return emptyList()
+                    }
+                }
+                val dictionary = AsyncPredictionDictionary(delegate, background, callbacks,
+                    { AsyncPredictionRevision(1, 1, 1) }) { _, _ -> }
+                val context = ScreenPredictionContext()
+                val screen = if (direct) ScreenPredictionQuery(context.afterDirectKana("あ"), "ぷ", direct = true)
+                    else ScreenPredictionQuery(context, "あぷ")
+                val query = PredictionQuery("あぷ", workLimit = 20, totalResultCharsLimit = 200, screen = screen)
+
+                assertPending(dictionary.predict(query))
+                background.runNext()
+
+                val expectedFailure = if (failure == PredictionSearchFailure.PENDING) PredictionSearchFailure.UNAVAILABLE
+                    else failure
+                assertEquals(PredictionSearchResult.Indeterminate(expectedFailure), dictionary.predict(query))
+                assertEquals(0, historyReads)
+                assertEquals(if (direct) listOf("あぷ", "ぷ") else listOf("あぷ"), searched.map { it.prefix })
+                assertEquals(if (direct) listOf(10 to 100, 10 to 100) else listOf(20 to 200),
+                    searched.map { it.workLimit to it.totalResultCharsLimit })
+                dictionary.close()
+            }
+        }
     }
 
     @Test fun `一つの入力に属する複数の読みを全て検索してから順位と重複を解決する`() {

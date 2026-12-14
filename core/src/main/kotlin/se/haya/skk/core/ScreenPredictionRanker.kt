@@ -22,6 +22,7 @@ class ScreenPredictionRanker private constructor(
         val value: Double,
         val evidence: Double,
         val protectedPosition: Int?,
+        val readingSkk: Boolean,
     )
 
     private val frequencyOrder = words.indices.sortedByDescending { words[it].frequency }
@@ -99,16 +100,17 @@ class ScreenPredictionRanker private constructor(
             val recent = if (latest < 0) 0.0 else 1 / (1 + ln1p((clock - latest).toDouble()))
             val opening = word?.openingScore ?: 0.0
             val frequency = (word?.frequencyScore ?: 0.0) + if (view.keys.isEmpty()) opening else 0.0
-            val protected = if (source != null && pool.size - firstInView < FIRST_PAGE_SIZE &&
-                (source.lastUsedSequence != null || single != null ||
+            val priorSkk = source != null && (source.lastUsedSequence != null || single != null ||
                     source.candidate.selection?.origins?.any { it.personal } == true) &&
                 term.surface.codePoints().anyMatch { Character.UnicodeScript.of(it) == Character.UnicodeScript.HAN }
-            ) pool.size else null
+            val firstSkk = source != null && pool.size - firstInView < FIRST_PAGE_SIZE
+            val protected = if (firstSkk && priorSkk) pool.size else null
             pool[term.surface] = Score(
                 ScreenPredictionCandidate(term.reading, term.surface, view.replaceLength, source),
                 anchor + suffix + (frequency + personalScore + recent) / 4,
                 if (zeroKind == ScreenPredictionZeroKind.SENTENCE_OPENING) opening else maxOf(anchor, suffix),
                 protected,
+                firstSkk && !query.direct,
             )
         }
 
@@ -136,6 +138,15 @@ class ScreenPredictionRanker private constructor(
             val original = item.protectedPosition ?: continue
             val now = ranked.indexOf(item)
             if (now > original) ranked.add(original, ranked.removeAt(now))
+        }
+        // 読みを開いて入力したときは、辞書の先頭候補も最初の取得範囲から選べるようにします。
+        for (item in pool.values.filter(Score::readingSkk)) {
+            val now = ranked.indexOf(item)
+            if (now < PREDICTION_BATCH_SIZE) continue
+            val slot = (PREDICTION_BATCH_SIZE - 1 downTo 0).first {
+                !ranked[it].readingSkk && ranked[it].protectedPosition == null
+            }
+            java.util.Collections.swap(ranked, slot, now)
         }
         PredictionCancellation.check()
         val kept = ranked.take(PredictionQuery.MAX_RESULTS)

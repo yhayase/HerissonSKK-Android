@@ -97,7 +97,7 @@ internal class SQLiteSkkDictionary(
     }.let { (it as UsageValue).sequence }
 
     @Suppress("UNCHECKED_CAST")
-    fun predictionHistory(prefix: String, previousWord: String?, exact: Boolean): List<PredictionHistoryEntry> {
+    override fun predictionHistory(prefix: String, previousWord: String?, exact: Boolean): List<PredictionHistoryEntry> {
         val key = Key(history = HistoryQuery(prefix, previousWord, exact))
         return get(key) {
             val result = repository.predictionHistory(prefix, previousWord, exact, metadata.revision)

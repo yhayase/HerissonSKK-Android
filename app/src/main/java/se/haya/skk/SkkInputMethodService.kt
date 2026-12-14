@@ -340,6 +340,11 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                     })
                 }
             }, completionConfig = completionConfig, romanRuleSet = custom.romanRuleSet,
+            screenPredictionEnabled = true,
+            predictionLearner = { entry, previousWord ->
+                dictionaries.recordPredictionHistory(entry.reading, entry.surface, previousWord,
+                    entry.katakana, learningAllowed, writeContext.value) { }
+            },
             emacsEnabled = custom.emacsEnabled,
             internalEmacsEnabled = custom.internalEmacsEnabled,
             touchEditorAction = info.imeOptions and EditorInfo.IME_MASK_ACTION,
@@ -1491,7 +1496,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         touchKeyboardView?.updateReadingConversion(touchReadingConversionAvailable(current))
         touchKeyboardView?.updateShiftPending(current?.engine?.state?.touchShiftPending == true)
         touchKeyboardView?.updateSpaceAction(current != null && !current.protectedInput && (
-            current.view.prediction != null || current.view.candidate != null ||
+            current.view.prediction?.replacesDirectInput == false || current.view.candidate != null ||
                 current.view.registration?.innerCandidate != null || current.view.registration?.innerComposing != null ||
                 current.engine.state.phase != se.haya.skk.core.InputPhase.IDLE))
         touchKeyboardView?.updatePrimaryAction(when {
@@ -1539,7 +1544,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         val item = (candidate?.menu.orEmpty() + candidate?.pageItems.orEmpty())
             .firstOrNull { it.index == target.index } ?: return
         if (item.candidate !== target.candidate) return
-        current.handle(BasicSkkAction.SelectCandidate(target.index, item.candidate))
+        val action = BasicSkkAction.SelectCandidate(target.index, item.candidate)
+        if (shouldShowTouchCharacters()) current.handleTouch(action) else current.handle(action)
         render()
     }
 
