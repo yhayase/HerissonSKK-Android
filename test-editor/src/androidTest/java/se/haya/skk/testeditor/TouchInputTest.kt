@@ -40,6 +40,23 @@ class TouchInputTest {
     }
     private val device = UiDevice.getInstance(instrumentation)
 
+    @Test fun predictionTapOffersContinuationAndAcceptsFurtherTyping() {
+        val intent = android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
+            .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
+        withCandidateEditor(intent, false) { _, editor ->
+            touchRomaji("Hana")
+            awaitText(editor, "はな")
+            tap("花")
+            awaitText(editor, "花")
+            awaitNoComposition(editor)
+            tap("の")
+            awaitText(editor, "花の")
+            awaitNoComposition(editor)
+            tap("a")
+            awaitText(editor, "花のあ")
+        }
+    }
+
     /** 実際の別アプリの座標配送と表示領域を、両配列・座標通知不可の入力先で確認します。 */
     @Test fun candidateTransitionsPreserveHostTouchAndKeyboardGeometry() {
         var diagnostics = "開始前"

@@ -46,6 +46,27 @@ import org.junit.runner.RunWith
 /** 公開設定と実IMEの指操作で10キーの入力・境界・確定を検証します。 */
 @RunWith(AndroidJUnit4::class)
 class TenKeyInputTest {
+    @Test fun directKanaPredictionCanReplaceReadingOrBeIgnored() {
+        for (choose in listOf(true, false)) withEditor { editor, _ ->
+            tap("あ")
+            gesture("は", listOf(0 to -1))
+            tap("小゛゜")
+            tap("小゛゜")
+            awaitText(editor, "あぷ")
+            key("アプリ")
+            if (choose) {
+                tap("アプリ")
+                awaitText(editor, "アプリ")
+                composition(editor, false)
+                tap("あ")
+                awaitText(editor, "アプリあ")
+            } else {
+                tap("あ")
+                awaitText(editor, "あぷあ")
+            }
+        }
+    }
+
     @Test fun savedHoldTimeAppliesToTouchInputInTheNextEditor() {
         try {
             configureOperation(holdMillis = 100)
@@ -964,7 +985,7 @@ class TenKeyInputTest {
     private fun gesture(label: String, path: List<Pair<Int, Int>>, hold: Boolean = false, cancel: Boolean = false,
         stepMillis: Long = 0, holdMillis: Long = 450, captureHeld: String? = null,
         settleMotion: Boolean = true) {
-        val box = touchBounds(label)
+        val box = touchBounds(label, AccessibilityWindowInfo.TYPE_INPUT_METHOD)
         val context = instrumentation.targetContext
         val density = context.resources.displayMetrics.density
         // 最小のキー高でもフリック開始距離を越えるようにします。
