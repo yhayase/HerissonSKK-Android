@@ -92,7 +92,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private var candidatePresentationBoundary: CandidatePresentationBoundary? = null
     private class SessionWriteContext(var value: DictionaryInputWriteContext)
     private var sessionWriteContext: SessionWriteContext? = null
-    private var dictionaryRestoreNotice: String? = null
+    private var dictionaryChangeNotice: String? = null
     private var appEmacsNotice: String? = null
     private var sessionCustomization: se.haya.skk.settings.CustomizationSettings? = null
     private val mapper = HardwareKeyMapper()
@@ -237,7 +237,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         session?.close()
         session = null
         sessionWriteContext = null
-        dictionaryRestoreNotice = null
+        dictionaryChangeNotice = null
         advanceInputGeneration()
         mapper.reset()
         quoteNext.reset()
@@ -1164,7 +1164,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         super.onDestroy()
     }
 
-    /** 復元前の確認を終了してから、新しい辞書への保存を許可します。本文は置換しません。 */
+    /** 辞書の復元や予測履歴の消去前に始めた確認を終了してから、保存を再開します。本文は置換しません。 */
     private fun onDictionaryStatusChanged() {
         val context = sessionWriteContext
         val current = session
@@ -1173,7 +1173,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             mapper.reset()
             quoteNext.reset()
             context.value = dictionaries.captureInputWriteContext()
-            dictionaryRestoreNotice = "辞書を復元しました。未確定の表示文字を残し、変換・登録・削除の確認を終了しました。"
+            dictionaryChangeNotice = "辞書または予測履歴が更新されました。未確定の表示文字を残し、変換・登録・削除の確認を終了しました。"
         }
         current?.refreshPredictionDictionary()
         render()
@@ -1386,7 +1386,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                             if (deletion.numericTemplate) add("元の数値テンプレートと、その展開候補すべてが対象です")
                             add(if (deletion.saving) "削除を保存しています" else "y: 削除する / n・Ctrl+g: 戻る")
                         }
-                        dictionaryRestoreNotice?.let { add(preview(it, 64)) }
+                        dictionaryChangeNotice?.let { add(preview(it, 64)) }
                     }
                     current.view.completion?.takeIf { registration == null }?.let { completion ->
                         val prefix = preview(completion.prefix, 64)
