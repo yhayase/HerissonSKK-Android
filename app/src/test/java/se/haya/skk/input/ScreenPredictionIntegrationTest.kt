@@ -16,17 +16,22 @@ import org.robolectric.annotation.Config
 import se.haya.skk.core.BasicSkkAction
 import se.haya.skk.core.BasicSkkDictionary
 import se.haya.skk.core.CandidateCommitRequest
+import se.haya.skk.core.CompletionConfig
+import se.haya.skk.core.CompletionQuery
 import se.haya.skk.core.DictionaryCandidate
 import se.haya.skk.core.DictionaryQuery
 import se.haya.skk.core.InputMode
 import se.haya.skk.core.PredictionCandidate
 import se.haya.skk.core.PredictionHistoryEntry
 import se.haya.skk.core.PredictionHistoryTarget
+import se.haya.skk.core.PredictionPhase
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchFailure
 import se.haya.skk.core.PredictionSearchResult
 import se.haya.skk.core.RegistrationSaveOutcome
 import se.haya.skk.core.editing.EditCommand
+import se.haya.skk.core.romaji.RomajiRule
+import se.haya.skk.core.romaji.RomanRuleSet
 import se.haya.skk.dictionary.BuiltinDictionary
 import java.util.concurrent.Executor
 
@@ -85,14 +90,17 @@ class ScreenPredictionIntegrationTest {
     }
 
     private class Fixture(protected: Boolean = false, learningAllowed: Boolean = true, initial: String = "",
-        pageSize: Int = 64, builtIn: Boolean = false, extraTerms: Map<String, String> = emptyMap()) {
+        pageSize: Int = 64, builtIn: Boolean = false, extraTerms: Map<String, String> = emptyMap(),
+        romanRules: RomanRuleSet = RomanRuleSet.standard, dynamicCompletion: Boolean = false) {
         val connection = Connection().also {
             it.editable.append(initial)
             Selection.setSelection(it.editable, initial.length)
         }
         val history = arrayListOf<Pair<PredictionHistoryEntry, String?>>()
+        val storedHistory = arrayListOf<PredictionHistoryEntry>()
         val learned = arrayListOf<CandidateCommitRequest>()
         val searched = arrayListOf<String>()
+        val completed = arrayListOf<String>()
         var predictionFailure: PredictionSearchFailure? = null
         val historyReads = arrayListOf<Triple<String, String?, Boolean>>()
         private val background = Queue()
@@ -101,6 +109,10 @@ class ScreenPredictionIntegrationTest {
         private val dictionary = object : BasicSkkDictionary {
             override fun lookup(query: DictionaryQuery) = if (builtIn) BuiltinDictionary.dictionary.lookup(query)
                 else listOfNotNull(terms[query.readingKey]?.let(::DictionaryCandidate))
+            override fun complete(query: CompletionQuery): List<String> {
+                completed += query.prefix
+                return listOf("にほん")
+            }
             override fun predict(query: PredictionQuery): PredictionSearchResult {
                 searched += query.prefix
                 predictionFailure?.let { return PredictionSearchResult.Indeterminate(it) }
@@ -114,13 +126,19 @@ class ScreenPredictionIntegrationTest {
             }
             override fun predictionHistory(prefix: String, previousWord: String?, exact: Boolean): List<PredictionHistoryEntry> {
                 historyReads += Triple(prefix, previousWord, exact)
-                return history.map(Pair<PredictionHistoryEntry, String?>::first).filter {
-                    if (exact) it.reading == prefix else it.reading.startsWith(prefix)
+                val entries = storedHistory + history.map(Pair<PredictionHistoryEntry, String?>::first)
+                return entries.filter {
+                    when {
+                        prefix.isEmpty() -> it.previousWord == previousWord
+                        exact -> it.reading == prefix
+                        else -> it.reading.startsWith(prefix)
+                    }
                 }
             }
         }
         val session = EditorSession(1, connection, protected, learningAllowed, initial.length, initial.length, dictionary,
             candidateLearner = { request, complete -> learned += request; complete(RegistrationSaveOutcome.Applied) },
+            romanRuleSet = romanRules, completionConfig = CompletionConfig(dynamicEnabled = dynamicCompletion),
             screenPredictionEnabled = true, predictionLearner = { entry, previous -> history += entry to previous },
             candidatePageSizeProvider = { pageSize }, dictionaryExecutor = background, callbackExecutor = callbacks,
         ).also { it.setTouchCandidatePresentation(true) }
@@ -138,6 +156,12 @@ class ScreenPredictionIntegrationTest {
             val index = menu.items.indexOfFirst { it.committedText == surface }
             assertTrue(surface, index in menu.pageStart until menu.pageStart + menu.pageSize)
             return BasicSkkAction.CommitPrediction(index, menu.items[index], menu)
+        }
+
+        fun selectFlower() {
+            listOf("H", "a", "n", "a").forEach(session::handleTouchText)
+            drain()
+            session.handleTouch(tap("花"))
         }
     }
 
@@ -246,12 +270,13 @@ class ScreenPredictionIntegrationTest {
         assertTrue(f.history.isEmpty())
     }
 
-    @Test fun `物理読みは画面表示中も予測されず q 確定を画面の前方一致と完全一致から再現する`() {
+    @Test fun `画面表示中の物理読みは辞書だけを予測し q 確定を画面の前方一致と完全一致から再現する`() {
         val f = Fixture()
         f.session.handle(BasicSkkAction.StartReading)
         f.session.handle(BasicSkkAction.Text("repura", interpretCommands = false))
         f.drain()
-        assertNull(f.session.view.prediction)
+        assertEquals(listOf("試験正規"), f.session.view.prediction!!.items.map { it.committedText })
+        assertTrue(f.historyReads.isEmpty())
         f.session.handle(BasicSkkAction.Text("q"))
         assertEquals("レプラ", f.text)
         assertTrue(f.history.single().first.katakana)
@@ -273,6 +298,8 @@ class ScreenPredictionIntegrationTest {
 
         f.session.handle(BasicSkkAction.StartReading)
         f.session.handle(BasicSkkAction.Text("repura", interpretCommands = false))
+        f.drain()
+        assertEquals(listOf("試験正規"), f.session.view.prediction!!.items.map { it.committedText })
         f.session.handle(BasicSkkAction.ConvertNext)
         assertFalse(f.session.view.candidate!!.pageItems.any { it.committedText == "レプラ" })
         f.session.handle(BasicSkkAction.Enter)
@@ -445,5 +472,243 @@ class ScreenPredictionIntegrationTest {
         f.session.handleTouch(f.tap(item.committedText))
         assertEquals(item.committedText, f.text)
         assertEquals(item.historyTarget.readingKey, f.learned.single().query.readingKey)
+    }
+
+    @Test fun `画面で確定した花の後に接続候補を追記でき無視して次のかなも入力できる`() {
+        val f = Fixture(learningAllowed = false)
+        f.drain()
+        assertNull(f.session.view.prediction)
+        f.selectFlower()
+        assertEquals("花", f.text)
+        f.drain()
+        assertEquals(PredictionPhase.CONTINUATION, f.session.view.prediction?.phase)
+        assertNull(f.session.view.prediction?.fallbackText)
+        f.session.handleTouch(f.tap("の"))
+        assertEquals("花の", f.text)
+        assertEquals(-1, BaseInputConnection.getComposingSpanStart(f.connection.editable))
+        f.session.handleTouchText("a")
+        f.drain()
+        assertEquals("花のあ", f.text)
+        assertTrue(f.historyReads.isEmpty())
+        assertTrue(f.history.isEmpty())
+        assertTrue(f.searched.none(String::isEmpty))
+    }
+
+    @Test fun `直前の語との履歴は語彙候補を上げるが辞書にない語を候補として復活させない`() {
+        val f = Fixture()
+        f.storedHistory += PredictionHistoryEntry("を", "を", "花", count = 20, lastUsedSequence = 2)
+        f.storedHistory += PredictionHistoryEntry("しけん", "辞書から消えた語", "花", count = 100, lastUsedSequence = 3)
+        f.selectFlower()
+        f.drain()
+        val prediction = checkNotNull(f.session.view.prediction)
+        assertEquals("を", prediction.items.first().committedText)
+        assertFalse(prediction.items.any { it.committedText == "辞書から消えた語" })
+        assertTrue(f.historyReads.any { it.first.isEmpty() && it.second == "花" })
+        f.session.handleTouch(f.tap("を"))
+        assertEquals("花を", f.text)
+        assertEquals("花", f.history.last().second)
+        f.drain()
+        assertTrue(f.historyReads.any { it.first.isEmpty() && it.second == "を" })
+        assertTrue(f.learned.isEmpty())
+    }
+
+    @Test fun `強い個人履歴だけでは根拠の弱い文脈に候補を表示しない`() {
+        val surface = "𠮷𠮷𠮷"
+        val f = Fixture(extraTerms = mapOf("そざい" to surface))
+        f.storedHistory += PredictionHistoryEntry("の", "の", surface, count = 100, lastUsedSequence = 2)
+        f.touch("そざい", boundary = true)
+        f.drain()
+        f.session.handleTouch(f.tap(surface))
+        f.drain()
+        assertTrue(f.historyReads.any { it.first.isEmpty() && it.second == surface })
+        assertNull(f.session.view.prediction)
+        assertEquals(surface, f.text)
+    }
+
+    @Test fun `句点の確定後だけ文頭候補を表示し前の文の履歴を検索しない`() {
+        val f = Fixture()
+        f.selectFlower()
+        f.drain()
+        f.storedHistory += PredictionHistoryEntry("を", "を", "花", count = 100, lastUsedSequence = 10)
+        f.historyReads.clear()
+        f.touch("。")
+        f.drain()
+        val opening = checkNotNull(f.session.view.prediction)
+        assertEquals(PredictionPhase.CONTINUATION, opening.phase)
+        assertEquals("花。", f.text)
+        assertTrue(f.historyReads.isEmpty())
+        assertTrue(opening.items.any { it.committedText == "そして" })
+
+        val withoutPreviousSentence = Fixture()
+        withoutPreviousSentence.touch("。")
+        withoutPreviousSentence.drain()
+        assertEquals(opening.items, withoutPreviousSentence.session.view.prediction?.items)
+
+        f.session.handleTouch(f.tap("そして"))
+        f.drain()
+        assertEquals(PredictionPhase.CONTINUATION, f.session.view.prediction?.phase)
+        f.session.handleTouch(f.tap("、"))
+        assertEquals("花。そして、", f.text)
+
+        val composing = Fixture()
+        composing.touch("はな", boundary = true)
+        composing.touch("。")
+        composing.drain()
+        assertFalse(composing.session.view.prediction?.phase == PredictionPhase.CONTINUATION)
+    }
+
+    @Test fun `候補を無視した空白・改行・モード変更は通常どおり入力する`() {
+        for (key in listOf("space", "enter", "mode")) {
+            val f = Fixture()
+            f.selectFlower()
+            f.drain()
+            assertEquals(PredictionPhase.CONTINUATION, f.session.view.prediction?.phase)
+            when (key) {
+                "space" -> {
+                    f.session.handleTouchSpaceOrConvert()
+                    assertEquals("花 ", f.text)
+                }
+                "enter" -> {
+                    f.session.handleTouchPrimary()
+                    assertEquals("花\n", f.text)
+                }
+                else -> {
+                    f.session.handleTouchSetInputMode(InputMode.DIRECT)
+                    f.session.handleTouchText("x")
+                    assertEquals("花x", f.text)
+                }
+            }
+            assertNull(f.session.view.prediction)
+        }
+    }
+
+    @Test fun `接続候補の取得中に物理入力があれば古い候補を配送しない`() {
+        val f = Fixture()
+        f.selectFlower()
+        assertEquals(PredictionSearchFailure.PENDING, f.session.view.prediction?.failure)
+        f.session.handle(BasicSkkAction.Text("a"))
+        f.drain()
+        assertEquals("花あ", f.text)
+        assertNull(f.session.view.prediction)
+        assertTrue(f.historyReads.none { it.first.isEmpty() })
+    }
+
+    @Test fun `変更された本文や他の合成範囲へ接続候補を追記せず拒否時も学習しない`() {
+        for (case in listOf("text", "cursor", "span", "snapshot", "commit")) {
+            val f = Fixture()
+            f.selectFlower()
+            f.drain()
+            val tap = f.tap("の")
+            when (case) {
+                "text" -> f.connection.editable.replace(0, 1, "空")
+                "cursor" -> Selection.setSelection(f.connection.editable, 0)
+                "span" -> f.connection.setComposingRegion(0, 1)
+                "snapshot" -> f.connection.extract = false
+                "commit" -> f.connection.refuseCommit = true
+            }
+            f.session.handleTouch(tap)
+            assertEquals(if (case == "text") "空" else "花", f.text)
+            assertEquals(1, f.history.size)
+            assertEquals(0, f.connection.deletions)
+        }
+    }
+
+    @Test fun `文頭候補の17件目以降をページ移動で選び句点の後へ追記する`() {
+        val f = Fixture(pageSize = 8)
+        f.touch("。")
+        f.drain()
+        repeat(2) {
+            f.session.handleTouch(BasicSkkAction.NextCandidatePage)
+            f.drain()
+        }
+        val page = checkNotNull(f.session.view.prediction)
+        assertEquals(16, page.pageStart)
+        val candidate = page.items[page.pageStart].committedText
+        f.session.handleTouch(f.tap(candidate))
+        assertEquals("。" + candidate, f.text)
+    }
+
+    @Test fun `画面のにから未学習の日本を先頭4件以内に二本を16件以内に表示する`() {
+        val f = Fixture(pageSize = 16, builtIn = true)
+        f.session.handleTouchText("N")
+        f.session.handleTouchText("i")
+        f.drain()
+        val japan = f.tap("日本")
+        val two = f.tap("二本")
+        assertTrue(japan.index < 4)
+        assertTrue(two.index in (japan.index + 1) until 16)
+        assertFalse(japan.expectedCandidate!!.candidate.predictionOnly)
+        assertFalse(two.expectedCandidate!!.candidate.predictionOnly)
+    }
+
+    @Test fun `物理キーの前方一致は画面表示中だけ辞書順位を表示し動的補完と重ねない`() {
+        val f = Fixture(builtIn = true, dynamicCompletion = true)
+        f.session.handle(BasicSkkAction.Text("Ni"))
+        f.drain()
+        assertEquals(listOf("日本", "二本"), f.session.view.prediction!!.items.map { it.committedText })
+        assertTrue(f.historyReads.isEmpty())
+        assertTrue(f.completed.isEmpty())
+
+        f.session.setTouchCandidatePresentation(false)
+        f.session.handle(BasicSkkAction.Cancel)
+        f.completed.clear()
+        f.session.handle(BasicSkkAction.Text("Ni"))
+        f.drain()
+        assertNull(f.session.view.prediction)
+        assertEquals(listOf("に"), f.completed)
+    }
+
+    @Test fun `通常変換からは候補行のタップだけが接続予測を始める`() {
+        for (operation in listOf("row", "primary", "implicit", "mode")) {
+            val f = Fixture(extraTerms = mapOf("はな" to "花"))
+            f.touch("はな", boundary = true)
+            f.session.handleTouchSpaceOrConvert()
+            val item = checkNotNull(f.session.view.candidate).pageItems.single()
+            when (operation) {
+                "row" -> f.session.handleTouchCandidateRow(BasicSkkAction.SelectCandidate(item.index, item.candidate))
+                "primary" -> f.session.handleTouchPrimary()
+                "implicit" -> f.session.handleTouchText("a")
+                else -> f.session.handleTouchSetInputMode(InputMode.DIRECT)
+            }
+            f.drain()
+            assertEquals(if (operation == "implicit") "花あ" else "花", f.text)
+            assertEquals(operation == "row", f.session.view.prediction?.phase == PredictionPhase.CONTINUATION)
+            assertEquals(operation == "row", f.historyReads.any { it.first.isEmpty() })
+        }
+    }
+
+    @Test fun `句点キーでもローマ字規則で普通の語を確定したときは接続予測を出さない`() {
+        val custom = Fixture(romanRules = RomanRuleSet.compile(listOf(RomajiRule(".", "花"))))
+        custom.session.handleTouchText(".")
+        custom.drain()
+        assertEquals("花", custom.text)
+        assertNull(custom.session.view.prediction)
+
+        val punctuation = Fixture()
+        punctuation.session.handleTouchText("n")
+        punctuation.session.handleTouchText(".")
+        punctuation.drain()
+        assertEquals("ん。", punctuation.text)
+        assertEquals(PredictionPhase.CONTINUATION, punctuation.session.view.prediction?.phase)
+    }
+
+    @Test fun `直前の一語を変えず文脈の末尾だけが変わった場合も古い接続候補は確定しない`() {
+        val f = Fixture()
+        f.touch("。")
+        f.drain()
+        f.session.handleTouch(f.tap("そして"))
+        f.drain()
+        f.session.handleTouch(f.tap("、"))
+        f.drain()
+        val first = f.session.view.prediction!!.items.first()
+        val tap = f.tap(first.committedText)
+        val history = f.history.toList()
+        val caret = Selection.getSelectionStart(f.connection.editable)
+        f.connection.editable.replace(caret - 2, caret - 1, "の")
+        assertEquals(caret, Selection.getSelectionStart(f.connection.editable))
+        f.session.handleTouch(tap)
+        assertEquals("。そしの、", f.text)
+        assertNull(f.session.view.prediction)
+        assertEquals(history, f.history)
     }
 }

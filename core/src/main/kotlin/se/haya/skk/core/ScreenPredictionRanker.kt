@@ -80,6 +80,7 @@ class ScreenPredictionRanker private constructor(
             strengths
         }
         val pool = LinkedHashMap<String, Score>()
+        var readingSkkCount = 0
         fun add(
             term: Term,
             view: ScreenPredictionQuery.View,
@@ -95,7 +96,8 @@ class ScreenPredictionRanker private constructor(
             val suffix = transition?.suffix ?: 0.0
             val single = singles[term]
             val pair = if (view.keys.firstOrNull()?.startsWith("a:") == true) pairs[term] else null
-            val personalScore = logCount(single?.count ?: 0) + logCount(pair?.count ?: 0)
+            val pairScore = logCount(pair?.count ?: 0)
+            val personalScore = logCount(single?.count ?: 0) + pairScore
             val latest = maxOf(single?.lastUsedSequence ?: -1, pair?.lastUsedSequence ?: -1)
             val recent = if (latest < 0) 0.0 else 1 / (1 + ln1p((clock - latest).toDouble()))
             val opening = word?.openingScore ?: 0.0
@@ -105,12 +107,15 @@ class ScreenPredictionRanker private constructor(
                 term.surface.codePoints().anyMatch { Character.UnicodeScript.of(it) == Character.UnicodeScript.HAN }
             val firstSkk = source != null && pool.size - firstInView < FIRST_PAGE_SIZE
             val protected = if (firstSkk && priorSkk) pool.size else null
+            val readingSkk = source != null && !query.direct && readingSkkCount < FIRST_PAGE_SIZE
+            if (readingSkk) readingSkkCount++
             pool[term.surface] = Score(
                 ScreenPredictionCandidate(term.reading, term.surface, view.replaceLength, source),
-                anchor + suffix + (frequency + personalScore + recent) / 4,
+                anchor + suffix + (frequency + personalScore + recent) / 4 +
+                    if (zeroKind == ScreenPredictionZeroKind.CONTEXT) pairScore else 0.0,
                 if (zeroKind == ScreenPredictionZeroKind.SENTENCE_OPENING) opening else maxOf(anchor, suffix),
                 protected,
-                firstSkk && !query.direct,
+                readingSkk,
             )
         }
 
@@ -139,21 +144,24 @@ class ScreenPredictionRanker private constructor(
             val now = ranked.indexOf(item)
             if (now > original) ranked.add(original, ranked.removeAt(now))
         }
-        // 読みを開いて入力したときは、辞書の先頭候補も最初の取得範囲から選べるようにします。
-        for (item in pool.values.filter(Score::readingSkk)) {
-            val now = ranked.indexOf(item)
-            if (now < PREDICTION_BATCH_SIZE) continue
-            val slot = (PREDICTION_BATCH_SIZE - 1 downTo 0).first {
-                !ranked[it].readingSkk && ranked[it].protectedPosition == null
-            }
-            java.util.Collections.swap(ranked, slot, now)
-        }
+        // 読みからは辞書の先頭候補を早い位置で選べるようにし、残りも初回の取得範囲に収めます。
+        val readingSkk = pool.values.filter(Score::readingSkk)
+        promoteReadingSkk(ranked, readingSkk.take(1), FIRST_PAGE_SIZE)
+        promoteReadingSkk(ranked, readingSkk.drop(1), PREDICTION_BATCH_SIZE)
         PredictionCancellation.check()
         val kept = ranked.take(PredictionQuery.MAX_RESULTS)
         val evidence = zeroKind?.let { kind ->
             ScreenPredictionZeroEvidence(kind, kept.take(FIRST_PAGE_SIZE).maxOfOrNull { it.evidence } ?: 0.0)
         }
         return ScreenPredictionResult(kept.map { it.candidate }, ranked.size > kept.size, evidence)
+    }
+
+    private fun promoteReadingSkk(ranked: MutableList<Score>, candidates: List<Score>, limit: Int) {
+        val outside = candidates.map(ranked::indexOf).filter { it >= limit }
+        val available = (minOf(limit, ranked.size) - 1 downTo 0).filter {
+            !ranked[it].readingSkk && ranked[it].protectedPosition == null
+        }.take(outside.size).asReversed()
+        for ((from, to) in outside.zip(available)) java.util.Collections.swap(ranked, from, to)
     }
 
     private fun matchingWords(prefix: String): List<Int> {

@@ -15,6 +15,8 @@ import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchFailure
 import se.haya.skk.core.PredictionSearchResult
 import se.haya.skk.core.ScreenPredictionRanker
+import se.haya.skk.core.ScreenPredictionResult
+import se.haya.skk.core.ScreenPredictionZeroKind
 import se.haya.skk.core.rankPredictionCandidates
 import se.haya.skk.core.predictionCandidateRetainedChars
 import se.haya.skk.core.dictionary.DeferredDictionaryReadException
@@ -181,6 +183,17 @@ internal class AsyncPredictionDictionary(
 
     private fun loadScreenPrediction(query: PredictionQuery): PredictionSearchResult {
         val screen = checkNotNull(query.screen)
+        if (screen.typed.isEmpty()) {
+            val history = screen.context.previousWord?.let { predictionHistory("", it, exact = false) }.orEmpty()
+            val ranked = screenRanker.rank(screen, history = history)
+            val evidence = ranked.zeroEvidence
+            val show = when (evidence?.kind) {
+                ScreenPredictionZeroKind.CONTEXT -> evidence.strength >= 2.5
+                ScreenPredictionZeroKind.SENTENCE_OPENING -> evidence.strength >= 5.0
+                else -> false
+            }
+            return if (show) ranked.asSearchResult() else PredictionSearchResult.ConfirmedEmpty
+        }
         val prefixes = screen.prefixes
         val skkQuery = query.copy(screen = null)
         val searches = if (screen.direct) prefixes.associateWith { prefix ->
@@ -198,8 +211,11 @@ internal class AsyncPredictionDictionary(
         }
         val history = prefixes.flatMap { predictionHistory(it, screen.context.previousWord, exact = false) }
             .distinct()
-        val ranked = screenRanker.rank(screen, skk, history)
-        val items = ranked.items.map { item ->
+        return screenRanker.rank(screen, skk, history).asSearchResult()
+    }
+
+    private fun ScreenPredictionResult.asSearchResult(): PredictionSearchResult {
+        val items = items.map { item ->
             item.skk?.copy(replaceLength = item.replaceLength) ?: PredictionCandidate(
                 DictionaryCandidate(item.surface, predictionOnly = true), item.surface,
                 PredictionHistoryTarget(item.reading, item.surface, null, item.surface),
@@ -207,7 +223,7 @@ internal class AsyncPredictionDictionary(
             )
         }
         return if (items.isEmpty()) PredictionSearchResult.ConfirmedEmpty
-            else PredictionSearchResult.Ready(items, ranked.hasMore)
+            else PredictionSearchResult.Ready(items, hasMore)
     }
 
     private fun loadAllPrefixes(query: PredictionQuery): PredictionSearchResult {

@@ -1496,7 +1496,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         touchKeyboardView?.updateReadingConversion(touchReadingConversionAvailable(current))
         touchKeyboardView?.updateShiftPending(current?.engine?.state?.touchShiftPending == true)
         touchKeyboardView?.updateSpaceAction(current != null && !current.protectedInput && (
-            current.view.prediction?.replacesDirectInput == false || current.view.candidate != null ||
+            current.view.prediction?.phase == se.haya.skk.core.PredictionPhase.READING || current.view.candidate != null ||
                 current.view.registration?.innerCandidate != null || current.view.registration?.innerComposing != null ||
                 current.engine.state.phase != se.haya.skk.core.InputPhase.IDLE))
         touchKeyboardView?.updatePrimaryAction(when {
@@ -1545,7 +1545,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             .firstOrNull { it.index == target.index } ?: return
         if (item.candidate !== target.candidate) return
         val action = BasicSkkAction.SelectCandidate(target.index, item.candidate)
-        if (shouldShowTouchCharacters()) current.handleTouch(action) else current.handle(action)
+        if (shouldShowTouchCharacters()) current.handleTouchCandidateRow(action) else current.handle(action)
         render()
     }
 

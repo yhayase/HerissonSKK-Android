@@ -5,7 +5,7 @@ import java.util.Collections
 
 private const val DIRECT_SUFFIXES = 4
 private const val CONTEXT_SUFFIXES = 3
-private const val SENTENCE_ENDS = "。！？!?．"
+private const val SENTENCE_ENDS = "。！？!?．｡."
 private const val CLOSERS = "」』）】〉》〕”’"
 private const val VOICING_MARKS = "ﾞﾟ\u3099\u309A"
 private val halfwidthKana = Regex("[ｦ-ﾟ]+")
@@ -22,6 +22,9 @@ data class ScreenPredictionContext private constructor(
 
     /** 組の履歴に使える、直前の明示確定です。 */
     val previousWord: String? get() = anchor
+
+    /** 明示確定後の順位付けで使う、本文の末尾です。 */
+    val continuationSuffix: String get() = suffixBeforeDirect
 
     /** 置換後も直接入力が二語の間に残る場合は、組の履歴を作りません。 */
     fun previousWord(replacedDirectLength: Int): String? = anchor.takeIf { replacedDirectLength == directTail.length }

@@ -65,7 +65,9 @@ data class CompletionConfig(
 /** 入力済み部分と、入力先へまだ反映しない提案部分を分離した表示です。 */
 data class DynamicCompletionView(val prefix: String, val suffix: String)
 
-/** 画面用の前方一致候補です。未判定を候補なしへ読み替えません。 */
+enum class PredictionPhase { READING, DIRECT, CONTINUATION }
+
+/** 画面用の予測候補です。未判定を候補なしへ読み替えません。 */
 data class PredictionView(
     val items: List<PredictionCandidate> = emptyList(),
     val fallbackText: String? = null,
@@ -76,8 +78,10 @@ data class PredictionView(
     val canNextPage: Boolean = false,
     val loadingMore: Boolean = false,
     val hasMore: Boolean = false,
-    val replacesDirectInput: Boolean = false,
-)
+    val phase: PredictionPhase = PredictionPhase.READING,
+) {
+    val replacesDirectInput: Boolean get() = phase == PredictionPhase.DIRECT
+}
 
 /**
  * フェーズ 2 用の同期辞書境界です。
@@ -290,14 +294,15 @@ class BasicSkkEngine(
     private var completionCycle: CompletionCycle? = null
     private var dynamicCompletion: String? = null
     private var touchPredictionEnabled = false
-    private var screenPredictionConfigured = false
+    private var legacyReadingPrediction = true
     private var screenContext: ScreenPredictionContext? = null
-    private var directPredictionQuery: ScreenPredictionQuery? = null
+    private var idlePredictionQuery: ScreenPredictionQuery? = null
 
-    fun configureScreenPrediction(context: ScreenPredictionContext?, direct: ScreenPredictionQuery? = null) {
-        screenPredictionConfigured = true
+    fun configureScreenPrediction(context: ScreenPredictionContext?, idleQuery: ScreenPredictionQuery? = null,
+        legacyReading: Boolean = false) {
+        legacyReadingPrediction = legacyReading
         screenContext = context
-        directPredictionQuery = direct
+        idlePredictionQuery = idleQuery
     }
     private var prediction: PredictionView? = null
     private var predictionDemand = PredictionDemand()
@@ -490,17 +495,19 @@ class BasicSkkEngine(
     }
 
     private fun refreshPrediction() {
-        val direct = directPredictionQuery?.takeIf { phase == InputPhase.IDLE && registrations.isEmpty() }
+        val idle = idlePredictionQuery?.takeIf {
+            phase == InputPhase.IDLE && registrations.isEmpty() && romanizer.pending.isEmpty()
+        }
         if (!touchPredictionEnabled || deletion != null || registrations.lastOrNull()?.savingToken != null ||
-            screenPredictionConfigured && screenContext == null ||
-            direct == null && (phase != InputPhase.READING && phase != InputPhase.ABBREV ||
+            !legacyReadingPrediction && screenContext == null ||
+            idle == null && (phase != InputPhase.READING && phase != InputPhase.ABBREV ||
                 okuriBoundary != null || okuriConsonant != null || okuriText().isNotEmpty() ||
                 buffer.text.isEmpty() && romanizer.pending.isEmpty())) {
             clearPredictionDemand()
             return
         }
         val abbrev = phase == InputPhase.ABBREV
-        val prefixes = if (direct != null) direct.prefixes
+        val prefixes = if (idle != null) idle.prefixes
         else if (abbrev || romanizer.pending.isEmpty()) listOf(buffer.text) else {
             when (val expansion = romanRuleSet.possibleOutputs(
                 romanizer.pending, PredictionQuery.MAX_PREFIXES,
@@ -526,19 +533,19 @@ class BasicSkkEngine(
                 }
             }
         }
-        if (prefixes.isEmpty()) {
+        if (prefixes.isEmpty() && idle?.typed != "") {
             clearPredictionDemand()
             return
         }
-        val fallback = if (direct != null) null else if (abbrev) buffer.text else
+        val fallback = if (idle != null) null else if (abbrev) buffer.text else
             renderKana(buffer.text, readingStartMode) + romanizer.pending
         val query = PredictionQuery(
-            prefix = prefixes.first(),
+            prefix = prefixes.firstOrNull().orEmpty(),
             abbrev = abbrev,
-            commonReading = direct != null || touchReading,
+            commonReading = idle?.direct == true || touchReading,
             alternativePrefixes = prefixes.drop(1),
             limit = PREDICTION_BATCH_SIZE,
-            screen = direct ?: screenContext?.takeIf { !abbrev }?.let {
+            screen = idle ?: screenContext?.takeIf { !abbrev }?.let {
                 ScreenPredictionQuery(it, buffer.text + romanizer.pending,
                     alternativePrefixes = prefixes.takeIf { romanizer.pending.isNotEmpty() }.orEmpty())
             },
@@ -569,20 +576,24 @@ class BasicSkkEngine(
                             items = java.util.Collections.unmodifiableList(found.items.take(limit).map(::renderPredictionItem)),
                             hasMore = found.hasMore && limit < PredictionQuery.MAX_RESULTS,
                             loadingMore = previous?.loadingMore == true,
-                            replacesDirectInput = key.query.screen?.direct == true,
+                            phase = key.presentationPhase,
                         ))
                     }
                     PredictionSearchResult.ConfirmedEmpty -> {
                         if (previous == null || previous.items.isEmpty()) {
-                            finishPredictionBatch(PredictionView(fallbackText = key.fallbackText,
-                                replacesDirectInput = key.query.screen?.direct == true))
+                            if (key.presentationPhase == PredictionPhase.CONTINUATION) {
+                                prediction = null
+                                predictionDemand = predictionDemand.copy(awaitingResult = false, requestedStart = null)
+                            } else {
+                                finishPredictionBatch(PredictionView(fallbackText = key.fallbackText,
+                                    phase = key.presentationPhase))
+                            }
                         } else failPredictionRequest(PredictionSearchFailure.UNAVAILABLE)
                     }
                     is PredictionSearchResult.Indeterminate -> {
                         if (found.failure == PredictionSearchFailure.PENDING) {
                             if (previous == null || previous.items.isEmpty()) {
-                                prediction = PredictionView(failure = found.failure,
-                                    replacesDirectInput = key.query.screen?.direct == true)
+                                prediction = PredictionView(failure = found.failure, phase = key.presentationPhase)
                             }
                             break
                         }
@@ -609,7 +620,7 @@ class BasicSkkEngine(
     private fun failPredictionRequest(failure: PredictionSearchFailure) {
         predictionDemand = predictionDemand.copy(awaitingResult = false, requestedStart = null)
         val current = prediction ?: PredictionView(
-            replacesDirectInput = predictionDemand.key?.query?.screen?.direct == true)
+            phase = predictionDemand.key?.presentationPhase ?: PredictionPhase.READING)
         prediction = current.copy(failure = failure, hasMore = false, loadingMore = false)
     }
 
@@ -837,7 +848,7 @@ class BasicSkkEngine(
         dynamicCompletion = null
         // 画面予測は非同期で更新します。ここで同期補完を検索すると、読みの表示まで
         // 辞書読込待ちへ巻き戻されるため、画面予測中は補完候補を重ねません。
-        if (touchPredictionEnabled && (!screenPredictionConfigured || screenContext != null)) return
+        if (touchPredictionEnabled && (legacyReadingPrediction || screenContext != null)) return
         if (!completionConfig.dynamicEnabled || completionCycle != null || deletion != null) return
         if (registrations.lastOrNull()?.savingToken != null) return
         if (phase != InputPhase.READING && phase != InputPhase.ABBREV) return
@@ -1989,7 +2000,7 @@ class BasicSkkEngine(
                 historyTarget = item.historyTarget,
             )))
         } else emptyList()
-        if (!current.replacesDirectInput) {
+        if (current.phase == PredictionPhase.READING) {
             clearComposition()
             mode = readingStartMode
         }
@@ -2703,7 +2714,13 @@ class BasicSkkEngine(
         val readingStartMode: InputMode,
         val phase: InputPhase,
         val epoch: Long,
-    )
+    ) {
+        val presentationPhase: PredictionPhase get() = when {
+            query.screen?.direct == true -> PredictionPhase.DIRECT
+            query.screen?.typed == "" -> PredictionPhase.CONTINUATION
+            else -> PredictionPhase.READING
+        }
+    }
 
     private data class PredictionDemand(
         val key: PredictionDemandKey? = null,
