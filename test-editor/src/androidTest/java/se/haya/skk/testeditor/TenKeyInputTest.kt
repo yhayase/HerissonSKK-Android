@@ -616,6 +616,7 @@ class TenKeyInputTest {
     }
 
     @Test fun geometrySlidersCanBeHiddenWithoutCommittingReading() = withEditor { editor, scenario ->
+        val imeWindow = AccessibilityWindowInfo.TYPE_INPUT_METHOD
         fun openAdjustment(guideScreenshot: String? = "layout-switch-guide") {
             gesture("QWERTYへ切替", listOf(0 to -1), hold = true, captureHeld = guideScreenshot)
             key("サイズ・位置を調整")
@@ -633,11 +634,11 @@ class TenKeyInputTest {
             restoreGeometry()
             tap("調整を閉じる")
             tap("⇧")
-            tap("か")
+            tap("か", imeWindow)
             awaitText(editor, "か")
             composition(editor, true)
-            val before = Rect().also(key("か")::getBoundsInScreen)
-            val originalBottom = Rect().also(key("わ")::getBoundsInScreen).bottom
+            val before = touchBounds("か", imeWindow)
+            val originalBottom = touchBounds("わ", imeWindow).bottom
             capture("geometry-initial")
             fun setSlider(label: String, fraction: Float) {
                 val node = key(label)
@@ -665,7 +666,7 @@ class TenKeyInputTest {
             awaitGeometryKey("か", "幅が ${before.width()} 未満になり、左端が ${before.left} より右に移動") {
                 it.width() < before.width() && it.left > before.left
             }
-            val bottomBeforeMargin = Rect().also(key("わ")::getBoundsInScreen).bottom
+            val bottomBeforeMargin = touchBounds("わ", imeWindow).bottom
             capture("geometry-resized")
             assertEquals("高さを下げるとキーボードの下端が移動しました（調整開始直後: $openedBottom）", originalBottom, bottomBeforeMargin)
             setSlider("10キーの下の余白", .25f)
@@ -676,7 +677,7 @@ class TenKeyInputTest {
             awaitGeometryKey("わ", "調整を閉じても下端が $bottomAfterMargin") { it.bottom == bottomAfterMargin }
             awaitText(editor, "か")
             composition(editor, true)
-            tap("か")
+            tap("か", imeWindow)
             awaitText(editor, "かか")
             openAdjustment()
             restoreGeometry()
@@ -698,7 +699,7 @@ class TenKeyInputTest {
         var last = Rect()
         key(label, windowType = AccessibilityWindowInfo.TYPE_INPUT_METHOD, ready = { node ->
             last = Rect().also(node::getBoundsInScreen)
-            !last.isEmpty && condition(last)
+            node.className?.toString() == "android.widget.Button" && node.isEnabled && !last.isEmpty && condition(last)
         }, timeoutMessage = { "$expected、最終観測=$last" })
         return last
     }
