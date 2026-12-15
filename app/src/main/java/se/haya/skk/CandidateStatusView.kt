@@ -343,6 +343,7 @@ internal class CandidateStatusView @JvmOverloads constructor(
     private var renderedMenuTextSize = 0f
     private var menuPresentation = CandidateStatusPresentation("")
     private var renderedCandidateTexts: List<TextView> = emptyList()
+    private var renderedMenuTiles: List<View?> = emptyList()
     private var renderedAnnotationTexts: List<TextView?> = emptyList()
     private var identity: CandidateDetailIdentity? = null
     private var sections: List<CandidateDetailSection> = emptyList()
@@ -640,6 +641,7 @@ internal class CandidateStatusView @JvmOverloads constructor(
             menuContainer.removeAllViews()
             val candidateTexts = arrayOfNulls<TextView>(presentation.menuItems.size)
             val annotationTexts = arrayOfNulls<TextView>(presentation.menuItems.size)
+            val menuTiles = arrayOfNulls<View>(presentation.menuItems.size)
             val rows = if (physicalPresentation) presentation.menuItems.map { listOf(it) } else {
                 val visibleItems = presentation.menuItems.take(packing.sumOf { it.count })
                 if (visibleItems.isEmpty()) emptyList() else List(viewport.rows) { row ->
@@ -666,11 +668,13 @@ internal class CandidateStatusView @JvmOverloads constructor(
                         isFocusable = false
                         if (!physicalPresentation) {
                             minimumHeight = touchRowHeight(viewport.rows)
+                        }
+                        if (!physicalPresentation || item.target?.kind == CandidateTargetKind.PREDICTION) {
                             background = touchCandidateBackground()
                         }
                         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
                         contentDescription = buildString {
-                            if (physicalPresentation) append(item.label).append(": ")
+                            if (physicalPresentation && item.label != ' ') append(item.label).append(": ")
                             append(if (item.text.length > LongCandidateBodyView.CHUNK_SIZE)
                                 "候補本文（スクロールして全文を表示）" else item.text)
                             if (physicalPresentation) {
@@ -704,7 +708,7 @@ internal class CandidateStatusView @JvmOverloads constructor(
                             }
                         }
                     }
-                    if (physicalPresentation) TextView(context).apply {
+                    if (physicalPresentation && item.label != ' ') TextView(context).apply {
                         text = "${item.label}:"
                         textSize = CANDIDATE_TEXT_SP
                         setTextColor(KeyboardColors.resolve(context).text)
@@ -750,6 +754,7 @@ internal class CandidateStatusView @JvmOverloads constructor(
                         }
                     }
                     val itemIndex = if (physicalPresentation) rowIndex else columnIndex * viewport.rows + rowIndex
+                    menuTiles[itemIndex] = tile
                     candidateTexts[itemIndex] = candidateText
                     annotationTexts[itemIndex] = annotationText
                     if (physicalPresentation) row.addView(tile, LinearLayout.LayoutParams(
@@ -770,6 +775,7 @@ internal class CandidateStatusView @JvmOverloads constructor(
             }
             renderedCandidateTexts = candidateTexts.filterNotNull()
             renderedAnnotationTexts = annotationTexts.toList()
+            renderedMenuTiles = menuTiles.toList()
             menuContainer.visibility = if (presentation.menuItems.isEmpty()) View.GONE else View.VISIBLE
             // API 26 では子 View の入替えだけでは読み上げ用の古い候補が残るため、一覧全体の変更を通知します。
             post {
@@ -782,6 +788,10 @@ internal class CandidateStatusView @JvmOverloads constructor(
                 }
                 sendAccessibilityEventUnchecked(event)
             }
+        }
+        renderedMenuTiles.forEachIndexed { index, tile ->
+            tile?.isSelected = index == presentation.selectedMenuIndex &&
+                presentation.menuItems.getOrNull(index)?.target?.kind == CandidateTargetKind.PREDICTION
         }
         selectedCandidateText = presentation.selectedMenuIndex?.let { renderedCandidateTexts.getOrNull(it) }
         selectedAnnotationText = presentation.selectedMenuIndex?.let { renderedAnnotationTexts.getOrNull(it) }
@@ -971,6 +981,7 @@ internal class CandidateStatusView @JvmOverloads constructor(
             setColor(fill)
         }
         addState(intArrayOf(android.R.attr.state_pressed), face(KeyboardColors.resolve(context).pressed))
+        addState(intArrayOf(android.R.attr.state_selected), face(KeyboardColors.resolve(context).selectedBackground))
         addState(intArrayOf(), face(android.graphics.Color.TRANSPARENT))
     }
 

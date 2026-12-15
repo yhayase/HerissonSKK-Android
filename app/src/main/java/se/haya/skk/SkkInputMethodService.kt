@@ -34,6 +34,7 @@ import se.haya.skk.settings.CustomizationStore
 import se.haya.skk.settings.CustomizationStoreStatus
 import se.haya.skk.settings.TouchKeyboardSettings
 import se.haya.skk.settings.TouchKeyboardSettingsStore
+import se.haya.skk.settings.PredictionSettingsStore
 import se.haya.skk.input.EditorSession
 import se.haya.skk.input.HardwareKeyMapper
 import se.haya.skk.input.KeyPressLedger
@@ -342,9 +343,11 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 }
             }, completionConfig = completionConfig, romanRuleSet = custom.romanRuleSet,
             screenPredictionEnabled = true,
-            predictionLearner = { entry, previousWord ->
+            touchPredictionOptions = PredictionSettingsStore.read(this, physical = false),
+            physicalPredictionOptions = PredictionSettingsStore.read(this, physical = true),
+            predictionHistoryRecorder = { entry, previousWord, suffix, opening ->
                 dictionaries.recordPredictionHistory(entry.reading, entry.surface, previousWord,
-                    entry.katakana, learningAllowed, writeContext.value) { }
+                    entry.katakana, learningAllowed, writeContext.value, suffix = suffix, opening = opening) { }
             },
             emacsEnabled = custom.emacsEnabled,
             internalEmacsEnabled = custom.internalEmacsEnabled,
@@ -387,6 +390,11 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 }
                 candidateStatusView?.measureTouchPage(texts, start, pageControls, adaptiveRows = !registering)
                     ?: TouchCandidatePageMeasurement(1, false)
+            },
+            physicalPredictionPageCapacityProvider = { candidates, start ->
+                if (shouldShowTouchCharacters()) candidateStatusView
+                    ?.measureTouchPage(candidates.map { it.text }, start)
+                    ?.let { it.count + if (it.canFitMore) 1 else 0 } else null
             },
             candidatePageSizeProvider = {
                 custom.candidateDisplay.pageSize(
@@ -1282,6 +1290,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
 
     internal fun handlePhysicalHostBack() {
         if (!physicalHostRequested) return
+        session?.dismissPhysicalPrediction()
         physicalHostAllowed = false
         setPhysicalHostShown(false)
     }
@@ -1368,7 +1377,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 })
                 val registration = current.view.registration
                 val candidate = if (registration == null) current.view.candidate else registration.innerCandidate
-                val prediction = current.view.prediction.takeIf { shouldShowTouchCharacters() }
+                val prediction = current.view.prediction?.takeIf { touch || it.physical }
                 // 物理候補の menu はインライン選択を終えた後だけ作られます。
                 // タッチ専用 pageItems を代用すると、まだ選べないラベルを表示してしまいます。
                 val items = candidateItemsForPresentation(candidate, shouldShowTouchCharacters())
@@ -1417,7 +1426,9 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 val identity = candidate?.takeIf { it.menu.isNotEmpty() }?.let {
                     CandidateDetailIdentity(it.index, it.selected.text, it.selected.annotation)
                 }
-                val selectedMenuIndex = candidate?.takeIf { it.menu.isNotEmpty() }?.menu
+                val selectedMenuIndex = if (prediction?.physical == true) {
+                    current.physicalPredictionSelectedIndex?.minus(prediction.pageStart)
+                } else candidate?.takeIf { it.menu.isNotEmpty() }?.menu
                     ?.indexOfFirst { item -> item.candidate === candidate.selected }
                     ?.takeIf { it >= 0 }
                 val selectedPreviewTruncated = candidate?.takeIf { selectedMenuIndex != null }?.let {
@@ -1454,7 +1465,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                     canPreviousPage = prediction?.canPreviousPage ?: (candidate?.canPreviousPage == true),
                     canNextPage = prediction?.canNextPage ?: (candidate?.canNextPage == true),
                     showPageControls = prediction?.let {
-                        it.canPreviousPage || it.canNextPage || it.loadingMore
+                        touch && (it.canPreviousPage || it.canNextPage || it.loadingMore)
                     } ?: (candidate != null),
                     registration = registration?.let {
                         RegistrationPresentation.from(it, touch, current.view.completion)
@@ -1541,9 +1552,10 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 CandidateTargetKind.READING_FALLBACK -> prediction === target.candidate && prediction.fallbackText != null
                 else -> false
             }
-            if (!matches || !shouldShowTouchCharacters()) return
-            current.handleTouch(BasicSkkAction.CommitPrediction(target.index,
-                expectedCandidate = prediction.items.getOrNull(target.index), expectedView = prediction))
+            if (!matches || !prediction.physical && !shouldShowTouchCharacters()) return
+            val action = BasicSkkAction.CommitPrediction(target.index,
+                expectedCandidate = prediction.items.getOrNull(target.index), expectedView = prediction)
+            if (prediction.physical) current.handle(action) else current.handleTouch(action)
             render()
             return
         }

@@ -8,6 +8,23 @@ import org.junit.Test
 class KeyBindingsTest {
     private fun engine() = BasicSkkEngine(BasicSkkDictionary { List(8) { DictionaryCandidate("候補$it") } })
 
+    @Test fun `物理予測の表示中だけ補完の割当を通常状態の操作より先に使う`() {
+        val engine = engine()
+        val slash = KeyGesture("/")
+        val map = KeyBindings(KeyBindings.defaults + (SkkCommand.COMPLETE to slash))
+        val candidate = PredictionCandidate(DictionaryCandidate("型"), "型",
+            PredictionHistoryTarget("かた", "型", null, "型"))
+        val prediction = PredictionView(items = listOf(candidate), physical = true)
+        val base = engine.currentView
+        assertEquals(BasicSkkAction.StartAbbrev, map.resolve(slash, engine.state, base))
+        assertEquals(BasicSkkAction.StartAbbrev,
+            map.resolve(slash, engine.state, base.copy(prediction = prediction.copy(physical = false))))
+        assertEquals(BasicSkkAction.StartAbbrev,
+            map.resolve(slash, engine.state, base.copy(prediction = prediction.copy(items = emptyList()))))
+        assertEquals(BasicSkkAction.CompleteForward,
+            map.resolve(slash, engine.state, base.copy(prediction = prediction)))
+    }
+
     @Test fun `読み確定の英数切替は既存の読み操作の割当を優先する`() {
         val engine = engine()
         engine.dispatch(BasicSkkAction.Text("Kan"))
