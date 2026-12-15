@@ -606,7 +606,7 @@ class EditorSession(
         // 候補確定で消えるシフト指定を、次に入力する文字へ引き継ぎます。
         val next = action.copy(boundary = action.boundary || engine.state.touchShiftPending)
         if (!protectedInput && (view.candidate != null || view.registration?.innerCandidate != null) &&
-            !handleTouch(touchPageHeadAction(), forwardConfirmedEnter = false)) return false
+            !handleTouch(touchPageHeadAction(explicit = false), forwardConfirmedEnter = false)) return false
         return handleTouch(next, forwardConfirmedEnter = false)
     }
 
@@ -749,7 +749,7 @@ class EditorSession(
                 handleTouch(if (candidate?.canPreviousPage == true) BasicSkkAction.PreviousCandidatePage
                     else BasicSkkAction.Cancel)
             }
-            else -> handleTouch(touchPageHeadAction()) &&
+            else -> handleTouch(touchPageHeadAction(explicit = false)) &&
                 handleTouch(BasicSkkAction.Text(text))
         }
     }
@@ -804,7 +804,7 @@ class EditorSession(
         if (deferTouchSemantic { handleTouchSetInputMode(mode) }) return true
         if (!active || failed || protectedInput || view.deletion != null || engine.state.registrationSaving) return false
         val confirmation = when {
-            view.candidate != null || view.registration?.innerCandidate != null -> touchPageHeadAction()
+            view.candidate != null || view.registration?.innerCandidate != null -> touchPageHeadAction(explicit = false)
             view.prediction?.phase == PredictionPhase.READING || engine.state.phase != InputPhase.IDLE ||
                 engine.state.pendingRomaji.isNotEmpty() -> BasicSkkAction.Enter
             else -> null
@@ -816,11 +816,11 @@ class EditorSession(
         return handleTouch(BasicSkkAction.SetInputMode(mode))
     }
 
-    private fun touchPageHeadAction(): BasicSkkAction {
+    private fun touchPageHeadAction(explicit: Boolean = true): BasicSkkAction {
         val candidate = view.registration?.innerCandidate ?: view.candidate
         val item = candidate?.pageItems?.firstOrNull()
-        return if (item == null) BasicSkkAction.CommitPageHead
-            else BasicSkkAction.SelectCandidate(item.index, item.candidate)
+        return if (candidate == null) BasicSkkAction.CommitPageHead
+            else BasicSkkAction.SelectCandidate(item?.index ?: candidate.pageStart, item?.candidate, explicit)
     }
 
     private fun handleTouchReady(action: BasicSkkAction, forwardConfirmedEnter: Boolean, fromCandidateRow: Boolean): Boolean {
@@ -1016,9 +1016,10 @@ class EditorSession(
         if (managesPrediction && active && !failed && handled && !predictionPageAction && !deleteCommittedCandidate) {
             val explicitSelection = selectedPrediction || fromCandidateRow ||
                 !predictionFromTouch && result.predictionCommit?.katakana == false
-            val punctuation = kanaInput && isPunctuationInput(action, result.commit)
-            val continuation = explicitSelection || punctuation ||
-                result.predictionCommit?.katakana == true && activePredictionOptions.katakana
+            val punctuation = kanaInput && isPunctuationInput(action, result.commit) ||
+                result.implicitCandidatePrefixLength > 0 && result.commit
+                    ?.substring(result.implicitCandidatePrefixLength)?.let(::isPredictionPunctuation) == true
+            val continuation = explicitSelection || punctuation || result.predictionCommit?.katakana == true
             updateScreenPrediction(result, kanaInput, actionStartsAt, replacementLength ?: 0, continuation, punctuation)
         } else if (managesPrediction && !result.handled && view.prediction !== result.view.prediction) {
             view = view.copy(prediction = result.view.prediction)
@@ -1187,12 +1188,20 @@ class EditorSession(
     private fun updateScreenPrediction(result: BasicSkkResult, kanaInput: Boolean, start: Int?,
         replacedLength: Int, continuation: Boolean, punctuation: Boolean) {
         val options = activePredictionOptions
-        val text = result.commit ?: return
+        val committed = result.commit ?: return
+        val implicitLength = result.implicitCandidatePrefixLength
+        val text = committed.substring(implicitLength)
+        if (implicitLength != 0) {
+            screenContext = ScreenPredictionContext()
+            directKana = null
+        }
+        if (text.isEmpty()) return
+        val implicitPunctuation = text.take(1).takeIf { implicitLength != 0 && isPredictionPunctuation(it) }
         val history = result.predictionCommit
         val presentation = options.enabled && (!predictionFromTouch || touchCandidatePresentation)
         val offerContinuation = presentation && continuation && options.continuation && !hasComposition &&
             !hasEditorComposition && start != null && start >= 0 && selectionStart == selectionEnd
-        if (history != null || punctuation || offerContinuation) {
+        if (history != null || punctuation || implicitPunctuation != null || offerContinuation) {
             val canRecord = learningAllowed && !protectedInput &&
                 (if (history?.katakana == true) options.katakana else options.learning) &&
                 (predictionHistoryRecorder != null || predictionLearner != null)
@@ -1201,7 +1210,7 @@ class EditorSession(
             val committedAt = start?.minus(replacedLength)
             val snapshot = if (canRecord && committedAt != null && committedAt >= 0) {
                 runCatching { readEditorSnapshot() }.getOrNull()?.takeIf {
-                    matchesPredictionCommit(it, committedAt, text)
+                    matchesPredictionCommit(it, committedAt, committed)
                 }
             } else null
             if (canRecord && snapshot == null) {
@@ -1215,7 +1224,13 @@ class EditorSession(
                 erased = 0
             }
             var trailing = text
-            if (history != null && text.startsWith(history.surface)) {
+            if (implicitPunctuation != null) {
+                if (snapshot != null) recordPrediction(PredictionHistoryEntry(implicitPunctuation, implicitPunctuation),
+                    context, erased, options)
+                context = context.afterCommit(implicitPunctuation, erased, historyEligible = options.learning)
+                trailing = text.substring(implicitPunctuation.length)
+                erased = 0
+            } else if (history != null && text.startsWith(history.surface)) {
                 if (snapshot != null) recordPrediction(history, context, erased, options)
                 context = context.afterCommit(history.surface, erased,
                     historyEligible = options.learning && (!history.katakana || options.katakana))
@@ -1261,7 +1276,7 @@ class EditorSession(
             screenContext = ScreenPredictionContext()
             return
         }
-        val previous = directKana?.suffix?.takeIf { it.end == start && it.connectionEpoch == connectionEpoch }
+        val previous = directKana?.suffix?.takeIf { it.end == start + implicitLength && it.connectionEpoch == connectionEpoch }
         if (directKana != null && previous == null) screenContext = ScreenPredictionContext()
         showDirectPrediction(previous?.text.orEmpty(), screenContext, text, offer = canOfferDirectPrediction())
     }

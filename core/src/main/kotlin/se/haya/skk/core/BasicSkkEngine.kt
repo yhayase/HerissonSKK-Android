@@ -169,10 +169,11 @@ sealed interface BasicSkkAction {
         val expectedCandidate: PredictionCandidate? = null,
         val expectedView: PredictionView? = null,
     ) : BasicSkkAction
-    /** 現在の候補集合にある絶対位置を、タッチ等の明示操作で確定します。 */
+    /** 現在の候補集合にある絶対位置を確定します。 */
     data class SelectCandidate(
         val index: Int,
         val expectedCandidate: DictionaryCandidate? = null,
+        val explicit: Boolean = true,
     ) : BasicSkkAction
     data object ToDirect : BasicSkkAction
     data object ToFullwidth : BasicSkkAction
@@ -238,6 +239,8 @@ data class BasicSkkResult(
     val notice: String? = null,
     val effects: List<BasicSkkEffect> = emptyList(),
     val predictionCommit: PredictionHistoryEntry? = null,
+    /** 次の入力に伴って暗黙に確定した範囲の終端です。後続の文字は履歴に使えます。 */
+    val implicitCandidatePrefixLength: Int = 0,
 )
 
 /**
@@ -1399,7 +1402,7 @@ class BasicSkkEngine(
     }
 
     private fun onLiteral(text: String): Outcome = when (phase) {
-        InputPhase.SELECTING -> commitCandidate(candidateIndex).then(onLiteral(text))
+        InputPhase.SELECTING -> commitCandidate(candidateIndex, explicit = false).then(onLiteral(text))
         InputPhase.ABBREV -> {
             insertBuffer(text)
             Outcome(true)
@@ -1448,9 +1451,9 @@ class BasicSkkEngine(
                 if (character == 'X' && deletionEnabled) return startCandidateDeletion()
                 if (character == ' ') return selectNext()
                 if (character == 'x') return selectPrevious()
-                if (character == '>') return commitCandidate(candidateIndex).then(startSuffix())
+                if (character == '>') return commitCandidate(candidateIndex, explicit = false).then(startSuffix())
             }
-            return commitCandidate(candidateIndex).then(onCharacter(character, interpretCommands))
+            return commitCandidate(candidateIndex, explicit = false).then(onCharacter(character, interpretCommands))
         }
         if (phase == InputPhase.ABBREV) {
             if (interpretCommands && character == ' ') return lookup()
@@ -1754,7 +1757,7 @@ class BasicSkkEngine(
 
     private fun onHalfwidth(): Outcome {
         if (mode == InputMode.DIRECT || mode == InputMode.FULLWIDTH) return Outcome(false)
-        if (phase == InputPhase.SELECTING) return commitCandidate(candidateIndex).then(toggleHalfwidthMode())
+        if (phase == InputPhase.SELECTING) return commitCandidate(candidateIndex, explicit = false).then(toggleHalfwidthMode())
         if (phase == InputPhase.ABBREV) {
             val value = if (buffer.text.all { it.code in 0x21..0x7e || it == ' ' }) {
                 KanaTransforms.toFullwidthAscii(buffer.text)
@@ -1804,7 +1807,7 @@ class BasicSkkEngine(
         EditableBuffer(action.text)
         if (phase == InputPhase.SELECTING) {
             val next = action.copy(boundary = action.boundary || pendingTouchBoundary)
-            return commitCandidate(touchPageStart()).then(onTouchText(next))
+            return commitCandidate(touchPageStart(), explicit = false).then(onTouchText(next))
         }
         var outcome = Outcome(true)
         val boundary = action.boundary || pendingTouchBoundary
@@ -1902,7 +1905,7 @@ class BasicSkkEngine(
                 Outcome(true, pending)
             } else Outcome(true)
             InputPhase.READING -> commitReadingAsToggledKana()
-            InputPhase.SELECTING -> commitCandidate(candidateIndex).then(dispatchSemanticCommand(action))
+            InputPhase.SELECTING -> commitCandidate(candidateIndex, explicit = false).then(dispatchSemanticCommand(action))
             InputPhase.ABBREV -> Outcome(true)
         }
         BasicSkkAction.StartReading -> when (phase) {
@@ -1911,12 +1914,12 @@ class BasicSkkEngine(
                 Outcome(true, pending).then(startReading())
             } else Outcome(true)
             InputPhase.READING -> commitRawReading().then(startReading())
-            InputPhase.SELECTING -> commitCandidate(candidateIndex).then(startReading())
+            InputPhase.SELECTING -> commitCandidate(candidateIndex, explicit = false).then(startReading())
             InputPhase.ABBREV -> Outcome(true)
         }
         BasicSkkAction.StartAbbrev ->
             if (phase == InputPhase.SELECTING) {
-                commitCandidate(candidateIndex).then(startAbbrev())
+                commitCandidate(candidateIndex, explicit = false).then(startAbbrev())
             } else if (phase == InputPhase.IDLE && mode.isKana) {
                 val pending = finishIdlePending()
                 Outcome(true, pending).then(startAbbrev())
@@ -1931,7 +1934,7 @@ class BasicSkkEngine(
                 insertBuffer(">")
                 lookup()
             }
-            InputPhase.SELECTING -> commitCandidate(candidateIndex).then(startSuffix())
+            InputPhase.SELECTING -> commitCandidate(candidateIndex, explicit = false).then(startSuffix())
             InputPhase.ABBREV -> Outcome(true)
         }
         BasicSkkAction.ConvertNext -> when (phase) {
@@ -1959,12 +1962,12 @@ class BasicSkkEngine(
             if (phase == InputPhase.SELECTING && action.index in candidates.indices) {
                 val candidate = candidates[action.index]
                 if (action.expectedCandidate == null || candidate === action.expectedCandidate) {
-                    commitCandidate(action.index)
+                    commitCandidate(action.index, explicit = action.explicit)
                 } else Outcome(true)
             } else Outcome(true)
         BasicSkkAction.ToDirect ->
             if (phase == InputPhase.SELECTING) {
-                commitCandidate(candidateIndex).then(dispatchSemanticCommand(action))
+                commitCandidate(candidateIndex, explicit = false).then(dispatchSemanticCommand(action))
             } else if (phase == InputPhase.READING) {
                 commitReadingForModeSwitch(InputMode.DIRECT)
             } else if (phase == InputPhase.IDLE && mode.isKana) {
@@ -1974,7 +1977,7 @@ class BasicSkkEngine(
             } else Outcome(true)
         BasicSkkAction.ToFullwidth ->
             if (phase == InputPhase.SELECTING) {
-                commitCandidate(candidateIndex).then(dispatchSemanticCommand(action))
+                commitCandidate(candidateIndex, explicit = false).then(dispatchSemanticCommand(action))
             } else if (phase == InputPhase.READING) {
                 commitReadingForModeSwitch(InputMode.FULLWIDTH)
             } else if (phase == InputPhase.IDLE && mode.isKana) {
@@ -2344,7 +2347,7 @@ class BasicSkkEngine(
         selectionRegistrationQuery = null
     }
 
-    private fun commitCandidate(index: Int): Outcome {
+    private fun commitCandidate(index: Int, explicit: Boolean = true): Outcome {
         val candidate = candidates[index]
         val committed = candidate.text + renderedOkuriText()
         val output = committed + conversionSuffix
@@ -2369,10 +2372,11 @@ class BasicSkkEngine(
                 ),
             )))
         } else emptyList()
-        val history = predictionCommit(selectedQuery, candidate, committed)
+        val history = if (explicit) predictionCommit(selectedQuery, candidate, committed) else null
         clearComposition()
         mode = readingStartMode
-        return Outcome(true, output, effects = effects, predictionCommit = history)
+        return Outcome(true, output, effects = effects, predictionCommit = history,
+            implicitCandidatePrefixLength = if (explicit) 0 else committed.length)
     }
 
     private fun predictionCommit(
@@ -2630,6 +2634,7 @@ class BasicSkkEngine(
         notice = outcome.notice,
         effects = outcome.effects,
         predictionCommit = outcome.predictionCommit,
+        implicitCandidatePrefixLength = outcome.implicitCandidatePrefixLength,
     )
 
     private fun editorReadingView(snapshot: ReadingSnapshot): EditorReadingView {
@@ -2868,6 +2873,7 @@ class BasicSkkEngine(
         val notice: String? = null,
         val effects: List<BasicSkkEffect> = emptyList(),
         val predictionCommit: PredictionHistoryEntry? = null,
+        val implicitCandidatePrefixLength: Int = 0,
     ) {
         fun then(next: Outcome) = Outcome(
             handled || next.handled,
@@ -2875,6 +2881,8 @@ class BasicSkkEngine(
             next.notice ?: notice,
             effects + next.effects,
             next.predictionCommit ?: predictionCommit,
+            if (next.implicitCandidatePrefixLength != 0) commit.length + next.implicitCandidatePrefixLength
+            else implicitCandidatePrefixLength,
         )
     }
 
