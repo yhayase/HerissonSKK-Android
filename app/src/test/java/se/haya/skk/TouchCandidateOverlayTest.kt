@@ -71,6 +71,47 @@ class TouchCandidateOverlayTest {
         }
     }
 
+    @Test fun `予測の読込中は直前の候補行の高さだけを保つ`() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup()
+        val field = EditText(activity.get())
+        activity.get().setContentView(field)
+        val rows = CandidateStatusView(activity.get()).apply { reserveTouchViewport = true }
+        val heights = mutableListOf<Int>()
+        val overlay = TouchCandidateOverlay(activity.get(), rows) { heights.add(it) }
+        val area = Rect(0, 0, 420, 460)
+        val empty = CandidateStatusPresentation("")
+        val active = empty.copy(menuItems = listOf(CandidateMenuItem(' ', "候補")))
+        fun show(presentation: CandidateStatusPresentation, pending: Boolean = false) {
+            rows.show(presentation)
+            overlay.show(field, area, presentation, null, null, predictionPending = pending)
+        }
+
+        try {
+            show(empty, pending = true)
+            assertTrue(heights.isEmpty())
+
+            show(active)
+            val rowHeight = (rows.layoutParams as WindowManager.LayoutParams).height
+            assertEquals(listOf(rowHeight), heights)
+            show(empty, pending = true)
+            assertNull(rows.parent)
+            assertEquals(listOf(rowHeight), heights)
+
+            show(active)
+            assertEquals(listOf(rowHeight), heights)
+            show(empty, pending = true)
+            show(empty)
+            assertEquals(listOf(rowHeight, 0), heights)
+
+            show(active)
+            overlay.dismiss()
+            assertEquals(listOf(rowHeight, 0, rowHeight, 0), heights)
+        } finally {
+            overlay.dismiss()
+            activity.destroy()
+        }
+    }
+
     @Test fun `実測の一行分だけ空く場合も読みが候補行のすぐ上に収まる`() {
         val activity = Robolectric.buildActivity(Activity::class.java).setup()
         val field = EditText(activity.get())

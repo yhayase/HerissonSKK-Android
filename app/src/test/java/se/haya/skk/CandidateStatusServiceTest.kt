@@ -33,6 +33,7 @@ import se.haya.skk.input.TouchKeyboardView
 import se.haya.skk.settings.CustomizationStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -40,6 +41,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowInputDevice
@@ -573,6 +575,41 @@ class CandidateStatusServiceTest {
             layoutAboveBottom(root)
             assertEquals(screenTop(keyboard.characterArea), modalBottom())
             assertEquals(1, session.view.registration?.depth)
+        }
+    }
+
+    @Test @Config(qualifiers = "w480dp-h800dp-mdpi") @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `候補行の実測高だけを予約し文字面の位置とタッチ範囲を保つ`() {
+        withAttachedKeyboard { service, root, keyboard, session ->
+            fun updateAndLayout() {
+                ReflectionHelpers.callInstanceMethod<Unit>(service, "updateStatus")
+                layoutAboveBottom(root)
+            }
+            fun insets() = android.inputmethodservice.InputMethodService.Insets().also(service::onComputeInsets)
+            fun keysTop() = IntArray(2).also(keyboard.characterArea::getLocationOnScreen)[1]
+            val before = insets()
+            val beforeKeysTop = keysTop()
+
+            session.handle(BasicSkkAction.Text("Tesuto "))
+            updateAndLayout()
+            val row = keyboard.candidateStatusView.layoutParams as WindowManager.LayoutParams
+            val showing = insets()
+            assertTrue(row.height > 0)
+            assertEquals(before.contentTopInsets - row.height, showing.contentTopInsets)
+            assertEquals(showing.contentTopInsets, showing.visibleTopInsets)
+            assertEquals(before.contentTopInsets, showing.touchableRegion.bounds.top)
+            assertEquals(before.touchableRegion.bounds, showing.touchableRegion.bounds)
+            assertEquals(beforeKeysTop, keysTop())
+            assertEquals(beforeKeysTop, row.y + row.height)
+
+            session.handle(BasicSkkAction.Enter)
+            updateAndLayout()
+            val removed = insets()
+            assertNull(keyboard.candidateStatusView.parent)
+            assertEquals(before.contentTopInsets, removed.contentTopInsets)
+            assertEquals(before.visibleTopInsets, removed.visibleTopInsets)
+            assertEquals(before.touchableRegion.bounds, removed.touchableRegion.bounds)
+            assertEquals(beforeKeysTop, keysTop())
         }
     }
 

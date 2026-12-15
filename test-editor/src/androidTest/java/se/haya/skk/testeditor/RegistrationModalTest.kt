@@ -5,15 +5,18 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.graphics.Bitmap
+import android.os.Build
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.ScrollView
 import androidx.test.core.app.ActivityScenario
 import androidx.lifecycle.Lifecycle
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -29,6 +32,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
 import java.util.UUID
+import kotlin.math.abs
 import org.json.JSONObject
 
 /** 登録面と実キーボードを座標で操作し、入力先の保護と固定配置を確認します。 */
@@ -89,7 +93,7 @@ class RegistrationModalTest {
             assertFooterAboveKeyboard()
             tap(requiredId("registration_cancel"))
             awaitRestoredReading(fields.first, reading)
-            assertGeometry(before, fields.first)
+            assertRestoredCandidateGeometry(before, fields.first)
             assertNoAppAction(scenario)
         }
     }
@@ -102,9 +106,10 @@ class RegistrationModalTest {
             // 本文が空の登録枠でも、Back 一回で外側の読みへ戻ります。
             assertTrue(device.pressBack())
             awaitRestoredReading(fields.first, reading)
-            assertGeometry(before, fields.first)
+            assertRestoredCandidateGeometry(before, fields.first)
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_SPACE)
             await("Space で登録モーダルが開く") { modal() != null }
+            assertGeometry(before, fields.first)
             showKeyboard(fields.second)
             await("新しい入力欄に切り替わり、以前のモーダルが閉じる") { modal() == null }
             expectEditorState(fields.second, UI_TIMEOUT_MS, "別の入力欄へ移動", "元の本文と選択を維持する") {
@@ -148,7 +153,7 @@ class RegistrationModalTest {
 
             assertTrue(device.pressBack())
             awaitRestoredReading(fields.first, reading)
-            assertGeometry(before, fields.first)
+            assertRestoredCandidateGeometry(before, fields.first)
             assertNoAppAction(scenario)
         }
     }
@@ -191,7 +196,7 @@ class RegistrationModalTest {
                 // 外側の入力案は取り消します。保存済みの子の一件は finally で個別に削除します。
                 tap(requiredId("registration_cancel"))
                 awaitRestoredReading(fields.first, reading)
-                assertGeometry(before, fields.first)
+                assertRestoredCandidateGeometry(before, fields.first)
                 assertNoAppAction(scenario)
             } catch (error: Throwable) {
                 failure = error
@@ -235,7 +240,7 @@ class RegistrationModalTest {
                 assertEquals("長い登録本文がアプリへ漏れました", reading, text(fields.first))
                 tap(requiredId("registration_cancel"))
                 awaitRestoredReading(fields.first, reading)
-                assertGeometry(before, fields.first)
+                assertRestoredCandidateGeometry(before, fields.first)
                 instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_SPACE)
                 await("Space で登録モーダルが開く") { modal() != null }
                 instrumentation.sendStringSync("tamesigaki")
@@ -310,19 +315,53 @@ class RegistrationModalTest {
         return reading
     }
 
-    private data class Geometry(val keyboard: Rect, val backspace: Rect, val editor: Rect, val viewport: Rect)
+    private data class Geometry(
+        val keyboard: Rect,
+        val backspace: Rect,
+        val editor: Rect,
+        val editorInScrollContent: Rect,
+        val viewport: Rect,
+        val imeTop: Int?,
+        val candidateRows: Rect?,
+    )
 
     private fun geometry(editor: EditText): Geometry? {
         val keyboard = keyboardBounds() ?: return null
-        val backspace = backspace() ?: return null
+        val currentNodes = nodes()
+        val backspace = backspace(currentNodes) ?: return null
+        val modalWindow = currentNodes.firstOrNull { it.contentDescription?.toString() == MODAL }?.windowId
+        val candidateRows = currentNodes.firstOrNull {
+            it.windowId != modalWindow && it.viewIdResourceName == "$IME:id/candidate_status_container"
+        }?.let(::rect)
+        val editorBounds = Rect()
+        val editorInScrollContent = Rect()
         val viewport = Rect()
-        instrumentation.runOnMainSync { editor.getWindowVisibleDisplayFrame(viewport) }
-        return Geometry(keyboard, rect(backspace), bounds(editor), viewport)
+        var imeTop: Int? = null
+        instrumentation.runOnMainSync {
+            val scroll = generateSequence(editor.parent) { it.parent }.filterIsInstance<ScrollView>().first()
+            scroll.getGlobalVisibleRect(viewport)
+            val location = IntArray(2).also(editor::getLocationOnScreen)
+            editorBounds.set(location[0], location[1], location[0] + editor.width, location[1] + editor.height)
+            editor.getDrawingRect(editorInScrollContent)
+            scroll.offsetDescendantRectToMyCoords(editor, editorInScrollContent)
+            if (Build.VERSION.SDK_INT >= 30) {
+                val insets = editor.rootWindowInsets
+                if (insets?.isVisible(WindowInsets.Type.ime()) == true) {
+                    val windowManager = editor.context.getSystemService(WindowManager::class.java)
+                    imeTop = windowManager.currentWindowMetrics.bounds.bottom -
+                        insets.getInsets(WindowInsets.Type.ime()).bottom
+                }
+            }
+        }
+        return Geometry(keyboard, rect(backspace), editorBounds, editorInScrollContent, viewport, imeTop, candidateRows)
     }
 
     private fun stableGeometry(editor: EditText): Geometry {
         await("文字キーが画面内に配置される") {
-            geometry(editor)?.backspace?.bottom?.let { it <= device.displayHeight } == true
+            geometry(editor)?.let {
+                it.backspace.bottom <= device.displayHeight && it.candidateRows == null && !it.viewport.isEmpty &&
+                    (Build.VERSION.SDK_INT < 30 || it.imeTop != null)
+            } == true
         }
         val key = device.findObject(By.pkg(IME).desc("⌫")) ?: device.findObject(By.pkg(IME).text("⌫"))
         requireNotNull(key) { "表示が安定するのを待つ文字キーがありません" }
@@ -333,8 +372,34 @@ class RegistrationModalTest {
     }
 
     private fun assertGeometry(before: Geometry, editor: EditText) {
+        // 表示領域の変化で入力欄がスクロールした後も、欄の配置と可視性を確認します。
+        val settled = device.awaitUiStep(UI_TIMEOUT_MS, "登録モーダル表示中の配置",
+            "キーボード、入力欄のレイアウト、入力先の表示領域が $before と一致する",
+            observe = { geometry(editor) }) { current ->
+            current != null && current.copy(editor = before.editor) == before &&
+                Rect.intersects(current.editor, current.viewport)
+        }
         automation.assertUiStateDuring(250, "登録の表示でキーボードまたは入力欄が移動しました") {
-            before == geometry(editor)
+            settled == geometry(editor)
+        }
+    }
+
+    private fun assertRestoredCandidateGeometry(before: Geometry, editor: EditText) {
+        // 取消で読みの候補が戻るまで待ち、候補行の実測高を入力先の可視領域と照合します。
+        device.awaitUiStep(UI_TIMEOUT_MS, "取消後の候補行の配置",
+            "文字キーと入力欄のレイアウトは $before と同じで、候補行の分だけ入力先の表示領域が縮む",
+            observe = { geometry(editor) }) { current ->
+            val rows = current?.candidateRows
+            current != null && rows != null && !rows.isEmpty && current.backspace == before.backspace &&
+                current.editorInScrollContent == before.editorInScrollContent &&
+                Rect.intersects(current.editor, current.viewport) &&
+                current.viewport.bottom <= rows.top && current.viewport.bottom < before.viewport.bottom &&
+                if (Build.VERSION.SDK_INT >= 30) {
+                    before.imeTop?.let { abs(it - rows.bottom) <= 1 } == true && current.imeTop == rows.top
+                } else {
+                    abs(before.viewport.bottom - rows.bottom) <= 1 &&
+                        abs(before.viewport.bottom - current.viewport.bottom - rows.height()) <= 1
+                }
         }
     }
 
@@ -472,7 +537,9 @@ class RegistrationModalTest {
     private fun id(name: String) = nodes().firstOrNull { it.viewIdResourceName == "$IME:id/$name" }
     private fun requiredId(name: String) = requireNotNull(id(name)) { "登録操作が見つかりません: $name" }
     private fun registrationText() = id("registration_editor")?.text?.toString().orEmpty()
-    private fun backspace() = nodes().firstOrNull { it.text?.toString() == "⌫" || it.contentDescription?.toString() == "⌫" }
+    private fun backspace(visibleNodes: List<AccessibilityNodeInfo> = nodes()) = visibleNodes.firstOrNull {
+        it.text?.toString() == "⌫" || it.contentDescription?.toString() == "⌫"
+    }
     private fun rect(node: AccessibilityNodeInfo) = Rect().also(node::getBoundsInScreen)
 
     private fun nodes(): List<AccessibilityNodeInfo> {

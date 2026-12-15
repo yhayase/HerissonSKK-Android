@@ -1,12 +1,10 @@
 package se.haya.skk
 
 import android.content.Context
-import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Build
 import android.os.IBinder
-import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -19,8 +17,12 @@ import com.ibm.icu.util.ULocale
 import se.haya.skk.input.EditorSession
 import se.haya.skk.input.KeyboardColors
 
-/** 入力先の予約領域を広げず、文字面の上端に候補を表示します。 */
-internal class TouchCandidateOverlay(context: Context, private val rows: CandidateStatusView) {
+/** 文字面の上端に候補を表示し、候補行の実測高を入力ビューへ伝えます。 */
+internal class TouchCandidateOverlay(
+    context: Context,
+    private val rows: CandidateStatusView,
+    private val onRowHeightChanged: (Int) -> Unit = {},
+) {
     private val windows = context.getSystemService(WindowManager::class.java)
     private val statusDensity = context.resources.displayMetrics.density
     private val status = statusTextView(context)
@@ -37,6 +39,12 @@ internal class TouchCandidateOverlay(context: Context, private val rows: Candida
     }
     private data class Attachment(val box: Rect, val token: IBinder, val touchable: Boolean)
     private val attachments = mutableMapOf<View, Attachment>()
+    private var reservedRowHeight = 0
+        set(value) {
+            if (field == value) return
+            field = value
+            onRowHeightChanged(value)
+        }
 
     fun available(parent: View, keyAnchor: View): Rect {
         val viewport = TouchRegistrationModal.viewport(parent)
@@ -45,7 +53,7 @@ internal class TouchCandidateOverlay(context: Context, private val rows: Candida
     }
 
     fun show(parent: View, area: Rect, presentation: CandidateStatusPresentation,
-             source: EditorSession.TouchComposition?, cursor: CursorAnchorInfo?) {
+             source: EditorSession.TouchComposition?, cursor: CursorAnchorInfo?, predictionPending: Boolean = false) {
         val token = parent.windowToken
         if (token == null || area.isEmpty) return dismiss()
 
@@ -62,6 +70,10 @@ internal class TouchCandidateOverlay(context: Context, private val rows: Candida
                 rowBox = box
             }
         } else remove(rows)
+        // 読込中は以前のボタンを外し、高さだけを検索結果が届くまで保ちます。
+        reservedRowHeight = rowBox?.height() ?: if (predictionPending) {
+            minOf(reservedRowHeight, area.height())
+        } else 0
 
         val remaining = above - area.top
         status.text = presentation.text
@@ -98,6 +110,7 @@ internal class TouchCandidateOverlay(context: Context, private val rows: Candida
         status.text = ""
         remove(supplementary)
         remove(rows)
+        reservedRowHeight = 0
     }
 
     private fun measuredHeight(view: View, widthSpec: Int, limit: Int): Int {

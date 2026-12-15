@@ -56,6 +56,7 @@ import se.haya.skk.core.CandidateDeletionOutcome
 import se.haya.skk.core.CandidateDeletionFailure
 import se.haya.skk.core.CandidateView
 import se.haya.skk.core.LabeledCandidate
+import se.haya.skk.core.PredictionSearchFailure
 import se.haya.skk.core.RegistrationView
 import se.haya.skk.core.TouchCandidatePageMeasurement
 import se.haya.skk.core.dictionary.SkkDictionaryCandidate
@@ -620,7 +621,10 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             }
             keyboard.configure(sessionTouchSettings, orientation)
             touchKeyboardView = keyboard
-            touchCandidateOverlay = TouchCandidateOverlay(this, keyboard.candidateStatusView)
+            touchCandidateOverlay = TouchCandidateOverlay(this, keyboard.candidateStatusView) { height ->
+                // 下端揃えの文字面を動かさず、実測した候補行の分だけ入力欄を押し上げます。
+                inputHost?.setPadding(0, height, 0, 0)
+            }
             candidateStatusView = keyboard.candidateStatusView
             statusView = keyboard.candidateStatusView.statusTextView
             keyboard.candidateStatusView.setOnCandidateTapListener(::onCandidateTapped)
@@ -693,7 +697,9 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             val top = location[1].coerceAtLeast(0)
             outInsets.contentTopInsets = top
             outInsets.visibleTopInsets = top
-            outInsets.touchableRegion.set(location[0], top, location[0] + host.width, location[1] + host.height)
+            // 候補行のタップは子窓が受け取り、親窓は文字面側だけを引き受けます。
+            val keysTop = (location[1] + host.paddingTop).coerceAtLeast(0)
+            outInsets.touchableRegion.set(location[0], keysTop, location[0] + host.width, location[1] + host.height)
         } else {
             outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_VISIBLE
         }
@@ -723,7 +729,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 CursorAnchorAcceptance.matches(it, current.expectedCursorSelection, current.expectedCursorComposition)
         }
         if (renderedRegistration == null) {
-            overlay.show(parent, area, renderedPresentation, current.touchComposition, validAnchor)
+            overlay.show(parent, area, renderedPresentation, current.touchComposition, validAnchor,
+                predictionPending = !current.failed && current.view.prediction?.failure == PredictionSearchFailure.PENDING)
         } else overlay.dismiss()
     }
 
