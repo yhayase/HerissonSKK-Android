@@ -42,24 +42,24 @@ class TouchInputTest {
     }
     private val device = UiDevice.getInstance(instrumentation)
 
-    @Test fun predictionTapOffersContinuationAndAcceptsFurtherTyping() {
-        val intent = android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
-            .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
-        withCandidateEditor(intent, false) { _, editor ->
-            touchRomaji("Hana")
-            awaitText(editor, "はな")
-            tap("花")
-            awaitText(editor, "花")
-            awaitNoComposition(editor)
-            tap("の")
-            awaitText(editor, "花の")
-            awaitNoComposition(editor)
-            tap("a")
-            awaitText(editor, "花のあ")
-        }
+    @Test fun predictionTapOffersContinuationAndAcceptsFurtherTyping() = withExtendedPredictionThroughSettings(instrumentation) {
+            val intent = android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
+                .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
+            withCandidateEditor(intent, false) { _, editor ->
+                touchRomaji("Hana")
+                awaitText(editor, "はな")
+                tap("花")
+                awaitText(editor, "花")
+                awaitNoComposition(editor)
+                tap("の")
+                awaitText(editor, "花の")
+                awaitNoComposition(editor)
+                tap("a")
+                awaitText(editor, "花のあ")
+            }
     }
 
-    @Test fun directAndContinuationPredictionsResizeTheEditor() {
+    @Test fun directAndContinuationPredictionsResizeTheEditor() = withExtendedPredictionThroughSettings(instrumentation) {
         val intent = android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
             .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
         for (tenKey in listOf(false, true)) {
@@ -105,7 +105,9 @@ class TouchInputTest {
     }
 
     /** 実際の別アプリの座標配送と表示領域を、両配列・座標通知不可の入力先で確認します。 */
-    @Test fun candidateTransitionsPreserveHostTouchAndKeyboardGeometry() {
+    @Test fun candidateTransitionsPreserveHostTouchAndKeyboardGeometry() = withExtendedPredictionThroughSettings(instrumentation, physical = true, block = ::checkCandidateTransitions)
+
+    private fun checkCandidateTransitions() {
         var diagnostics = "開始前"
         try {
             for (noAnchor in listOf(false, true)) {
@@ -557,7 +559,7 @@ class TouchInputTest {
         }
     }
 
-    @Test fun prefixPredictionAndConfirmedEmptyReadingCanBeCommittedWithoutConversion() {
+    @Test fun prefixPredictionAndConfirmedEmptyReadingCanBeCommittedWithoutConversion() = withExtendedPredictionThroughSettings(instrumentation) {
         launch().use { scenario ->
             val editor = scenario.editorStartingWith("送信")
             val counter = scenario.actionCounter()

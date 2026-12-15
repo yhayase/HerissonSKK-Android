@@ -307,7 +307,9 @@ class SafDictionaryE2eTest {
     }
 
     @Test fun touchCandidatesFillTheViewportAndPagePastTheFirstPredictionBatch() =
-        withTouchKeysThroughSettings(instrumentation, block = ::checkTouchCandidatePages)
+        withTouchKeysThroughSettings(instrumentation) {
+            withExtendedPredictionThroughSettings(instrumentation, physical = true, block = ::checkTouchCandidatePages)
+        }
 
     private fun checkTouchCandidatePages() {
         val path = "$DOWNLOADS/skk-saf-e2e-${UUID.randomUUID()}-pages.utf8.txt"

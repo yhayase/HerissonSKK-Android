@@ -46,7 +46,7 @@ import org.junit.runner.RunWith
 /** 公開設定と実IMEの指操作で10キーの入力・境界・確定を検証します。 */
 @RunWith(AndroidJUnit4::class)
 class TenKeyInputTest {
-    @Test fun directKanaPredictionCanReplaceReadingOrBeIgnored() {
+    @Test fun directKanaPredictionCanReplaceReadingOrBeIgnored() = withExtendedPredictionThroughSettings(instrumentation) {
         for (choose in listOf(true, false)) withEditor { editor, _ ->
             tap("あ")
             gesture("は", listOf(0 to -1))
@@ -123,18 +123,20 @@ class TenKeyInputTest {
         composition(editor, false)
     }
 
-    @Test fun confirmCommitsReadingWithoutChoosingPrediction() = withEditor { editor, scenario ->
-        gesture("か", emptyList(), hold = true)
-        awaitText(editor, "か")
-        key("書く", exact = false)
-        composition(editor, true)
-        assertNoAction(scenario)
-        tap("確定")
-        awaitText(editor, "か")
-        composition(editor, false)
-        tap("あ")
-        awaitText(editor, "かあ")
-        assertNoAction(scenario)
+    @Test fun confirmCommitsReadingWithoutChoosingPrediction() = withExtendedPredictionThroughSettings(instrumentation) {
+        withEditor { editor, scenario ->
+            gesture("か", emptyList(), hold = true)
+            awaitText(editor, "か")
+            key("書く", exact = false)
+            composition(editor, true)
+            assertNoAction(scenario)
+            tap("確定")
+            awaitText(editor, "か")
+            composition(editor, false)
+            tap("あ")
+            awaitText(editor, "かあ")
+            assertNoAction(scenario)
+        }
     }
 
     @Test fun extendedRightFlickOpensSettingsFromBothLayouts() {
@@ -366,7 +368,9 @@ class TenKeyInputTest {
         }
     }
 
-    @Test fun candidateAnnotationPreservesKeyboardAndEditorGeometry() = withEditor { editor, scenario ->
+    @Test fun candidateAnnotationPreservesKeyboardAndEditorGeometry() = withExtendedPredictionThroughSettings(instrumentation, block = ::checkCandidateAnnotationGeometry)
+
+    private fun checkCandidateAnnotationGeometry() = withEditor { editor, scenario ->
         gesture("た", listOf(1 to 0), hold = true)
         // ホールドで読み入力に入ったことを、入力先の本文と未確定範囲で待ちます。
         awaitComposedText(editor, "て")
@@ -468,7 +472,7 @@ class TenKeyInputTest {
         composition(editor, false)
     }
 
-    @Test fun outsideAnnotationTouchPassesTheFirstTapHoldAndFlick() {
+    @Test fun outsideAnnotationTouchPassesTheFirstTapHoldAndFlick() = withExtendedPredictionThroughSettings(instrumentation) {
         repeat(3) { operation -> withEditor { editor, _ ->
             gesture("た", listOf(1 to 0), hold = true)
             awaitComposedText(editor, "て")
