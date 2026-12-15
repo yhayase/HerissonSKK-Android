@@ -20,7 +20,6 @@ class ScreenPredictionRanker private constructor(
     private data class Score(
         val candidate: ScreenPredictionCandidate,
         val value: Double,
-        val evidence: Double,
         val protectedPosition: Int?,
         val readingSkk: Boolean,
     )
@@ -113,7 +112,6 @@ class ScreenPredictionRanker private constructor(
                 ScreenPredictionCandidate(term.reading, term.surface, view.replaceLength, source),
                 anchor + suffix + (frequency + personalScore + recent) / 4 +
                     if (zeroKind == ScreenPredictionZeroKind.CONTEXT) pairScore else 0.0,
-                if (zeroKind == ScreenPredictionZeroKind.SENTENCE_OPENING) opening else maxOf(anchor, suffix),
                 protected,
                 readingSkk,
             )
@@ -150,10 +148,7 @@ class ScreenPredictionRanker private constructor(
         promoteReadingSkk(ranked, readingSkk.drop(1), PREDICTION_BATCH_SIZE)
         PredictionCancellation.check()
         val kept = ranked.take(PredictionQuery.MAX_RESULTS)
-        val evidence = zeroKind?.let { kind ->
-            ScreenPredictionZeroEvidence(kind, kept.take(FIRST_PAGE_SIZE).maxOfOrNull { it.evidence } ?: 0.0)
-        }
-        return ScreenPredictionResult(kept.map { it.candidate }, ranked.size > kept.size, evidence)
+        return ScreenPredictionResult(kept.map { it.candidate }, ranked.size > kept.size, zeroKind)
     }
 
     private fun promoteReadingSkk(ranked: MutableList<Score>, candidates: List<Score>, limit: Int) {

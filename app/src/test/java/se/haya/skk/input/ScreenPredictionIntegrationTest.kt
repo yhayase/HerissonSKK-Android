@@ -523,17 +523,36 @@ class ScreenPredictionIntegrationTest {
         assertTrue(f.learned.isEmpty())
     }
 
-    @Test fun `強い個人履歴だけでは根拠の弱い文脈に候補を表示しない`() {
+    @Test fun `未知の文脈でも接続候補を表示し一度の履歴を順位に反映する`() {
         val surface = "𠮷𠮷𠮷"
-        val f = Fixture(extraTerms = mapOf("そざい" to surface))
-        f.storedHistory += PredictionHistoryEntry("の", "の", surface, count = 100, lastUsedSequence = 2)
-        f.touch("そざい", boundary = true)
+        fun continuation(withHistory: Boolean): List<String> {
+            val f = Fixture(extraTerms = mapOf("そざい" to surface))
+            if (withHistory) {
+                f.storedHistory += PredictionHistoryEntry("の", "の", surface, count = 1, lastUsedSequence = 2)
+            }
+            f.touch("そざい", boundary = true)
+            f.drain()
+            f.session.handleTouch(f.tap(surface))
+            f.drain()
+            val prediction = checkNotNull(f.session.view.prediction)
+            assertEquals(PredictionPhase.CONTINUATION, prediction.phase)
+            assertNull(prediction.fallbackText)
+            assertTrue(f.historyReads.any { it.first.isEmpty() && it.second == surface })
+            assertTrue(f.searched.none(String::isEmpty))
+            assertEquals(surface, f.text)
+            return prediction.items.map { it.committedText }
+        }
+        val withoutHistory = continuation(withHistory = false)
+        assertTrue(withoutHistory.indexOf("の") > 0)
+        assertEquals("の", continuation(withHistory = true).first())
+    }
+
+    @Test fun `既存の文末に入力欄を開いただけでは接続候補を表示しない`() {
+        val f = Fixture(initial = "花。")
         f.drain()
-        f.session.handleTouch(f.tap(surface))
-        f.drain()
-        assertTrue(f.historyReads.any { it.first.isEmpty() && it.second == surface })
+        assertEquals("花。", f.text)
         assertNull(f.session.view.prediction)
-        assertEquals(surface, f.text)
+        assertTrue(f.historyReads.isEmpty())
     }
 
     @Test fun `句点の確定後だけ文頭候補を表示し前の文の履歴を検索しない`() {

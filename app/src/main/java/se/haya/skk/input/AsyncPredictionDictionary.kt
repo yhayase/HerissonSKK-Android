@@ -199,12 +199,8 @@ internal class AsyncPredictionDictionary(
         if (screen.typed.isEmpty()) {
             val history = screen.context.previousWord?.let { predictionHistory("", it, exact = false) }.orEmpty()
             val ranked = screenRanker.rank(screen, history = history)
-            val evidence = ranked.zeroEvidence
-            val show = when (evidence?.kind) {
-                ScreenPredictionZeroKind.CONTEXT -> evidence.strength >= 2.5
-                ScreenPredictionZeroKind.SENTENCE_OPENING -> evidence.strength >= 5.0
-                else -> false
-            }
+            val kind = ranked.zeroKind
+            val show = kind == ScreenPredictionZeroKind.CONTEXT || kind == ScreenPredictionZeroKind.SENTENCE_OPENING
             return if (show) ranked.asSearchResult() else PredictionSearchResult.ConfirmedEmpty
         }
         val prefixes = screen.prefixes

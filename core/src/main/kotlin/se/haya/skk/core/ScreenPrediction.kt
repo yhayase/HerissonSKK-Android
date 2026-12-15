@@ -128,13 +128,10 @@ data class ScreenPredictionCandidate(
 
 enum class ScreenPredictionZeroKind { OPENING, SENTENCE_OPENING, CONTEXT }
 
-/** 先頭ページにある最大の文頭頻度または文脈一致の強さです。 */
-data class ScreenPredictionZeroEvidence(val kind: ScreenPredictionZeroKind, val strength: Double)
-
 class ScreenPredictionResult internal constructor(
     items: List<ScreenPredictionCandidate>,
     val hasMore: Boolean,
-    val zeroEvidence: ScreenPredictionZeroEvidence?,
+    val zeroKind: ScreenPredictionZeroKind?,
 ) {
     val items: List<ScreenPredictionCandidate> = Collections.unmodifiableList(ArrayList(items))
 

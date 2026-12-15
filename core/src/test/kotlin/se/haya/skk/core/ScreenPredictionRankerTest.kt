@@ -3,7 +3,6 @@ package se.haya.skk.core
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.zip.GZIPOutputStream
-import kotlin.math.ln1p
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -20,11 +19,11 @@ class ScreenPredictionRankerTest {
         val flower = ScreenPredictionContext().afterCommit("花")
         val context = asset.rank(ScreenPredictionQuery(flower))
         assertEquals(listOf("の", "を", "が", "は"), context.page(0, 4).map { it.surface })
-        assertEquals(ScreenPredictionZeroKind.CONTEXT, context.zeroEvidence?.kind)
-        assertEquals(3.8712010109078907, context.zeroEvidence!!.strength, 0.000001)
+        assertEquals(ScreenPredictionZeroKind.CONTEXT, context.zeroKind)
         val prefix = asset.rank(ScreenPredictionQuery(flower, "の"))
         assertEquals(listOf("の", "ので", "のに", "之"), prefix.page(0, 4).map { it.surface })
-        assertNull(prefix.zeroEvidence)
+        assertNull(prefix.zeroKind)
+        assertEquals(ScreenPredictionZeroKind.OPENING, asset.rank(ScreenPredictionQuery(ScreenPredictionContext())).zeroKind)
 
         val first = flower.afterCommit("。").afterCommit("」")
         val second = ScreenPredictionContext().afterCommit("私").afterCommit("？")
@@ -32,8 +31,7 @@ class ScreenPredictionRankerTest {
         val opening = asset.rank(ScreenPredictionQuery(first))
         assertEquals(opening.items, asset.rank(ScreenPredictionQuery(second)).items)
         assertEquals(listOf("「", "と", "が", "その"), opening.page(0, 4).map { it.surface })
-        assertEquals(ScreenPredictionZeroKind.SENTENCE_OPENING, opening.zeroEvidence?.kind)
-        assertEquals(8.495356496807062, opening.zeroEvidence!!.strength, 0.000001)
+        assertEquals(ScreenPredictionZeroKind.SENTENCE_OPENING, opening.zeroKind)
         assertEquals("、", asset.rank(ScreenPredictionQuery(flower.afterCommit("時"))).items.first().surface)
         assertTrue(asset.rank(ScreenPredictionQuery(first, "ところ")).items.any { it.surface == "ところで" })
     }
@@ -161,15 +159,18 @@ class ScreenPredictionRankerTest {
         val model = model(
             "L\tあ\t亜\tkanji\t100\t0",
             "L\tい\t位\tkanji\t4\t0",
+            "L\tう\t雨\tkanji\t100\t0",
+            "T\ta:𠮷\tあ\t亜\t15",
             "T\ta:𠮷\tい\t位\t3",
-            "T\ts:た𠮷\tい\t位\t7",
-            "T\ts:𠮷\tい\t位\t31",
+            "T\ta:𠮷\tう\t雨\t31",
+            "T\ts:た𠮷\tい\t位\t31",
+            "T\ts:𠮷\tい\t位\t7",
         )
         val context = ScreenPredictionContext().afterCommit("た").afterCommit("𠮷")
         assertEquals(listOf("a:𠮷", "s:𠮷", "s:た𠮷"), context.contextKeys())
         val result = model.rank(ScreenPredictionQuery(context))
-        assertEquals("位", result.items.first().surface)
-        assertEquals(ln1p(3.0), result.zeroEvidence!!.strength, 0.000001)
+        // 強い接尾辞だけを使うと中間になり、接尾辞を合算すると先頭になります。
+        assertEquals(listOf("雨", "位", "亜"), result.items.map { it.surface })
     }
 
     @Test

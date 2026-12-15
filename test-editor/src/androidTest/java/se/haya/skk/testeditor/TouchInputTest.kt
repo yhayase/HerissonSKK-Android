@@ -78,12 +78,23 @@ class TouchInputTest {
                 awaitText(editor, "花")
                 awaitNoComposition(editor)
                 // 続きの予測では、確定済みの「花」に「の」を追記します。
-                awaitNode("の", exact = true, actionable = true)
+                val previous = awaitNode("の", exact = true, actionable = true)
                 awaitVisibleCandidateGeometry(scenario, tenKey, initial)
                 tap("の")
                 awaitText(editor, "花の")
                 awaitNoComposition(editor)
-                // 確定後にさらに続きの候補が出る場合も、カーソルを動かして候補を閉じます。
+                // 確定前の候補が消え、注釈の長押しに対応する新しい候補項目が操作可能になるまで待ちます。
+                awaitCondition("「の」の確定後に候補一覧が更新され、「花の」に続く候補が操作可能になる") {
+                    if (previous.refresh()) return@awaitCondition false
+                    val rows = findVisibleImeId("candidate_status_container") ?: return@awaitCondition false
+                    accessibilityDescendants(rows).any { node ->
+                        node != previous && node.isLongClickable && node.refresh() && node.isVisibleToUser &&
+                            node.isEnabled && node.isClickable && !node.contentDescription.isNullOrEmpty() &&
+                            !Rect().also(node::getBoundsInScreen).isEmpty
+                    }
+                }
+                awaitVisibleCandidateGeometry(scenario, tenKey, initial)
+                // カーソルを動かして候補を閉じ、入力欄の表示領域が元に戻ることを確認します。
                 scenario.onActivity { editor.setSelection(0) }
                 awaitEmptyCandidateGeometry(scenario, tenKey, initial)
                 scenario.onActivity { editor.setSelection(editor.length()) }
