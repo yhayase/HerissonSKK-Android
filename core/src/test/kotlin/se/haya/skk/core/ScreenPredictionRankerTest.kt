@@ -128,7 +128,7 @@ class ScreenPredictionRankerTest {
     }
 
     @Test
-    fun historyGeneratesOnlyKatakanaPrefixAndExactAndRanksWithTheCurrentPair() {
+    fun historyGeneratesRetainedSinglesButNotPairOnlyOrTemplateTerms() {
         val model = model(
             "L\tあ\tあ\thira\t2\t0",
             "L\tあ\t亜\tkanji\t1000\t0",
@@ -141,17 +141,78 @@ class ScreenPredictionRankerTest {
             PredictionHistoryEntry("あと", "アト", lastUsedSequence = 3, katakana = true),
             PredictionHistoryEntry("あお", "アオ", previousWord = "名", count = 1000, lastUsedSequence = 4),
             PredictionHistoryEntry("あさ", "朝", count = 1000, lastUsedSequence = 4),
+            PredictionHistoryEntry("あがr", "上がる", count = 9999),
+            PredictionHistoryEntry("あどれす#", "住所#0", count = 9999),
+            PredictionHistoryEntry("あす", "(skk-current-date)", count = 9999),
         )
         val context = ScreenPredictionContext().afterCommit("名")
         val scored = model.rank(ScreenPredictionQuery(context, "あ"), history = history)
-        assertEquals(listOf("あ", "亜", "アト", "阿"), scored.items.map { it.surface })
+        assertEquals(listOf("朝", "あ", "アト", "亜", "阿"), scored.items.map { it.surface })
         val exact = model.rank(ScreenPredictionQuery(context, "あと"), history = history)
         assertEquals(listOf("アト"), exact.items.map { it.surface })
-        val opening = model.rank(ScreenPredictionQuery(context.afterCommit("。"), "あ"), history = history)
-        assertEquals("亜", opening.items.first().surface)
         val zero = model.rank(ScreenPredictionQuery(context), history = history)
-        assertEquals("あ", zero.items.first().surface)
         assertFalse(zero.items.any { it.surface == "アト" })
+        assertFalse(zero.items.any { it.surface == "アオ" })
+        assertTrue(zero.items.any { it.surface == "朝" })
+    }
+
+    @Test
+    fun interpolatesFrequencyAcrossAllRetainedTermsEvenOutsideThePrefix() {
+        val model = model(
+            "L\tあ\t亜\tkanji\t9\t0",
+            "L\tあ\t阿\tkanji\t1\t0",
+            "L\tい\t位\tkanji\t20\t0",
+        )
+        val query = ScreenPredictionQuery(ScreenPredictionContext(), "あ")
+        val history = listOf(
+            PredictionHistoryEntry("あ", "亜", count = 1, lastUsedSequence = 1),
+            PredictionHistoryEntry("あ", "阿", count = 2, lastUsedSequence = 1),
+        )
+        assertEquals(listOf("亜", "阿"), model.rank(query).items.map { it.surface })
+        // 語彙全体の事前分布では、同じ読みの候補より個人の使用回数が順位に強く効きます。
+        assertEquals(listOf("阿", "亜"), model.rank(query, history = history).items.map { it.surface })
+    }
+
+    @Test
+    fun learnsOpeningAnchorAndSuffixIndependentlyAndCanDisableContext() {
+        val model = model(
+            "L\tあ\t亜\tkanji\t8\t40",
+            "L\tあ\t阿\tkanji\t1\t1",
+            "T\ta:前の語\tあ\t亜\t32",
+            "T\ts:前の語\tあ\t亜\t32",
+        )
+        val previous = ScreenPredictionContext().afterCommit("前の語")
+        val opening = ScreenPredictionQuery(previous.afterCommit("。"))
+        val continuation = ScreenPredictionQuery(previous)
+        val openingHistory = PredictionHistoryEntry("あ", "阿", count = 99, opening = true)
+        val pairHistory = PredictionHistoryEntry("あ", "阿", previousWord = "前の語", count = 99)
+        val suffixHistory = PredictionHistoryEntry("あ", "阿", count = 99, suffix = "前の語")
+
+        assertEquals("亜", model.rank(opening, history = listOf(pairHistory, suffixHistory)).items.first().surface)
+        assertEquals("阿", model.rank(opening, history = listOf(openingHistory)).items.first().surface)
+        assertEquals("亜", model.rank(continuation, history = listOf(openingHistory, pairHistory)).items.first().surface)
+        assertEquals("亜", model.rank(continuation, history = listOf(openingHistory, suffixHistory)).items.first().surface)
+        assertEquals("阿", model.rank(continuation, history = listOf(pairHistory, suffixHistory)).items.first().surface)
+        val withoutContext = continuation.copy(options = continuation.options.copy(context = false))
+        assertEquals("亜", model.rank(withoutContext, history = listOf(pairHistory, suffixHistory)).items.first().surface)
+    }
+
+    @Test
+    fun vocabularyLearningAndKatakanaAreIndependent() {
+        val model = model("L\tあ\t亜\tkanji\t10\t0")
+        val query = ScreenPredictionQuery(ScreenPredictionContext(), "あ")
+        val history = listOf(
+            PredictionHistoryEntry("あさ", "朝", count = 1000),
+            PredictionHistoryEntry("あと", "アト", count = 1000, katakana = true),
+        )
+        val ordinary = skk("あ", "阿")
+        val sources = mapOf("あ" to listOf(ordinary))
+        fun surfaces(options: PredictionOptions) = model.rank(query.copy(options = options), sources, history)
+            .items.map { it.surface }.toSet()
+
+        assertEquals(setOf("阿", "朝"), surfaces(PredictionOptions(learning = true)))
+        assertEquals(setOf("阿", "アト"), surfaces(PredictionOptions(katakana = true)))
+        assertEquals(setOf("阿", "亜"), surfaces(PredictionOptions(vocabulary = true)))
     }
 
     @Test

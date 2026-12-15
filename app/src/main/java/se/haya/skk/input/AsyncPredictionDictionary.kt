@@ -10,10 +10,12 @@ import se.haya.skk.core.DictionaryCandidate
 import se.haya.skk.core.PredictionCandidate
 import se.haya.skk.core.PredictionCancellation
 import se.haya.skk.core.PredictionCancelledException
+import se.haya.skk.core.PredictionHistoryEntry
 import se.haya.skk.core.PredictionHistoryTarget
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchFailure
 import se.haya.skk.core.PredictionSearchResult
+import se.haya.skk.core.ScreenPredictionQuery
 import se.haya.skk.core.ScreenPredictionRanker
 import se.haya.skk.core.ScreenPredictionResult
 import se.haya.skk.core.ScreenPredictionZeroKind
@@ -50,6 +52,13 @@ internal class AsyncPredictionDictionary(
 ) : BasicSkkDictionary by delegate, Closeable {
     override fun predictionHistory(prefix: String, previousWord: String?, exact: Boolean) =
         if (predictionHistoryAllowed) delegate.predictionHistory(prefix, previousWord, exact) else emptyList()
+
+    override fun allPredictionHistory() =
+        if (predictionHistoryAllowed) delegate.allPredictionHistory() else emptyList()
+
+    override fun katakanaPredictionHistory(prefix: String, exact: Boolean) =
+        if (predictionHistoryAllowed) delegate.katakanaPredictionHistory(prefix, exact) else emptyList()
+
     private data class CacheKey(val dictionaryRevision: Long, val query: PredictionQuery)
     private data class Demand(val revision: AsyncPredictionRevision, val query: PredictionQuery) {
         val key = CacheKey(revision.dictionary, query)
@@ -197,8 +206,8 @@ internal class AsyncPredictionDictionary(
     private fun loadScreenPrediction(query: PredictionQuery): PredictionSearchResult {
         val screen = checkNotNull(query.screen)
         if (screen.typed.isEmpty()) {
-            val history = screen.context.previousWord?.let { predictionHistory("", it, exact = false) }.orEmpty()
-            val ranked = screenRanker.rank(screen, history = history)
+            if (!screen.options.continuation) return PredictionSearchResult.ConfirmedEmpty
+            val ranked = screenRanker.rank(screen, history = loadScreenHistory(screen, listOf("")))
             val kind = ranked.zeroKind
             val show = kind == ScreenPredictionZeroKind.CONTEXT || kind == ScreenPredictionZeroKind.SENTENCE_OPENING
             return if (show) ranked.asSearchResult() else PredictionSearchResult.ConfirmedEmpty
@@ -218,9 +227,30 @@ internal class AsyncPredictionDictionary(
                 is PredictionSearchResult.Indeterminate -> return result
             }
         }
-        val history = prefixes.flatMap { predictionHistory(it, screen.context.previousWord, exact = false) }
-            .distinct()
-        return screenRanker.rank(screen, skk, history).asSearchResult()
+        return screenRanker.rank(screen, skk, loadScreenHistory(screen, prefixes)).asSearchResult()
+    }
+
+    private fun loadScreenHistory(screen: ScreenPredictionQuery, prefixes: List<String>): List<PredictionHistoryEntry> {
+        if (!predictionHistoryAllowed || prefixes.isEmpty()) return emptyList()
+        if (screen.options.learning) {
+            allPredictionHistory()?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
+        } else if (!screen.options.katakana || screen.typed.isEmpty()) return emptyList()
+
+        val previousWord = screen.context.previousWord.takeIf { screen.options.context }
+        val entries = LinkedHashSet<PredictionHistoryEntry>()
+        for (prefix in prefixes) {
+            PredictionCancellation.check()
+            val rows = if (screen.options.learning) {
+                if (prefix.isEmpty() && previousWord == null) continue
+                predictionHistory(prefix, previousWord, exact = false)
+            } else katakanaPredictionHistory(prefix, exact = false)
+            for (entry in rows) {
+                PredictionCancellation.check()
+                entries.add(entry)
+                if (entries.size == PredictionHistoryEntry.MAX_ENTRIES) return entries.toList()
+            }
+        }
+        return entries.toList()
     }
 
     private fun ScreenPredictionResult.asSearchResult(): PredictionSearchResult {

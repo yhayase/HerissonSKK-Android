@@ -9,8 +9,10 @@ import se.haya.skk.core.BasicSkkDictionary
 import se.haya.skk.core.DictionaryCandidate
 import se.haya.skk.core.DictionaryQuery
 import se.haya.skk.core.PredictionCandidate
+import se.haya.skk.core.PredictionHistoryEntry
 import se.haya.skk.core.PredictionHistoryTarget
 import se.haya.skk.core.PredictionCancellation
+import se.haya.skk.core.PredictionOptions
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchFailure
 import se.haya.skk.core.PredictionSearchResult
@@ -137,6 +139,49 @@ class AsyncPredictionDictionaryTest {
                     searched.map { it.workLimit to it.totalResultCharsLimit })
                 dictionary.close()
             }
+        }
+    }
+
+    @Test fun `画面予測は許可された履歴だけをバックグラウンドで読み込む`() {
+        data class Case(val options: PredictionOptions, val allowed: Boolean, val read: String?, val surface: String?)
+        val learning = PredictionOptions(learning = true)
+        val replay = PredictionOptions(katakana = true)
+        for ((options, allowed, expectedRead, expectedSurface) in listOf(
+            Case(learning, true, "全体", "朝"),
+            Case(replay, true, "カタカナ", "アト"),
+            Case(learning.copy(katakana = true), false, null, null),
+            Case(PredictionOptions.TRADITIONAL, true, null, null),
+        )) {
+            val background = QueueExecutor()
+            val reads = mutableListOf<String>()
+            val delegate = object : BasicSkkDictionary {
+                override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+                override fun predict(query: PredictionQuery) = PredictionSearchResult.ConfirmedEmpty
+
+                override fun allPredictionHistory(): List<PredictionHistoryEntry> {
+                    reads += "全体"
+                    checkNotNull(PredictionCancellation.current)
+                    return listOf(PredictionHistoryEntry("あさ", "朝"))
+                }
+
+                override fun katakanaPredictionHistory(prefix: String, exact: Boolean): List<PredictionHistoryEntry> {
+                    reads += "カタカナ"
+                    checkNotNull(PredictionCancellation.current)
+                    assertEquals("あ", prefix)
+                    return listOf(PredictionHistoryEntry("あと", "アト", katakana = true))
+                }
+            }
+            val dictionary = AsyncPredictionDictionary(delegate, background, QueueExecutor(),
+                { AsyncPredictionRevision(1, 1, 1) }, predictionHistoryAllowed = allowed) { _, _ -> }
+            val query = PredictionQuery("あ", screen = ScreenPredictionQuery(ScreenPredictionContext(), "あ", options = options))
+
+            assertPending(dictionary.predict(query))
+            assertTrue(reads.isEmpty())
+            background.runNext()
+            assertEquals(listOfNotNull(expectedRead), reads)
+            val result = dictionary.predict(query)
+            if (expectedSurface == null) assertEquals(PredictionSearchResult.ConfirmedEmpty, result)
+            else assertEquals(expectedSurface, (result as PredictionSearchResult.Ready).items.single().committedText)
         }
     }
 
