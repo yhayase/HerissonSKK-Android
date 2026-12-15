@@ -101,6 +101,9 @@ fun interface BasicSkkDictionary {
 
     fun predictionHistory(prefix: String, previousWord: String? = null, exact: Boolean = false): List<PredictionHistoryEntry> =
         emptyList()
+    fun katakanaPredictionHistory(prefix: String, exact: Boolean = false): List<PredictionHistoryEntry> =
+        predictionHistory(prefix, exact = exact).filter { it.katakana }
+    fun allPredictionHistory(): List<PredictionHistoryEntry>? = null
 
     /** 公開済みのメモリー内スナップショットから、前方一致する見出し語を返します。 */
     fun complete(query: CompletionQuery): List<String> = emptyList()

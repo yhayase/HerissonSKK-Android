@@ -191,8 +191,13 @@ class CompleteDictionaryBackupCodec(
                 )
             }
             "history" -> {
-                if ((version ?: 0) < 6) fail(recordNumber, CompleteDictionaryBackupError.UNKNOWN_RECORD_TYPE)
-                fields.requireExactly(recordNumber, "type", "reading", "surface", "previousWord", "count", "lastUsedSequence", "katakana")
+                val historyVersion = version ?: 0
+                if (historyVersion < 6) fail(recordNumber, CompleteDictionaryBackupError.UNKNOWN_RECORD_TYPE)
+                val hasContext = historyVersion >= 7
+                if (hasContext) fields.requireExactly(recordNumber, "type", "reading", "surface", "previousWord",
+                    "count", "lastUsedSequence", "katakana", "suffix", "opening")
+                else fields.requireExactly(recordNumber, "type", "reading", "surface", "previousWord",
+                    "count", "lastUsedSequence", "katakana")
                 BackupRecord.History(PredictionHistoryEntry(
                     fields.string("reading", recordNumber),
                     fields.string("surface", recordNumber),
@@ -200,6 +205,8 @@ class CompleteDictionaryBackupCodec(
                     fields.int("count", recordNumber),
                     fields.long("lastUsedSequence", recordNumber),
                     fields.boolean("katakana", recordNumber),
+                    if (hasContext) fields.nullableString("suffix", recordNumber) else null,
+                    if (hasContext) fields.boolean("opening", recordNumber) else false,
                 ))
             }
             "end" -> {
@@ -256,6 +263,10 @@ class CompleteDictionaryBackupCodec(
                 field("type", "history"); field("reading", reading); field("surface", surface)
                 nullableField("previousWord", previousWord); number("count", count)
                 number("lastUsedSequence", lastUsedSequence); bool("katakana", katakana)
+                if ((version ?: 0) >= 7) {
+                    nullableField("suffix", suffix)
+                    bool("opening", opening)
+                }
             }
             is BackupRecord.End -> {
                 field("type", "end"); number("sourceCount", record.sourceCount); number("candidateCount", record.candidateCount)
@@ -450,9 +461,12 @@ private class RecordValidator(private val limits: CompleteDictionaryBackupLimits
     private fun acceptHistory(entry: PredictionHistoryEntry) {
         if ((formatVersion ?: 0) < 6) order()
         moveTo(Section.HISTORY)
-        if (historyCount >= PredictionHistoryEntry.MAX_ENTRIES) limit()
-        if (!entry.isValid() || entry.lastUsedSequence == 0L) invalid()
-        val identity = listOf(entry.reading, entry.surface, entry.previousWord)
+        val maxHistoryCount = if (formatVersion == 6) 4_096 else PredictionHistoryEntry.MAX_ENTRIES
+        if (historyCount >= maxHistoryCount) limit()
+        if (!entry.isValid() || entry.lastUsedSequence == 0L ||
+            (formatVersion == 6 && (entry.suffix != null || entry.opening))
+        ) invalid()
+        val identity = listOf(entry.reading, entry.surface, entry.previousWord, entry.suffix, if (entry.opening) "1" else "0")
         if (identity.any { (it?.length ?: 0) > limits.maxStringChars }) limit()
         previousHistory?.let {
             val comparison = compareNullableTuple(identity, it)

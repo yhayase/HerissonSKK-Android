@@ -232,6 +232,18 @@ class DictionaryManager(
         else current.sqlite?.predictionHistory(prefix, previousWord, exact).orEmpty()
     }
 
+    override fun allPredictionHistory(): List<PredictionHistoryEntry> = readForCaller {
+        val current = published
+        if (current.inputWritesBlocked) emptyList()
+        else current.sqlite?.allPredictionHistory().orEmpty()
+    }
+
+    override fun katakanaPredictionHistory(prefix: String, exact: Boolean): List<PredictionHistoryEntry> = readForCaller {
+        val current = published
+        if (current.inputWritesBlocked) emptyList()
+        else current.sqlite?.katakanaPredictionHistory(prefix, exact).orEmpty()
+    }
+
     @Synchronized
     fun recordPredictionHistory(
         reading: String,
@@ -240,6 +252,8 @@ class DictionaryManager(
         katakana: Boolean,
         originAllowsSaving: Boolean,
         inputContext: DictionaryInputWriteContext,
+        suffix: String? = null,
+        opening: Boolean = false,
         callback: (PersonalWriteResult) -> Unit,
     ) {
         check(!closed) { "辞書管理器は閉じています" }
@@ -251,7 +265,7 @@ class DictionaryManager(
         }
         serialExecutor.execute {
             val saved = runCatching {
-                repository.recordPredictionHistory(reading, surface, previousWord, katakana) {
+                repository.recordPredictionHistory(reading, surface, previousWord, katakana, suffix, opening) {
                     requireInputWrite(inputContext)
                     personalDataPolicy.accepts(permit)
                 }

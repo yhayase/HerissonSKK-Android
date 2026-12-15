@@ -32,13 +32,16 @@ internal class SQLiteSkkDictionary(
     private val metadata: DictionaryMetadata,
     private val fallbackSystems: List<SkkDictionarySource>,
 ) : BasicSkkDictionary {
-    private data class HistoryQuery(val prefix: String, val previousWord: String?, val exact: Boolean)
+    private data class HistoryQuery(
+        val prefix: String, val previousWord: String?, val exact: Boolean, val katakanaOnly: Boolean = false,
+    )
     private data class Key(
         val reading: String? = null,
         val completion: CompletionQuery? = null,
         val prediction: PredictionQuery? = null,
         val usage: PredictionHistoryTarget? = null,
         val history: HistoryQuery? = null,
+        val allHistory: Boolean = false,
     )
     private data class ScopedKey(val owner: Any, val key: Key)
     private data class UsageValue(val sequence: Long?)
@@ -107,6 +110,23 @@ internal class SQLiteSkkDictionary(
         } as List<PredictionHistoryEntry>
     }
 
+    @Suppress("UNCHECKED_CAST")
+    override fun allPredictionHistory(): List<PredictionHistoryEntry> = get(Key(allHistory = true)) {
+        val result = repository.allPredictionHistory(metadata.revision)
+        Cached(result, result.size, result.sumOf {
+            it.reading.length.toLong() + it.surface.length + (it.previousWord?.length ?: 0) + (it.suffix?.length ?: 0)
+        })
+    } as List<PredictionHistoryEntry>
+
+    @Suppress("UNCHECKED_CAST")
+    override fun katakanaPredictionHistory(prefix: String, exact: Boolean): List<PredictionHistoryEntry> {
+        val key = Key(history = HistoryQuery(prefix, null, exact, katakanaOnly = true))
+        return get(key) {
+            val result = repository.katakanaPredictionHistory(prefix, exact, metadata.revision)
+            Cached(result, result.size, prefix.length.toLong() + result.sumOf { it.reading.length.toLong() + it.surface.length })
+        } as List<PredictionHistoryEntry>
+    }
+
     private fun get(key: Key, read: () -> Cached): Any {
         PredictionCancellation.check()
         if (keyChars(key) > DictionaryCacheStats.MAX_RETAINED_CHARS) {
@@ -156,6 +176,7 @@ internal class SQLiteSkkDictionary(
         key.completion != null -> key.completion.prefix.length.toLong()
         key.prediction != null -> key.prediction.prefix.length.toLong()
         key.history != null -> key.history.prefix.length.toLong() + (key.history.previousWord?.length ?: 0)
+        key.allHistory -> 0
         else -> key.usage!!.let { (it.readingKey.length + it.templateText.length + it.committedText.length).toLong() }
     }
 

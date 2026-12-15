@@ -62,7 +62,9 @@ class PredictionHistoryTest {
         drain()
         val input = manager.captureInputWriteContext()
         val results = mutableListOf<PersonalWriteResult>()
-        fun save(allowed: Boolean) = manager.recordPredictionHistory("かな", "カナ", null, true, allowed, input) {
+        fun save(allowed: Boolean) = manager.recordPredictionHistory(
+            "かな", "カナ", null, true, allowed, input, suffix = "直前", opening = true,
+        ) {
             results.add(it)
         }
         save(false)
@@ -77,22 +79,75 @@ class PredictionHistoryTest {
         drain()
         assertEquals(PersonalWriteResult.Applied, results[2])
         assertEquals(PersonalWriteResult.Failed(PersonalWriteFailure.CONFLICT), results.last())
-        assertTrue(manager.readBlocking { manager.predictionHistory("か") }.isEmpty())
+        assertTrue(manager.readBlocking { manager.allPredictionHistory() }.isEmpty())
     }
 
-    @Test fun `完全バックアップは履歴を置換し旧版では空にする`() {
-        repository.recordPredictionHistory("かな", "カナ", "前", true) { true }
+    @Test fun `単語と直前語と NFC の末尾と文頭は独立し一度の確定で同じ使用順を記録する`() {
+        manager.loadAsync()
+        drain()
+        val input = manager.captureInputWriteContext()
+        manager.recordPredictionHistory("かな", "カナ", null, true, true, input, opening = true) {
+            assertEquals(PersonalWriteResult.Applied, it)
+        }
+        manager.recordPredictionHistory("かな", "カナ", "前", false, true, input, suffix = "😀か\u3099") {
+            assertEquals(PersonalWriteResult.Applied, it)
+        }
+        drain()
+        assertThrows(DeferredDictionaryReadException::class.java) { manager.allPredictionHistory() }
+        val single = PredictionHistoryEntry("かな", "カナ", count = 2, lastUsedSequence = 2, katakana = true)
+        val contextual = single.copy(count = 1, katakana = false)
+        val pair = contextual.copy(previousWord = "前")
+        assertEquals(listOf(
+            single, contextual.copy(suffix = "が"), contextual.copy(suffix = "😀が"), pair,
+            contextual.copy(opening = true, lastUsedSequence = 1),
+        ), manager.readBlocking { manager.allPredictionHistory() })
+        assertEquals(listOf(single, pair), manager.readBlocking { manager.predictionHistory("か", "前") })
+        assertEquals(listOf(single), manager.readBlocking { manager.katakanaPredictionHistory("か", exact = false) })
+        assertTrue(manager.readBlocking { manager.katakanaPredictionHistory("か", exact = true) }.isEmpty())
+    }
+
+    @Test fun `同じ確定の集計は書き込みの途中で失敗するとすべて取り消す`() {
+        var fail = false
+        val failpoint = DictionaryWriteFailpoint { point ->
+            if (fail && point == DictionaryWritePoint.AFTER_ROWS_CHANGED) error("書き込み失敗")
+        }
+        SQLiteDictionaryRepository(context, name, failpoint).use { repo ->
+            repo.recordPredictionHistory("かな", "カナ", null, true, opening = true) { true }
+            val revision = repo.dictionaryRevision()
+            val original = repo.allPredictionHistory(revision)
+            fail = true
+            assertThrows(IllegalStateException::class.java) {
+                repo.recordPredictionHistory("かな", "カナ", "前", false, suffix = "直前") { true }
+            }
+            assertEquals(original, repo.allPredictionHistory(revision))
+        }
+    }
+
+    @Test fun `完全バックアップ版7は全種類の履歴を復元し版6は単語と直前語を復元する`() {
+        repository.recordPredictionHistory("かな", "カナ", null, true, opening = true) { true }
+        repository.recordPredictionHistory("かな", "カナ", "前", true, suffix = "甲😀乙") { true }
         val output = ByteArrayOutputStream()
-        assertEquals(2, repository.writeCompleteBackup(output, emptyList(), "test").historyCount)
+        fun history() = repository.allPredictionHistory(repository.dictionaryRevision())
+        val original = history()
+        assertEquals(6, repository.writeCompleteBackup(output, emptyList(), "test").historyCount)
         repository.clearPredictionHistory()
         fun restore(bytes: ByteArray) = ValidatedDictionaryBackup.prepare(context, bytes.inputStream()).use {
             repository.restoreComplete(it, repository.dictionaryRevision())
         }
         restore(output.toByteArray())
-        fun history() = repository.predictionHistory("か", "前", false, repository.dictionaryRevision())
+        assertEquals(original, history())
+        val legacyV6 = """
+            {"type":"header","format":"$COMPLETE_DICTIONARY_BACKUP_FORMAT","version":6,"producerVersion":"旧版"}
+            {"type":"source","id":"personal","name":"個人","kind":"personal","generation":0,"enabled":true,"order":0,"originUrl":null}
+            {"type":"sourceVersion","sourceId":"personal","lastGeneration":0}
+            {"type":"history","reading":"かな","surface":"カナ","previousWord":null,"count":11,"lastUsedSequence":43,"katakana":true}
+            {"type":"history","reading":"かな","surface":"カナ","previousWord":"前","count":4,"lastUsedSequence":39,"katakana":false}
+            {"type":"end","sourceCount":1,"candidateCount":0,"suppressionCount":0,"sourceVersionCount":1,"usageCount":0,"historyCount":2}
+        """.trimIndent() + "\n"
+        restore(legacyV6.encodeToByteArray())
         assertEquals(listOf(
-            PredictionHistoryEntry("かな", "カナ", lastUsedSequence = 1, katakana = true),
-            PredictionHistoryEntry("かな", "カナ", "前", lastUsedSequence = 1),
+            PredictionHistoryEntry("かな", "カナ", count = 11, lastUsedSequence = 43, katakana = true),
+            PredictionHistoryEntry("かな", "カナ", "前", count = 4, lastUsedSequence = 39),
         ), history())
         val old = ByteArrayOutputStream()
         CompleteDictionaryBackupCodec().write(sequenceOf(
@@ -165,6 +220,36 @@ class PredictionHistoryTest {
         SQLiteDictionaryRepository(context, name).use {
             assertTrue("仮名" in it.exportPersonal().decodeToString())
             assertTrue(it.predictionHistory("か", null, false, it.dictionaryRevision()).isEmpty())
+        }
+    }
+
+    @Test fun `版8からの移行は単語と組の回数と使用順と q の記録をそのまま保持する`() {
+        repository.replacePersonal(SkkDictionaryCodec.parseText("かな /仮名/"))
+        repository.close()
+        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use {
+            it.execSQL("DROP TABLE prediction_history")
+            it.execSQL("""
+                CREATE TABLE prediction_history (
+                    reading TEXT NOT NULL, surface TEXT NOT NULL, previous_word TEXT NOT NULL,
+                    uses INTEGER NOT NULL, sequence INTEGER NOT NULL, katakana INTEGER NOT NULL,
+                    PRIMARY KEY(reading,surface,previous_word)
+                )
+            """.trimIndent())
+            it.execSQL("CREATE INDEX history_recency ON prediction_history(sequence DESC)")
+            it.execSQL("INSERT INTO prediction_history VALUES ('かな','カナ','',11,43,1), ('かな','カナ','前',4,43,0)")
+            it.version = 8
+        }
+        SQLiteDictionaryRepository(context, name).use {
+            val single = PredictionHistoryEntry("かな", "カナ", count = 11, lastUsedSequence = 43, katakana = true)
+            val pair = PredictionHistoryEntry("かな", "カナ", "前", count = 4, lastUsedSequence = 43)
+            assertTrue("仮名" in it.exportPersonal().decodeToString())
+            assertEquals(listOf(single, pair), it.allPredictionHistory(it.dictionaryRevision()))
+            it.recordPredictionHistory("かな", "カナ", "前", false, suffix = "前") { true }
+            assertEquals(listOf(
+                single.copy(count = 12, lastUsedSequence = 44),
+                PredictionHistoryEntry("かな", "カナ", suffix = "前", lastUsedSequence = 44),
+                pair.copy(count = 5, lastUsedSequence = 44),
+            ), it.allPredictionHistory(it.dictionaryRevision()))
         }
     }
 }

@@ -345,6 +345,9 @@ class SQLiteDictionaryRepository internal constructor(
                         "$COLUMN_ENTRY_KEY=? AND $COLUMN_TEMPLATE_TEXT=? AND $COLUMN_OKURI=? AND $COLUMN_DATE_EXPRESSION=?",
                         arrayOf(entryKey, templateText, okuriCondition ?: NO_OKURI, if (dateExpression) "1" else "0"),
                     )
+                    if (!dateExpression && okuriCondition == null) {
+                        database.delete("prediction_history", "reading=? AND surface=?", arrayOf(entryKey, templateText))
+                    }
                 }
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
             val published = publishNextGeneration(database, personal)
@@ -772,12 +775,13 @@ class SQLiteDictionaryRepository internal constructor(
 
     @Synchronized
     internal fun recordPredictionHistory(
-        reading: String, surface: String, previousWord: String?, katakana: Boolean, mayWrite: () -> Boolean,
+        reading: String, surface: String, previousWord: String?, katakana: Boolean,
+        suffix: String? = null, opening: Boolean = false, mayWrite: () -> Boolean,
     ) {
         val database = helper.writableDatabase
         database.inTransaction {
             if (!mayWrite()) throw PersonalDataPolicyRejectedException()
-            database.recordHistory(reading, surface, previousWord, katakana)
+            database.recordHistory(reading, surface, previousWord, katakana, suffix, opening)
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
         }
     }
@@ -798,6 +802,24 @@ class SQLiteDictionaryRepository internal constructor(
         return database.inReadTransaction {
             checkReadRevision(database, expectedRevision)
             database.readHistory(prefix, previousWord, exact)
+        }
+    }
+
+    @Synchronized
+    internal fun allPredictionHistory(expectedRevision: Long): List<PredictionHistoryEntry> {
+        val database = helper.readableDatabase
+        return database.inReadTransaction {
+            checkReadRevision(database, expectedRevision)
+            database.readAllHistory(UNSUPPRESSED_HISTORY)
+        }
+    }
+
+    @Synchronized
+    internal fun katakanaPredictionHistory(prefix: String, exact: Boolean, expectedRevision: Long): List<PredictionHistoryEntry> {
+        val database = helper.readableDatabase
+        return database.inReadTransaction {
+            checkReadRevision(database, expectedRevision)
+            database.readKatakanaHistory(prefix, exact, UNSUPPRESSED_HISTORY)
         }
     }
 
@@ -923,7 +945,7 @@ class SQLiteDictionaryRepository internal constructor(
                     }
                 }
                 var historyCount = 0
-                database.rawQuery("SELECT * FROM prediction_history ORDER BY reading,surface,previous_word", null).use { cursor ->
+                database.rawQuery("SELECT * FROM prediction_history ORDER BY reading,surface,previous_word,suffix,opening", null).use { cursor ->
                     while (cursor.moveToNext()) {
                         yield(BackupRecord.History(cursor.historyEntry()))
                         historyCount++
@@ -1486,7 +1508,7 @@ class SQLiteDictionaryRepository internal constructor(
         }
 
         override fun onUpgrade(database: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            require(oldVersion in 1..7 && newVersion == 8)
+            require(oldVersion in 1..8 && newVersion == 9)
             if (oldVersion == 1) {
                 createVersion2Tables(database)
                 database.execSQL("INSERT INTO $TABLE_SOURCE_VERSIONS SELECT $COLUMN_ID, $COLUMN_GENERATION FROM $TABLE_SOURCES")
@@ -1496,7 +1518,7 @@ class SQLiteDictionaryRepository internal constructor(
             if (oldVersion < 5) createVersion5Tables(database)
             if (oldVersion < 6) migrateVersion6(database)
             if (oldVersion < 7) migrateVersion7(database)
-            database.createPredictionHistory()
+            if (oldVersion < 8) database.createPredictionHistory() else database.migratePredictionHistoryFromV8()
         }
 
         private fun migrateVersion7(database: SQLiteDatabase) {
@@ -1604,7 +1626,7 @@ class SQLiteDictionaryRepository internal constructor(
         const val PERSONAL_SOURCE_ID = "personal"
         private const val PERSONAL_SOURCE_NAME = "個人辞書"
         private const val DEFAULT_DATABASE_NAME = "skk-dictionaries.db"
-        private const val DATABASE_VERSION = 8
+        private const val DATABASE_VERSION = 9
         private const val MISSING_GENERATION = -1L
         private const val KIND_PERSONAL = 0
         private const val KIND_SYSTEM = 1
@@ -1637,6 +1659,13 @@ class SQLiteDictionaryRepository internal constructor(
         private const val COLUMN_LAST_USED_SEQUENCE = "last_used_sequence"
         private const val COLUMN_USAGE_SEQUENCE = "usage_sequence"
         private const val NO_OKURI = ""
+        private const val UNSUPPRESSED_HISTORY = """
+            NOT EXISTS (
+                SELECT 1 FROM $TABLE_SUPPRESSIONS x
+                WHERE x.$COLUMN_ENTRY_KEY=h.reading AND x.$COLUMN_TEXT=h.surface
+                    AND x.$COLUMN_DATE_EXPRESSION=0 AND x.$COLUMN_OKURI=''
+            )
+        """
         private val SOURCE_COLUMNS = arrayOf(
             COLUMN_ID, COLUMN_NAME, COLUMN_KIND, COLUMN_GENERATION, COLUMN_ENABLED, COLUMN_ORDER, COLUMN_ORIGIN_URL,
         )

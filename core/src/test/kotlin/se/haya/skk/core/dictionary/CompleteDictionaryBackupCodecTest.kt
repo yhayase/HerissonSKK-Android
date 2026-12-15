@@ -33,6 +33,42 @@ class CompleteDictionaryBackupCodecTest {
         assertThrows(CompleteDictionaryBackupException::class.java) { write(valid, 5) }
     }
 
+    @Test fun `版7の予測履歴は不正な末尾と集計種別の重複と同一行の重複を拒否する`() {
+        val records = listOf(
+            BackupRecord.Header(COMPLETE_DICTIONARY_BACKUP_FORMAT, 7, "test"),
+            BackupRecord.Source("personal", "個人", BackupSourceKind.PERSONAL, 0, true, 0),
+            BackupRecord.SourceVersion("personal", 0),
+            BackupRecord.History(PredictionHistoryEntry("かな", "カナ", suffix = "甲😀乙", lastUsedSequence = 1)),
+            BackupRecord.End(1, 0, 0, 1, historyCount = 1),
+        )
+        val output = ByteArrayOutputStream()
+        codec.write(records.asSequence(), output)
+        val valid = output.toString(Charsets.UTF_8.name())
+        for (invalid in listOf(
+            valid.replace("甲😀乙", ""),
+            valid.replace("甲😀乙", "甲😀乙丙"),
+            valid.replace("甲😀乙", "か\u3099"),
+            valid.replace("甲😀乙", "甲 乙"),
+            valid.replace("\"opening\":false", "\"opening\":true"),
+            valid.replace("\"previousWord\":null", "\"previousWord\":\"前\""),
+            valid.replace("\"katakana\":false", "\"katakana\":true"),
+        )) {
+            assertEquals(CompleteDictionaryBackupError.INVALID_VALUE,
+                assertThrows(CompleteDictionaryBackupException::class.java) {
+                    codec.validate(invalid.byteInputStream()) {}
+                }.error)
+        }
+        val historyLine = valid.lineSequence().first { "\"type\":\"history\"" in it }
+        val duplicate = valid.replace(historyLine, "$historyLine\n$historyLine")
+        assertEquals(CompleteDictionaryBackupError.DUPLICATE_IDENTITY,
+            assertThrows(CompleteDictionaryBackupException::class.java) { codec.validate(duplicate.byteInputStream()) {} }.error)
+        assertEquals(CompleteDictionaryBackupError.INVALID_VALUE,
+            assertThrows(CompleteDictionaryBackupException::class.java) {
+                codec.write((listOf(BackupRecord.Header(COMPLETE_DICTIONARY_BACKUP_FORMAT, 6, "test")) + records.drop(1))
+                    .asSequence(), ByteArrayOutputStream())
+            }.error)
+    }
+
     @Test
     fun `全レコードを特殊文字と null を保って往復する`() {
         val records = listOf(
