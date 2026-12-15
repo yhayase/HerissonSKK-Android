@@ -14,9 +14,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import se.haya.skk.core.DictionaryQuery
+import se.haya.skk.core.PredictionOptions
 import se.haya.skk.core.dictionary.SkkDictionaryCodec
 import se.haya.skk.dictionary.DictionaryManager
 import se.haya.skk.dictionary.SQLiteDictionaryRepository
+import se.haya.skk.settings.PredictionProfile
+import se.haya.skk.settings.PredictionSettingsStore
 import java.util.concurrent.Executor
 
 @RunWith(RobolectricTestRunner::class)
@@ -52,6 +55,52 @@ class InitialDictionaryInstallerTest {
     @After fun cleanup() {
         SetupActivity.installerFactoryForTest = null
         manager.close()
+    }
+
+    @Test fun `初心者のおすすめは画面だけ拡張され初期設定の完了まで反映されない`() {
+        val controller = Robolectric.buildActivity(SetupActivity::class.java).setup()
+        val activity = controller.get()
+        val fragment = activity.supportFragmentManager.findFragmentById(R.id.settings_content) as SetupFragment
+        val experience = requireNotNull(fragment.findPreference<ListPreference>("setup_skk_experience"))
+        val touch = requireNotNull(fragment.findPreference<ListPreference>("setup_touch_profile"))
+        val physical = requireNotNull(fragment.findPreference<ListPreference>("setup_physical_profile"))
+        assertTrue(experience.callChangeListener(SetupSkkExperience.BEGINNER.name))
+        assertEquals(PredictionProfile.EXTENDED.name, touch.value)
+        assertEquals(PredictionProfile.TRADITIONAL.name, physical.value)
+        assertEquals(PredictionOptions.TRADITIONAL, PredictionSettingsStore.read(activity, physical = false))
+
+        work.removeFirst().run()
+        activity.completeSetup()
+        assertTrue(activity.isFinishing)
+        assertEquals(PredictionOptions.EXTENDED, PredictionSettingsStore.read(activity, physical = false))
+        assertEquals(PredictionOptions.TRADITIONAL, PredictionSettingsStore.read(activity, physical = true))
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun `経験者のおすすめは両方とも従来のSKKで変更すると再作成と初期設定の再表示でも保持される`() {
+        val first = Robolectric.buildActivity(SetupActivity::class.java).setup()
+        val fragment = first.get().supportFragmentManager.findFragmentById(R.id.settings_content) as SetupFragment
+        val experience = requireNotNull(fragment.findPreference<ListPreference>("setup_skk_experience"))
+        val touch = requireNotNull(fragment.findPreference<ListPreference>("setup_touch_profile"))
+        val physical = requireNotNull(fragment.findPreference<ListPreference>("setup_physical_profile"))
+        assertTrue(experience.callChangeListener(SetupSkkExperience.EXPERIENCED.name))
+        assertEquals(PredictionProfile.TRADITIONAL.name, touch.value)
+        assertEquals(PredictionProfile.TRADITIONAL.name, physical.value)
+        assertTrue(physical.callChangeListener(PredictionProfile.EXTENDED.name))
+        val saved = android.os.Bundle()
+        first.pause().saveInstanceState(saved).stop().destroy()
+
+        val restored = Robolectric.buildActivity(SetupActivity::class.java).setup(saved)
+        restored.get().finishSetup()
+        restored.pause().stop().destroy()
+        val reopened = Robolectric.buildActivity(SetupActivity::class.java).setup()
+        val activity = reopened.get()
+        val reopenedFragment = activity.supportFragmentManager.findFragmentById(R.id.settings_content) as SetupFragment
+        assertNull(reopenedFragment.findPreference<ListPreference>("setup_skk_experience"))
+        activity.finishSetup()
+        assertEquals(PredictionOptions.TRADITIONAL, PredictionSettingsStore.read(activity, physical = false))
+        assertEquals(PredictionOptions.EXTENDED, PredictionSettingsStore.read(activity, physical = true))
+        reopened.pause().stop().destroy()
     }
 
     @Test fun `S辞書は初回に自動準備し同じ進行中要求を重ねない`() {
