@@ -8,6 +8,35 @@ import org.junit.Test
 class KeyBindingsTest {
     private fun engine() = BasicSkkEngine(BasicSkkDictionary { List(8) { DictionaryCandidate("候補$it") } })
 
+    @Test fun `未消化ローマ字の物理予測で補完キーを使い確定と取消の割当は維持する`() {
+        val dictionary = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+
+            override fun predict(query: PredictionQuery): PredictionSearchResult {
+                if ("か" !in query.prefixes) return PredictionSearchResult.ConfirmedEmpty
+                val candidate = PredictionCandidate(DictionaryCandidate("型"), "型",
+                    PredictionHistoryTarget("かた", "型", null, "型"), replaceLength = 0)
+                return PredictionSearchResult.Ready(listOf(candidate), hasMore = false)
+            }
+        }
+        val engine = BasicSkkEngine(dictionary)
+        val map = KeyBindings()
+        val tab = KeyGesture(special = SpecialKey.TAB)
+        val context = ScreenPredictionContext()
+        engine.dispatch(BasicSkkAction.Text("k"))
+        assertNull(map.resolve(tab, engine.state, engine.currentView))
+        engine.configureScreenPrediction(context, ScreenPredictionQuery(context, direct = true), physical = true)
+        val view = engine.dispatch(BasicSkkAction.RefreshPrediction).view
+        assertEquals("k", engine.state.pendingRomaji)
+        assertEquals(PredictionPhase.DIRECT, view.prediction?.phase)
+        assertEquals(BasicSkkAction.CompleteForward, map.resolve(tab, engine.state, view))
+        assertEquals(BasicSkkAction.CompleteBackward, map.resolve(tab.copy(shift = true), engine.state, view))
+        assertEquals(BasicSkkAction.Enter, map.resolve(KeyGesture(special = SpecialKey.ENTER), engine.state, view))
+        assertEquals(BasicSkkAction.Cancel, map.resolve(KeyGesture("g", ctrl = true), engine.state, view))
+        assertNull(map.resolve(tab, engine.state.copy(registrationDepth = 1), view))
+        assertNull(map.resolve(tab, engine.state, view.copy(prediction = view.prediction!!.copy(physical = false))))
+    }
+
     @Test fun `物理予測の表示中だけ補完の割当を通常状態の操作より先に使う`() {
         val engine = engine()
         val slash = KeyGesture("/")

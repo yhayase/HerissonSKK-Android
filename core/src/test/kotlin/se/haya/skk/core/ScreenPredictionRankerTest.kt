@@ -12,8 +12,109 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import se.haya.skk.core.dictionary.CandidateSelection
 import se.haya.skk.core.dictionary.SelectedCandidateOrigin
+import se.haya.skk.core.romaji.AzikRules
+import se.haya.skk.core.romaji.RomanRuleSet
+import se.haya.skk.core.romaji.RomajiRule
 
 class ScreenPredictionRankerTest {
+    @Test fun `直接入力の未消化ローマ字は確定済みのかなで絞り込む`() {
+        val model = model(
+            "L\tあかい\t赤い\tkanji\t1\t0",
+            "L\tあきる\t飽きる\tkanji\t1\t0",
+            "L\tあさ\t朝\tkanji\t100\t100",
+            "L\tあっけ\t呆気\tkanji\t1\t0",
+            "L\tあっち\tあっち\thira\t100\t100",
+            "L\tかき\t柿\tkanji\t100\t100",
+        )
+        val dictionary = QueryRecorder(model)
+        val engine = BasicSkkEngine(dictionary, RegistrationPolicy()).also {
+            it.dispatch(BasicSkkAction.SetTouchPrediction(true))
+        }
+        assertEquals("あ", engine.dispatch(BasicSkkAction.Text("a")).commit)
+        val context = ScreenPredictionContext(sentenceOpening = true).afterDirectKana("あ")
+        engine.dispatch(BasicSkkAction.Text("k"))
+        engine.configureScreenPrediction(context, ScreenPredictionQuery(context, direct = true))
+        val prediction = engine.dispatch(BasicSkkAction.RefreshPrediction).view.prediction!!
+        assertEquals(PredictionPhase.DIRECT, prediction.phase)
+        assertEquals(setOf("赤い", "飽きる", "呆気"), prediction.items.map { it.committedText }.toSet())
+        assertTrue(prediction.items.all { it.replaceLength == 1 })
+        assertTrue(dictionary.queries.single().prefixes.all { it.startsWith("あ") })
+        assertNull(dictionary.lastZeroKind)
+
+        engine.dispatch(BasicSkkAction.Text("k")).also { assertEquals("っ", it.commit) }
+        val doubled = context.afterDirectKana("っ")
+        engine.configureScreenPrediction(doubled, ScreenPredictionQuery(doubled, direct = true))
+        val next = engine.dispatch(BasicSkkAction.RefreshPrediction).view.prediction!!
+        assertEquals("呆気", next.items.single().committedText)
+        assertEquals(2, next.items.single().replaceLength)
+        assertEquals("呆気", engine.dispatch(BasicSkkAction.CommitPrediction(expectedView = next)).commit)
+        assertEquals("", engine.state.pendingRomaji)
+        assertEquals("あ", engine.dispatch(BasicSkkAction.Text("a")).commit)
+    }
+
+    @Test fun `語頭の未消化ローマ字は規則集合に応じて置換長ゼロで予測する`() {
+        val model = model(
+            "L\tきょう\t今日\tkanji\t1\t0",
+            "L\tなつ\t夏\tkanji\t1\t0",
+            "L\tん\tん\thira\t1\t0",
+        )
+        val custom = RomanRuleSet.compile(listOf(RomajiRule("qa", "な")))
+        val cases = listOf(
+            Triple(RomanRuleSet.standard, "ky", setOf("今日")),
+            Triple(RomanRuleSet.standard, "n", setOf("夏", "ん")),
+            Triple(AzikRules.ruleSet, "kg", setOf("今日")),
+            Triple(custom, "q", setOf("夏")),
+        )
+        for ((rules, pending, expected) in cases) {
+            val dictionary = QueryRecorder(model)
+            val engine = BasicSkkEngine(dictionary, RegistrationPolicy(), romanRuleSet = rules).also {
+                it.dispatch(BasicSkkAction.SetTouchPrediction(true))
+            }
+            val context = ScreenPredictionContext(sentenceOpening = true)
+            engine.configureScreenPrediction(context, ScreenPredictionQuery(context, direct = true))
+            assertNull(engine.dispatch(BasicSkkAction.RefreshPrediction).view.prediction)
+            assertTrue(dictionary.queries.isEmpty())
+            val prediction = engine.dispatch(BasicSkkAction.Text(pending, interpretCommands = false)).view.prediction!!
+            assertEquals(pending, engine.state.pendingRomaji)
+            assertEquals(expected, prediction.items.map { it.committedText }.toSet())
+            assertTrue(prediction.items.all { it.replaceLength == 0 })
+            assertNull(dictionary.lastZeroKind)
+        }
+    }
+
+    @Test fun `未消化ローマ字の検索上限では長い接尾辞を優先し濁点ごと置換する`() {
+        val context = ScreenPredictionContext().afterDirectKana("あいうえｶﾞ")
+        val outputs = ('あ'..'そ').map(Char::toString)
+        val query = ScreenPredictionQuery(context, "k", direct = true, alternativePrefixes = outputs)
+        val views = query.views()
+        assertEquals(PredictionQuery.MAX_PREFIXES, views.size)
+        assertEquals(outputs.map { "あいうえが" + it }, views.take(outputs.size).map { it.prefix })
+        assertTrue(views.take(outputs.size).all { it.replaceLength == 6 })
+        assertTrue(views.last().replaceLength < 6)
+        assertTrue(views.all { it.replaceLength >= 2 })
+        assertTrue(views.zipWithNext().all { (left, right) -> left.replaceLength >= right.replaceLength })
+    }
+
+    private class QueryRecorder(private val model: ScreenPredictionRanker) : BasicSkkDictionary {
+        val queries = mutableListOf<ScreenPredictionQuery>()
+        var lastZeroKind: ScreenPredictionZeroKind? = null
+            private set
+
+        override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+
+        override fun predict(query: PredictionQuery): PredictionSearchResult {
+            val screen = checkNotNull(query.screen)
+            queries += screen
+            val ranked = model.rank(screen)
+            lastZeroKind = ranked.zeroKind
+            if (ranked.items.isEmpty()) return PredictionSearchResult.ConfirmedEmpty
+            return PredictionSearchResult.Ready(ranked.items.map {
+                PredictionCandidate(DictionaryCandidate(it.surface), it.surface,
+                    PredictionHistoryTarget(it.reading, it.surface, null, it.surface), replaceLength = it.replaceLength)
+            }, ranked.hasMore)
+        }
+    }
+
     @Test
     fun shippedAssetMatchesLabForContextAndSentenceBoundary() {
         val flower = ScreenPredictionContext().afterCommit("花")

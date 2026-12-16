@@ -124,7 +124,10 @@ private fun String.normalizedSuffix(): String? =
     Normalizer.normalize(this, Normalizer.Form.NFC)
         .tailCodePoints(CONTEXT_SUFFIXES).takeIf(PredictionHistoryEntry::validSuffix)
 
-/** 文脈は typed を反映する直前の状態です。変換中は表示済みの読み全体を typed に渡します。 */
+/**
+ * 文脈は typed を反映する直前の状態です。変換中は表示済みの読み全体を typed に渡します。
+ * 直接入力の alternativePrefixes は、文脈にまだ含まれない未消化ローマ字をかなへ展開した結果です。
+ */
 data class ScreenPredictionQuery(
     val context: ScreenPredictionContext,
     val typed: String = "",
@@ -147,12 +150,29 @@ data class ScreenPredictionQuery(
         if (!direct) return (alternativePrefixes + typed).distinct().map {
             View(it, typed.length, context.contextKeys())
         }
-        val tail = context.directPrefix(typed)
+        val pending = alternativePrefixes.isNotEmpty()
+        val tail = context.directPrefix(if (pending) "" else typed)
         // 半角の濁点・半濁点は直前のかなと同じ接尾辞に含めます。
         val suffixes = (1..minOf(DIRECT_SUFFIXES * 2, tail.codePointCount(0, tail.length)))
             .map(tail::tailCodePoints)
             .filterNot { it.first() in VOICING_MARKS }
             .take(DIRECT_SUFFIXES)
+        if (pending) {
+            // 仮のかなは検索だけに使い、入力先では確定済みのかなだけを置換します。
+            val outputs = alternativePrefixes.filter(PredictionHistoryEntry::validWord)
+            return (listOf(tail) + suffixes.asReversed()).distinct()
+                .filterNot { it.isNotEmpty() && it.first() in VOICING_MARKS }
+                .asSequence()
+                .flatMap { suffix ->
+                    val keys = context.contextKeys(suffix.length)
+                    outputs.asSequence().map {
+                        View((suffix + it).screenReading(), suffix.length, keys, suffix)
+                    }
+                }
+                .distinctBy(View::prefix)
+                .take(PredictionQuery.MAX_PREFIXES)
+                .toList()
+        }
         return (listOf(tail, typed) + suffixes)
             .filter { it.length >= typed.length && it.first() !in VOICING_MARKS }
             .distinct()

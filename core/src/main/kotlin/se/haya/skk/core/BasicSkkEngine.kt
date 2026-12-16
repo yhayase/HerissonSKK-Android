@@ -508,8 +508,11 @@ class BasicSkkEngine(
     }
 
     private fun refreshPrediction() {
+        val pending = romanizer.pending
         val idle = idlePredictionQuery?.takeIf {
-            phase == InputPhase.IDLE && registrations.isEmpty() && romanizer.pending.isEmpty()
+            val pendingRequest = it.direct && it.typed.isEmpty()
+            phase == InputPhase.IDLE && registrations.isEmpty() &&
+                pendingRequest == pending.isNotEmpty()
         }
         if ((!touchPredictionEnabled && !physicalPrediction) ||
             physicalPrediction && (registrations.isNotEmpty() || phase == InputPhase.ABBREV || completionCycle != null) ||
@@ -522,7 +525,27 @@ class BasicSkkEngine(
             return
         }
         val abbrev = phase == InputPhase.ABBREV
-        val prefixes = if (idle != null) idle.prefixes
+        val pendingDirect = idle != null && pending.isNotEmpty()
+        val idleScreen = if (pendingDirect) {
+            when (val expansion = romanRuleSet.possibleDirectOutputs(pending, PredictionQuery.MAX_PREFIXES)) {
+                is RomanPredictionExpansion.Complete -> {
+                    if (expansion.outputs.isEmpty()) {
+                        clearPredictionDemand()
+                        return
+                    }
+                    checkNotNull(idle).copy(
+                        typed = pending, alternativePrefixes = expansion.outputs, options = predictionOptions,
+                    )
+                }
+                RomanPredictionExpansion.Indeterminate -> {
+                    clearPredictionDemand()
+                    prediction = PredictionView(failure = PredictionSearchFailure.WORK_LIMIT,
+                        phase = PredictionPhase.DIRECT, physical = physicalPrediction)
+                    return
+                }
+            }
+        } else idle?.copy(options = predictionOptions)
+        val prefixes = if (idleScreen != null) idleScreen.prefixes
         else if (abbrev || romanizer.pending.isEmpty()) listOf(buffer.text) else {
             when (val expansion = romanRuleSet.possibleOutputs(
                 romanizer.pending, PredictionQuery.MAX_PREFIXES,
@@ -548,7 +571,7 @@ class BasicSkkEngine(
                 }
             }
         }
-        if (prefixes.isEmpty() && idle?.typed != "") {
+        if (prefixes.isEmpty() && idleScreen?.typed != "") {
             clearPredictionDemand()
             return
         }
@@ -560,7 +583,7 @@ class BasicSkkEngine(
             commonReading = idle?.direct == true || touchReading,
             alternativePrefixes = prefixes.drop(1),
             limit = PREDICTION_BATCH_SIZE,
-            screen = idle?.copy(options = predictionOptions) ?: screenContext?.takeIf { !abbrev }?.let {
+            screen = idleScreen ?: screenContext?.takeIf { !abbrev }?.let {
                 ScreenPredictionQuery(it, buffer.text + romanizer.pending,
                     alternativePrefixes = prefixes.takeIf { romanizer.pending.isNotEmpty() }.orEmpty(),
                     options = predictionOptions)
@@ -2033,6 +2056,7 @@ class BasicSkkEngine(
             mode = readingStartMode
         } else {
             idlePredictionQuery = null
+            if (current.replacesDirectInput) romanizer.reset()
         }
         return Outcome(true, item.committedText, effects = effects,
             predictionCommit = predictionCommit(query, item.candidate, item.committedText, item.historyTarget))
