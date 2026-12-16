@@ -142,6 +142,45 @@ class AsyncPredictionDictionaryTest {
         }
     }
 
+    @Test fun `未消化ローマ字の展開先を非同期で読み込み確定済みの接尾辞だけを置換する`() {
+        val background = QueueExecutor()
+        val callbacks = QueueExecutor()
+        val reads = linkedMapOf<String, PredictionQuery>()
+        val delegate = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun predict(query: PredictionQuery): PredictionSearchResult {
+                if (query.prefix !in reads) throw DeferredDictionaryReadException { reads[query.prefix] = query }
+                return if (query.prefix == "あく") ready("あくまで") else PredictionSearchResult.ConfirmedEmpty
+            }
+        }
+        var notifications = 0
+        val dictionary = AsyncPredictionDictionary(delegate, background, callbacks,
+            { AsyncPredictionRevision(1, 1, 1) }) { _, _ -> notifications++ }
+        val screen = ScreenPredictionQuery(
+            ScreenPredictionContext().afterDirectKana("かきくけあ"),
+            "k",
+            direct = true,
+            alternativePrefixes = listOf("か", "き", "く", "け", "こ", "っか", "っき", "っく", "っけ", "っこ"),
+            options = PredictionOptions.TRADITIONAL,
+        )
+        val query = PredictionQuery(screen.prefixes.first(), alternativePrefixes = screen.prefixes.drop(1),
+            limit = 16, screen = screen, commonReading = true)
+
+        assertPending(dictionary.predict(query))
+        background.runAll()
+        callbacks.runAll()
+
+        val candidate = (dictionary.predict(query) as PredictionSearchResult.Ready).items.single()
+        assertEquals("あくまで", candidate.committedText)
+        assertEquals(1, candidate.replaceLength)
+        assertEquals(50, reads.size)
+        assertEquals(screen.prefixes, reads.keys.toList())
+        assertTrue(reads.values.all { it.workLimit > 0 && it.totalResultCharsLimit > 0 })
+        assertTrue(reads.values.sumOf { it.workLimit } <= query.workLimit)
+        assertTrue(reads.values.sumOf { it.totalResultCharsLimit } <= query.totalResultCharsLimit)
+        assertEquals(1, notifications)
+    }
+
     @Test fun `画面予測は許可された履歴だけをバックグラウンドで読み込む`() {
         data class Case(val options: PredictionOptions, val allowed: Boolean, val read: String?, val surface: String?)
         val learning = PredictionOptions(learning = true)

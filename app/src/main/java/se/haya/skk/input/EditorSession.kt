@@ -105,7 +105,11 @@ class EditorSession(
         if (view.prediction?.physical == true) clearScreenPrediction(refresh = false)
     }
     private data class CommittedSuffix(val text: String, val end: Int, val connectionEpoch: Long)
-    private data class DirectKana(val suffix: CommittedSuffix, val beforeLast: ScreenPredictionContext)
+    private data class DirectKana(
+        val suffix: CommittedSuffix,
+        val beforeLast: ScreenPredictionContext,
+        val query: ScreenPredictionQuery,
+    )
     private var directKana: DirectKana? = null
     private var continuationAnchor: CommittedSuffix? = null
     private val predictionDictionary = AsyncPredictionDictionary(
@@ -663,7 +667,7 @@ class EditorSession(
             publishEditState()
             if (owned != null && owned.suffix.connectionEpoch == connectionEpoch) {
                 showDirectPrediction(owned.suffix.text.dropLast(1), owned.beforeLast, replacement,
-                    offer = canOfferDirectPrediction())
+                    offer = directPredictionEnabled())
             }
         }
         refreshConfigurationCheckpoint()
@@ -929,7 +933,10 @@ class EditorSession(
                         }
                     }
                     BasicSkkAction.Cancel -> if (selected != null || prediction.phase != PredictionPhase.READING) {
-                        clearScreenPrediction(refresh = false)
+                        val pending = idlePendingRomaji() != null
+                        val anchor = continuationAnchor
+                        clearScreenPrediction(refresh = false, invalidateContext = !pending)
+                        if (pending) continuationAnchor = anchor
                         return true
                     }
                     BasicSkkAction.Enter, BasicSkkAction.Kana -> if (selected != null) {
@@ -993,6 +1000,9 @@ class EditorSession(
             if (prediction.replacesDirectInput) item?.replaceLength ?: return true else null
         } else null
         val actionStartsAt = if (composingStart >= 0) composingStart else selectionStart.takeIf { it == selectionEnd }
+        val pendingBefore = idlePendingRomaji()
+        val previousContinuation = continuationAnchor
+        val backspace = action == BasicSkkAction.Backspace || action == BasicSkkAction.Edit(EditCommand.BACKSPACE)
         val kanaInput = action is BasicSkkAction.TouchText || action is BasicSkkAction.Text &&
             engine.state.mode in setOf(se.haya.skk.core.InputMode.HIRAGANA,
                 se.haya.skk.core.InputMode.KATAKANA, se.haya.skk.core.InputMode.HALFWIDTH)
@@ -1012,7 +1022,7 @@ class EditorSession(
         val result = engine.dispatch(action)
         val handled = applyResult(result,
             afterAcknowledgment?.takeIf { result.commit == null || action is BasicSkkAction.Text },
-            replacementLength, tappedPhase)
+            replacementLength, tappedPhase, pendingBefore)
         if (managesPrediction && active && !failed && handled && !predictionPageAction && !deleteCommittedCandidate) {
             val explicitSelection = selectedPrediction || fromCandidateRow ||
                 !predictionFromTouch && result.predictionCommit?.katakana == false
@@ -1021,6 +1031,13 @@ class EditorSession(
                     ?.substring(result.implicitCandidatePrefixLength)?.let(::isPredictionPunctuation) == true
             val continuation = explicitSelection || punctuation || result.predictionCommit?.katakana == true
             updateScreenPrediction(result, kanaInput, actionStartsAt, replacementLength ?: 0, continuation, punctuation)
+            if (directPredictionEnabled() && idlePendingRomaji() != null && hasEditorComposition &&
+                composingStart >= 0 && (kanaInput || backspace)) {
+                if (result.commit == null) continuationAnchor = previousContinuation
+                updateIdlePrediction(ScreenPredictionQuery(screenContext, direct = true))
+            } else if (directPredictionEnabled() && pendingBefore != null && backspace) {
+                restorePredictionAfterPending(previousContinuation)
+            }
         } else if (managesPrediction && !result.handled && view.prediction !== result.view.prediction) {
             view = view.copy(prediction = result.view.prediction)
         }
@@ -1127,6 +1144,50 @@ class EditorSession(
         val suffix = tail.suffix
         if (length !in 1..suffix.text.length || !verifiedCommittedSuffix(suffix) || directKana !== tail) return null
         return suffix.end - length
+    }
+
+    private fun idlePendingRomaji(): String? = engine.state.run {
+        pendingRomaji.takeIf { phase == InputPhase.IDLE && registrationDepth == 0 && it.isNotEmpty() }
+    }
+
+    private fun pendingReplacementStart(length: Int, pending: String): Int? {
+        val start = composingStart
+        val end = composingEnd
+        val epoch = connectionEpoch
+        val tail = directKana
+        val continuation = continuationAnchor
+        val suffix = tail?.suffix ?: continuation
+        if (!hasEditorComposition || externalPending || start < 0 || end != selectionStart || end != selectionEnd ||
+            end - start != pending.length || lastEditorText != pending || lastEditorMarkerLength != 0 ||
+            length !in 0..(tail?.suffix?.text?.length ?: 0) ||
+            suffix != null && (suffix.end != start || suffix.connectionEpoch != epoch)) return null
+        val prefix = suffix?.text.orEmpty()
+        val snapshot = runCatching {
+            readEditorSnapshot(maxChars = prefix.length + pending.length, styled = true)
+        }.getOrNull() ?: return null
+        val localStart = start - snapshot.startOffset
+        val localEnd = end - snapshot.startOffset
+        // 候補の置換長は確定済みかなだけを数え、未確定ローマ字の範囲は別に照合します。
+        if (epoch != connectionEpoch || start != composingStart || end != composingEnd ||
+            end != selectionStart || end != selectionEnd || pending != lastEditorText ||
+            tail !== directKana || continuation !== continuationAnchor ||
+            snapshot.selectionStart != localEnd || snapshot.selectionEnd != localEnd ||
+            !snapshotMatchesText(snapshot, start - prefix.length, prefix + pending) ||
+            !composingSpansWithin(snapshot.text, allowed = localStart..localEnd)) return null
+        return start - length
+    }
+
+    private fun restorePredictionAfterPending(previousContinuation: CommittedSuffix?) {
+        val tail = directKana
+        if (tail != null && verifiedCommittedSuffix(tail.suffix) && directKana === tail) {
+            updateIdlePrediction(tail.query)
+        } else if (previousContinuation != null && activePredictionOptions.continuation &&
+            verifiedCommittedSuffix(previousContinuation)) {
+            continuationAnchor = previousContinuation
+            updateIdlePrediction(ScreenPredictionQuery(screenContext))
+        } else if (tail != null || previousContinuation != null) {
+            clearScreenPrediction()
+        }
     }
 
     private fun verifiedCommittedSuffix(suffix: CommittedSuffix): Boolean {
@@ -1278,7 +1339,8 @@ class EditorSession(
         }
         val previous = directKana?.suffix?.takeIf { it.end == start + implicitLength && it.connectionEpoch == connectionEpoch }
         if (directKana != null && previous == null) screenContext = ScreenPredictionContext()
-        showDirectPrediction(previous?.text.orEmpty(), screenContext, text, offer = canOfferDirectPrediction())
+        showDirectPrediction(previous?.text.orEmpty(), screenContext, text,
+            offer = directPredictionEnabled() && !hasComposition && composingStart < 0)
     }
 
     private fun matchesPredictionCommit(snapshot: ExtractedText, start: Int, text: String): Boolean =
@@ -1306,16 +1368,16 @@ class EditorSession(
         it in 'ぁ'..'ゖ' || it == 'ー' || it in 'ｦ'..'ﾟ' || it in "\u3099\u309A"
     }
 
-    private fun canOfferDirectPrediction(): Boolean =
-        activePredictionOptions.direct && (!predictionFromTouch || touchCandidatePresentation) &&
-            !hasComposition && composingStart < 0
+    private fun directPredictionEnabled(): Boolean =
+        activePredictionOptions.direct && (!predictionFromTouch || touchCandidatePresentation)
 
     private fun showDirectPrediction(previous: String, context: ScreenPredictionContext, text: String, offer: Boolean) {
         val tail = (previous + text).takeLast(PredictionHistoryEntry.MAX_WORD_CHARS)
         val historyEligible = activePredictionOptions.learning
-        directKana = DirectKana(CommittedSuffix(tail, selectionEnd, connectionEpoch),
-            context.afterDirectKana(text.dropLast(1), historyEligible))
         val query = ScreenPredictionQuery(context, text, direct = true)
+        val end = if (hasEditorComposition) composingStart else selectionEnd
+        directKana = DirectKana(CommittedSuffix(tail, end, connectionEpoch),
+            context.afterDirectKana(text.dropLast(1), historyEligible), query)
         screenContext = context.afterDirectKana(text, historyEligible)
         if (offer) updateIdlePrediction(query)
     }
@@ -1457,7 +1519,8 @@ class EditorSession(
     }
 
     private fun applyResult(result: BasicSkkResult, afterAcknowledgment: ((() -> Unit) -> Unit)? = null,
-        directReplacementLength: Int? = null, tappedPhase: PredictionPhase? = null): Boolean {
+        directReplacementLength: Int? = null, tappedPhase: PredictionPhase? = null,
+        pendingBefore: String? = null): Boolean {
         if (!result.handled) return false
         val registrationTap = tappedPhase == PredictionPhase.READING && view.registration != null &&
             result.view.registration != null && result.commit == null
@@ -1485,9 +1548,14 @@ class EditorSession(
                 }
             }
             if (directReplacementLength != null) {
-                val start = directReplacementStart(directReplacementLength)
+                val start = if (pendingBefore == null) directReplacementStart(directReplacementLength)
+                    else pendingReplacementStart(directReplacementLength, pendingBefore)
                 if (start == null || !runCatching { connection.setComposingRegion(start, selectionStart) }.getOrDefault(false)) {
-                    clearScreenPrediction()
+                    if (pendingBefore == null) clearScreenPrediction()
+                    else {
+                        updateSelectionFrom(runCatching { readEditorSnapshot() }.getOrNull())
+                        preserveTextInternal(invalidateQueuedInput = true, removeMarker = false)
+                    }
                     return false
                 }
                 composingStart = start

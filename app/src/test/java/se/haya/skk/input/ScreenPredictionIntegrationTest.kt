@@ -418,6 +418,174 @@ class ScreenPredictionIntegrationTest {
         assertEquals("試験候補", f.history.single().first.surface)
     }
 
+    @Test fun `語頭の未確定ローマ字から同梱辞書の候補を選ぶと一度だけ確定する`() {
+        val f = Fixture(builtIn = true)
+        f.session.handleTouchText("ky")
+        f.drain()
+        assertEquals("ky", f.text)
+        assertEquals(InputPhase.IDLE, f.session.engine.state.phase)
+        assertEquals(PredictionPhase.DIRECT, f.session.view.prediction?.phase)
+        assertTrue(f.learned.isEmpty())
+        assertTrue(f.history.isEmpty())
+        val item = f.tap("京都")
+        assertEquals(0, item.expectedCandidate?.replaceLength)
+        val commits = f.connection.commits
+        val composingWrites = f.connection.composingWrites
+        assertTrue(f.session.handleTouch(item))
+        assertEquals("京都", f.text)
+        assertEquals(commits + 1, f.connection.commits)
+        assertEquals(composingWrites, f.connection.composingWrites)
+        assertEquals(-1, BaseInputConnection.getComposingSpanStart(f.connection.editable))
+        assertEquals("", f.session.engine.state.pendingRomaji)
+        assertEquals("きょうと", f.learned.single().query.readingKey)
+        assertEquals("京都", f.history.single().first.surface)
+        assertEquals(listOf(true), f.openings)
+    }
+
+    @Test fun `あkの候補は確定済みのあを置換長に数え元の本文と未確定ローマ字を区別する`() {
+        for (keys in listOf(listOf("ak"), listOf("a", "k"))) {
+            val f = Fixture(initial = "元", extraTerms = mapOf("あか" to "赤"))
+            keys.forEach(f.session::handleTouchText)
+            f.drain()
+            assertEquals("元あk", f.text)
+            assertEquals(2, BaseInputConnection.getComposingSpanStart(f.connection.editable))
+            val item = f.tap("赤")
+            assertEquals(1, item.expectedCandidate?.replaceLength)
+            assertTrue(f.session.handleTouch(item))
+            assertEquals("元赤", f.text)
+            assertEquals(listOf(null), f.suffixes)
+            assertEquals(0, f.connection.deletions)
+        }
+    }
+
+    @Test fun `物理キーで子音を重ねて確定した促音も直接予測の読みにつなげる`() {
+        for (select in listOf(false, true)) {
+            val f = Fixture(extraTerms = mapOf("あっか" to "悪化"), physicalOptions = PredictionOptions.EXTENDED)
+            listOf("a", "k", "k").forEach { f.session.handle(BasicSkkAction.Text(it)) }
+            f.drain()
+            assertEquals("あっk", f.text)
+            val item = f.tap("悪化")
+            assertEquals(2, item.expectedCandidate?.replaceLength)
+            if (select) {
+                assertTrue(f.session.handle(item))
+                assertEquals("悪化", f.text)
+                assertEquals("あっか", f.learned.single().query.readingKey)
+            } else {
+                assertTrue(f.session.handle(BasicSkkAction.Text("a")))
+                assertEquals("あっか", f.text)
+                assertTrue(f.learned.isEmpty())
+                assertTrue(f.history.isEmpty())
+            }
+        }
+    }
+
+    @Test fun `未確定ローマ字を消すと直接予測や接続予測に戻り入力を続けても暗黙に候補を選ばない`() {
+        val f = Fixture(extraTerms = mapOf("あか" to "赤", "はな" to "花"))
+        assertTrue(f.session.handleTouchText("a"))
+        f.drain()
+        val direct = f.session.view.prediction?.items
+        assertTrue(direct.orEmpty().any { it.committedText == "赤" })
+        f.session.handleTouchText("ky")
+        f.drain()
+        f.session.handleTouchBackspace()
+        assertEquals("あk", f.text)
+        f.session.handleTouchBackspace()
+        f.drain()
+        assertEquals("あ", f.text)
+        assertEquals(direct, f.session.view.prediction?.items)
+        f.session.handleTouchText("k")
+        f.drain()
+        val stale = f.tap("赤")
+        f.session.handleTouchText("a")
+        f.session.handleTouch(stale)
+        assertEquals("あか", f.text)
+        assertTrue(f.history.isEmpty())
+        assertTrue(f.learned.isEmpty())
+
+        val zero = Fixture(extraTerms = mapOf("はな" to "花"))
+        zero.selectFlower()
+        zero.drain()
+        val before = checkNotNull(zero.session.view.prediction)
+        assertEquals(PredictionPhase.CONTINUATION, before.phase)
+        zero.session.handleTouchText("k")
+        zero.drain()
+        assertEquals(PredictionPhase.DIRECT, zero.session.view.prediction?.phase)
+        zero.session.handleTouchBackspace()
+        zero.drain()
+        assertEquals("花", zero.text)
+        assertEquals(PredictionPhase.CONTINUATION, zero.session.view.prediction?.phase)
+        assertEquals(before.items, zero.session.view.prediction?.items)
+        assertEquals(1, zero.history.size)
+        zero.session.handleTouchText("k")
+        zero.drain()
+        val afterZero = zero.tap("試験候補")
+        assertEquals(0, afterZero.expectedCandidate?.replaceLength)
+        assertTrue(zero.session.handleTouch(afterZero))
+        assertEquals("花試験候補", zero.text)
+        assertEquals("花", zero.history.last().second)
+    }
+
+    @Test fun `物理Tabで未確定ローマ字の候補を選択しEnterや次の文字で確定できる`() {
+        for (confirm in listOf(BasicSkkAction.Enter, BasicSkkAction.Kana, BasicSkkAction.Text("a"))) {
+            val f = Fixture(extraTerms = mapOf("あか" to "赤"), physicalOptions = PredictionOptions.EXTENDED)
+            f.session.handle(BasicSkkAction.Text("ak"))
+            f.drain()
+            assertEquals(PredictionPhase.DIRECT, f.session.view.prediction?.phase)
+            assertTrue(f.session.view.prediction?.physical == true)
+            assertNull(f.session.physicalPredictionSelectedIndex)
+            f.session.handle(BasicSkkAction.CompleteForward)
+            assertEquals(0, f.session.physicalPredictionSelectedIndex)
+            f.session.handle(BasicSkkAction.Cancel)
+            assertEquals("あk", f.text)
+            assertNull(f.session.view.prediction)
+            f.session.handle(BasicSkkAction.Backspace)
+            f.session.handle(BasicSkkAction.Text("k"))
+            f.drain()
+            f.session.handle(BasicSkkAction.CompleteForward)
+            if (confirm == BasicSkkAction.Enter) f.session.handleHardwareEnter() else f.session.handle(confirm)
+            assertEquals(if (confirm is BasicSkkAction.Text) "赤あ" else "赤", f.text)
+            assertEquals("赤", f.history.single().first.surface)
+        }
+    }
+
+    @Test fun `未確定ローマ字の候補は確定部分や合成文字や選択位置が変わると置換しない`() {
+        for (change in listOf<(Connection) -> Unit>(
+            { it.editable.replace(0, 1, "い") },
+            { it.editable.replace(1, 2, "x") },
+            { Selection.setSelection(it.editable, 0) },
+            { it.refuseRegion = true },
+        )) {
+            val f = Fixture(extraTerms = mapOf("あか" to "赤"))
+            f.session.handleTouchText("ak")
+            f.drain()
+            val item = f.tap("赤")
+            change(f.connection)
+            val before = f.text
+            val cursor = Selection.getSelectionStart(f.connection.editable)
+            val commits = f.connection.commits
+            assertFalse(f.session.handleTouch(item))
+            assertEquals(before, f.text)
+            assertEquals(cursor, Selection.getSelectionStart(f.connection.editable))
+            assertEquals(commits, f.connection.commits)
+            assertTrue(f.learned.isEmpty())
+            assertTrue(f.history.isEmpty())
+        }
+    }
+
+    @Test fun `保護欄や直接予測を切った入力では未確定ローマ字の候補を検索しない`() {
+        for (f in listOf(Fixture(protected = true),
+            Fixture(touchOptions = PredictionOptions.TRADITIONAL),
+            Fixture(touchOptions = PredictionOptions.EXTENDED.copy(direct = false)))) {
+            f.session.handleTouchText("k")
+            f.drain()
+            assertEquals("k", f.text)
+            assertNull(f.session.view.prediction)
+            assertTrue(f.searched.isEmpty())
+            assertTrue(f.history.isEmpty())
+            assertTrue(f.learned.isEmpty())
+        }
+    }
+
     @Test fun `古い予測と入力先の位置や文字が変わった予測を受け付けない`() {
         val f = Fixture(initial = "元")
         f.touch("か")
