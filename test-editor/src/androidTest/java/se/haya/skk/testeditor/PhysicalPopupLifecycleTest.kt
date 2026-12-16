@@ -73,6 +73,29 @@ class PhysicalPopupLifecycleTest {
         }
     }
 
+    @Test fun hardwareTabAndEnterCommitPredictionForPendingDirectRomaji() {
+        withExtendedPredictionThroughSettings(instrumentation, physical = true) {
+            ActivityScenario.launch(StableEditorActivity::class.java).use { scenario ->
+                lateinit var editor: EditText
+                scenario.onActivity { editor = it.editor }
+                awaitStablePhysicalEditor(editor, UI_TIMEOUT_MS)
+                awaitEditorText(editor, "ky", UI_TIMEOUT_MS) { type("ky") }
+                waitUntil("未消化の「ky」から予測候補「今日」が表示される") { imeContains("今日") }
+
+                val selection = By.pkg("se.haya.skk").selected(true).desc(Pattern.compile(".+", Pattern.DOTALL))
+                physicalKey(KeyEvent.KEYCODE_TAB)
+                val description = device.awaitUiStep(UI_TIMEOUT_MS, "Tab", "選んだ予測候補の本文",
+                    observe = { device.findObject(selection)?.contentDescription }) { !it.isNullOrBlank() }
+                val selected = checkNotNull(description).substringBefore("、注釈: ")
+                expectEditorState(editor, UI_TIMEOUT_MS, "Enter", "候補「$selected」を確定し、未確定範囲が消える",
+                    action = { physicalKey(KeyEvent.KEYCODE_ENTER) }) {
+                    editor.text.toString() == selected && BaseInputConnection.getComposingSpanStart(editor.text) == -1
+                }
+                awaitEditorText(editor, selected + "あ", UI_TIMEOUT_MS) { type("a") }
+            }
+        }
+    }
+
     @Test fun backHidesPhysicalPopupUntilNextKeyWithoutLeavingEditor() {
         withPhysicalRegistration { scenario, editor ->
             assertTrue("戻る操作を配送できません", device.pressBack())

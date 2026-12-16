@@ -104,6 +104,62 @@ class TouchInputTest {
         }
     }
 
+    @Test fun pendingDirectRomajiPredictionsReplaceOnlyTheirInput() = withExtendedPredictionThroughSettings(instrumentation) {
+        val intent = android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
+            .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
+        withCandidateEditor(intent, false) { _, editor ->
+            touchRomaji("ak")
+            awaitText(editor, "あk")
+            tapKeyboard("⌫")
+            awaitText(editor, "あ")
+            awaitNoComposition(editor)
+            val beforeK = firstTouchableCandidate()
+            tapKeyboard("k")
+            awaitText(editor, "あk")
+            tapAcrossPredictionPages("あくまで", beforeK)
+            awaitText(editor, "あくまで")
+            awaitNoComposition(editor)
+
+            touchRomaji("Hana")
+            awaitText(editor, "あくまではな")
+            tap("花")
+            awaitText(editor, "あくまで花")
+            awaitNoComposition(editor)
+            val beforeN = firstTouchableCandidate()
+            tapKeyboard("n")
+            awaitText(editor, "あくまで花n")
+            tapAcrossPredictionPages("の", beforeN)
+            awaitText(editor, "あくまで花の")
+            awaitNoComposition(editor)
+        }
+    }
+
+    private fun firstTouchableCandidate(): AccessibilityNodeInfo? = findVisibleImeId("candidate_status_container")
+        ?.let { rows -> accessibilityDescendants(rows).firstOrNull { it.isVisibleToUser && it.isLongClickable && it.isClickable } }
+
+    private fun tapAcrossPredictionPages(label: String, previous: AccessibilityNodeInfo?) {
+        var old = previous
+        val seenPages = linkedSetOf<String>()
+        while (true) {
+            var first: AccessibilityNodeInfo? = null
+            awaitCondition("候補「$label」を探すため候補ページが更新される") {
+                first = firstTouchableCandidate()
+                first != null && old?.refresh() != true
+            }
+            val candidate = checkNotNull(first)
+            if (findNode(label, exact = true, visibleOnly = true, actionable = true) != null) {
+                tap(label)
+                return
+            }
+            val firstLabel = candidate.contentDescription.toString()
+            assertTrue("候補「$label」が見つからず、候補ページが重複しました: $seenPages", seenPages.add(firstLabel))
+            assertTrue("候補「$label」が見つかりません: $seenPages",
+                findNode("次の候補ページ", exact = true, visibleOnly = true, actionable = true) != null)
+            old = candidate
+            tap("次の候補ページ")
+        }
+    }
+
     /** 実際の別アプリの座標配送と表示領域を、両配列・座標通知不可の入力先で確認します。 */
     @Test fun candidateTransitionsPreserveHostTouchAndKeyboardGeometry() = withExtendedPredictionThroughSettings(instrumentation, physical = true, block = ::checkCandidateTransitions)
 
