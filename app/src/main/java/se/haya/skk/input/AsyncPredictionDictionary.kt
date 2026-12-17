@@ -244,19 +244,15 @@ internal class AsyncPredictionDictionary(
     }
 
     private fun loadScreenHistory(screen: ScreenPredictionQuery, prefixes: List<String>): List<PredictionHistoryEntry> {
-        if (!predictionHistoryAllowed || prefixes.isEmpty()) return emptyList()
-        if (screen.options.learning) {
-            allPredictionHistory()?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
-        } else if (!screen.options.katakana || screen.typed.isEmpty()) return emptyList()
+        if (!predictionHistoryAllowed || !screen.options.enabled || prefixes.isEmpty()) return emptyList()
+        allPredictionHistory()?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
 
         val previousWord = screen.context.previousWord.takeIf { screen.options.context }
         val entries = LinkedHashSet<PredictionHistoryEntry>()
         for (prefix in prefixes) {
             PredictionCancellation.check()
-            val rows = if (screen.options.learning) {
-                if (prefix.isEmpty() && previousWord == null) continue
-                predictionHistory(prefix, previousWord, exact = false)
-            } else katakanaPredictionHistory(prefix, exact = false)
+            if (prefix.isEmpty() && previousWord == null) continue
+            val rows = predictionHistory(prefix, previousWord, exact = false)
             for (entry in rows) {
                 PredictionCancellation.check()
                 entries.add(entry)

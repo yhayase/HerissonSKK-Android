@@ -218,20 +218,22 @@ class ScreenPredictionIntegrationTest {
         assertEquals(listOf(true, false, true), f.openings)
     }
 
-    @Test fun `q の履歴だけを有効にした場合は文脈と文頭を保存しない`() {
+    @Test fun `カタカナ予測だけを有効にした場合は既存の q 履歴を変換候補に使う`() {
         val f = Fixture(touchOptions = PredictionOptions(katakana = true))
         f.touch("かれ", boundary = true)
         f.session.handleTouchSpaceOrConvert()
         f.session.handleTouchPrimary()
+        f.storedHistory += PredictionHistoryEntry("れぷら", "レプラ", katakana = true)
         f.touch("れぷら", boundary = true)
-        f.session.handleTouch(BasicSkkAction.ConvertTouchReading(halfwidth = false))
+        f.session.handleTouchSpaceOrConvert()
+        val replay = checkNotNull(f.session.view.candidate).pageItems.single { it.committedText == "レプラ" }
+        f.session.handleTouch(BasicSkkAction.SelectCandidate(replay.index, replay.candidate))
         assertEquals("試験候補レプラ", f.text)
         assertEquals("試験候補", f.learned.single().committedText)
-        assertTrue(f.history.single().first.katakana)
-        assertNull(f.history.single().second)
-        assertNull(f.suffixes.single())
-        assertFalse(f.openings.single())
+        assertTrue(f.history.isEmpty())
+    }
 
+    @Test fun `カタカナ予測を切った q 確定は後続の学習履歴に含めない`() {
         val disabled = Fixture(touchOptions = PredictionOptions.EXTENDED.copy(katakana = false))
         disabled.touch("れぷら", boundary = true)
         disabled.session.handleTouch(BasicSkkAction.ConvertTouchReading(halfwidth = false))
@@ -715,7 +717,7 @@ class ScreenPredictionIntegrationTest {
         assertEquals("試験正規", f.learned.single().committedText)
     }
 
-    @Test fun `画面の q 確定は成功したときだけ履歴になり学習禁止欄では履歴を読み書きしない`() {
+    @Test fun `画面の q 確定は入力と学習が許可された場合だけ履歴に残る`() {
         val enabled = Fixture()
         enabled.touch("れぷら", boundary = true)
         enabled.session.handleTouch(BasicSkkAction.ConvertTouchReading(halfwidth = false))
@@ -728,14 +730,19 @@ class ScreenPredictionIntegrationTest {
         assertTrue(failed.history.isEmpty())
         assertTrue(failed.learned.isEmpty())
 
-        val disabled = Fixture(learningAllowed = false)
-        disabled.touch("れぷら", boundary = true)
-        disabled.drain()
-        disabled.session.handleTouch(BasicSkkAction.ConvertTouchReading(halfwidth = false))
-        assertEquals("レプラ", disabled.text)
-        assertTrue(disabled.history.isEmpty())
-        assertTrue(disabled.historyReads.isEmpty())
+        for (disabled in listOf(Fixture(learningAllowed = false),
+            Fixture(touchOptions = PredictionOptions.EXTENDED.copy(learning = false)))) {
+            disabled.storedHistory += PredictionHistoryEntry("れぷら", "レプラ", katakana = true)
+            disabled.touch("れぷら", boundary = true)
+            disabled.drain()
+            disabled.tap("レプラ")
+            disabled.session.handleTouch(BasicSkkAction.ConvertTouchReading(halfwidth = false))
+            assertEquals("レプラ", disabled.text)
+            assertTrue(disabled.history.isEmpty())
+            assertTrue(disabled.historyReads.any { it.first == "れぷら" })
+        }
         val password = Fixture(protected = true, learningAllowed = false)
+        password.storedHistory += PredictionHistoryEntry("かき", "カキ", katakana = true)
         password.touch("か")
         password.drain()
         assertTrue(password.searched.isEmpty())
@@ -910,9 +917,36 @@ class ScreenPredictionIntegrationTest {
         f.session.handleTouchText("a")
         f.drain()
         assertEquals("花のあ", f.text)
-        assertTrue(f.historyReads.isEmpty())
+        assertTrue(f.historyReads.any { it.first.isEmpty() && it.second == "花" })
         assertTrue(f.history.isEmpty())
         assertTrue(f.searched.none(String::isEmpty))
+    }
+
+    @Test fun `予測の学習を切っても既存履歴を使い辞書候補は個人辞書へ学習する`() {
+        val f = Fixture(touchOptions = PredictionOptions.EXTENDED.copy(learning = false))
+        f.storedHistory += PredictionHistoryEntry("を", "を", "花", count = 100)
+        f.selectFlower()
+        f.drain()
+
+        assertEquals("を", f.session.view.prediction!!.items.first().committedText)
+        assertEquals("花", f.learned.single().committedText)
+        f.session.handleTouch(f.tap("を"))
+        assertTrue(f.history.isEmpty())
+    }
+
+    @Test fun `物理キーで学習を切って確定したカタカナは後続の画面入力の履歴に含めない`() {
+        val f = Fixture(physicalOptions = PredictionOptions.EXTENDED.copy(learning = false))
+        f.session.handle(BasicSkkAction.StartReading)
+        f.session.handle(BasicSkkAction.Text("repura", interpretCommands = false))
+        f.session.handle(BasicSkkAction.Text("q"))
+        assertTrue(f.history.isEmpty())
+
+        f.selectFlower()
+
+        assertEquals("レプラ花", f.text)
+        assertEquals(listOf("花" to null), f.history.map { it.first.surface to it.second })
+        assertEquals(listOf<String?>(null), f.suffixes)
+        assertEquals(listOf(false), f.openings)
     }
 
     @Test fun `直前の語との履歴は語彙候補を上げるが辞書にない語を候補として復活させない`() {

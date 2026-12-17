@@ -114,7 +114,7 @@ class EditorSession(
     private var continuationAnchor: CommittedSuffix? = null
     private val predictionDictionary = AsyncPredictionDictionary(
         dictionary, dictionaryExecutor, callbackExecutor, predictionRevision::get,
-        predictionHistoryAllowed = learningAllowed,
+        predictionHistoryAllowed = !protectedInput,
     ) { revision, _ -> refreshPredictionIfCurrent(revision) }
     val engine = BasicSkkEngine(predictionDictionary, RegistrationPolicy(
         enabled = registrationSaver != null,
@@ -1259,12 +1259,12 @@ class EditorSession(
         if (text.isEmpty()) return
         val implicitPunctuation = text.take(1).takeIf { implicitLength != 0 && isPredictionPunctuation(it) }
         val history = result.predictionCommit
+        val historyEligible = canLearnPrediction(options)
         val presentation = options.enabled && (!predictionFromTouch || touchCandidatePresentation)
         val offerContinuation = presentation && continuation && options.continuation && !hasComposition &&
             !hasEditorComposition && start != null && start >= 0 && selectionStart == selectionEnd
         if (history != null || punctuation || implicitPunctuation != null || offerContinuation) {
-            val canRecord = learningAllowed && !protectedInput &&
-                (if (history?.katakana == true) options.katakana else options.learning) &&
+            val canRecord = historyEligible && (history?.katakana != true || options.katakana) &&
                 (predictionHistoryRecorder != null || predictionLearner != null)
             var context = screenContext
             var erased = replacedLength
@@ -1288,13 +1288,13 @@ class EditorSession(
             if (implicitPunctuation != null) {
                 if (snapshot != null) recordPrediction(PredictionHistoryEntry(implicitPunctuation, implicitPunctuation),
                     context, erased, options)
-                context = context.afterCommit(implicitPunctuation, erased, historyEligible = options.learning)
+                context = context.afterCommit(implicitPunctuation, erased, historyEligible = historyEligible)
                 trailing = text.substring(implicitPunctuation.length)
                 erased = 0
             } else if (history != null && text.startsWith(history.surface)) {
                 if (snapshot != null) recordPrediction(history, context, erased, options)
                 context = context.afterCommit(history.surface, erased,
-                    historyEligible = options.learning && (!history.katakana || options.katakana))
+                    historyEligible = historyEligible && (!history.katakana || options.katakana))
                 trailing = text.substring(history.surface.length)
                 erased = 0
             }
@@ -1304,14 +1304,14 @@ class EditorSession(
                 if ((punctuation || history != null && prefix.isEmpty()) && isPredictionPunctuation(mark)) {
                     if (prefix.isNotEmpty()) {
                         context = if (isDirectKana(prefix)) {
-                            context.afterDirectKana(prefix, historyEligible = options.learning)
+                            context.afterDirectKana(prefix, historyEligible = historyEligible)
                         } else ScreenPredictionContext()
                     }
                     if (snapshot != null) recordPrediction(PredictionHistoryEntry(mark, mark), context, erased, options)
-                    context = context.afterCommit(mark, erased, historyEligible = options.learning)
+                    context = context.afterCommit(mark, erased, historyEligible = historyEligible)
                 } else {
                     context = if (kanaInput && isDirectKana(trailing)) {
-                        context.afterDirectKana(trailing, historyEligible = options.learning)
+                        context.afterDirectKana(trailing, historyEligible = historyEligible)
                     } else ScreenPredictionContext()
                 }
             }
@@ -1355,10 +1355,10 @@ class EditorSession(
 
     private fun recordPrediction(entry: PredictionHistoryEntry, context: ScreenPredictionContext,
         replacedLength: Int, options: PredictionOptions) {
-        if (if (entry.katakana) !options.katakana else !options.learning) return
-        val previous = if (options.learning) context.historyPreviousWord(replacedLength) else null
-        val suffix = if (options.learning) context.historySuffix(replacedLength) else null
-        val opening = options.learning && context.atOpening(replacedLength)
+        if (entry.katakana && !options.katakana) return
+        val previous = context.historyPreviousWord(replacedLength)
+        val suffix = context.historySuffix(replacedLength)
+        val opening = context.atOpening(replacedLength)
         val recorder = predictionHistoryRecorder
         if (recorder != null) recorder(entry, previous, suffix, opening)
         else predictionLearner?.invoke(entry, previous)
@@ -1371,9 +1371,12 @@ class EditorSession(
     private fun directPredictionEnabled(): Boolean =
         activePredictionOptions.direct && (!predictionFromTouch || touchCandidatePresentation)
 
+    private fun canLearnPrediction(options: PredictionOptions): Boolean =
+        options.learning && learningAllowed && !protectedInput
+
     private fun showDirectPrediction(previous: String, context: ScreenPredictionContext, text: String, offer: Boolean) {
         val tail = (previous + text).takeLast(PredictionHistoryEntry.MAX_WORD_CHARS)
-        val historyEligible = activePredictionOptions.learning
+        val historyEligible = canLearnPrediction(activePredictionOptions)
         val query = ScreenPredictionQuery(context, text, direct = true)
         val end = if (hasEditorComposition) composingStart else selectionEnd
         directKana = DirectKana(CommittedSuffix(tail, end, connectionEpoch),

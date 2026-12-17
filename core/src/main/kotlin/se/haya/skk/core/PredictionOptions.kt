@@ -7,6 +7,7 @@ data class PredictionOptions(
     val direct: Boolean = false,
     val continuation: Boolean = false,
     val katakana: Boolean = false,
+    /** 予測履歴への記録を許可します。既存の履歴は予測が有効なら参照します。 */
     val learning: Boolean = false,
 ) {
     val enabled: Boolean get() = vocabulary || context || direct || continuation || katakana || learning

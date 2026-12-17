@@ -258,13 +258,14 @@ class ScreenPredictionRankerTest {
     }
 
     @Test
-    fun interpolatesFrequencyAcrossAllRetainedTermsEvenOutsideThePrefix() {
+    fun `記録を無効にしても読みの範囲外を含む履歴の頻度で順位を補正する`() {
         val model = model(
             "L\tあ\t亜\tkanji\t9\t0",
             "L\tあ\t阿\tkanji\t1\t0",
             "L\tい\t位\tkanji\t20\t0",
         )
-        val query = ScreenPredictionQuery(ScreenPredictionContext(), "あ")
+        val query = ScreenPredictionQuery(ScreenPredictionContext(), "あ",
+            options = PredictionOptions.EXTENDED.copy(learning = false))
         val history = listOf(
             PredictionHistoryEntry("あ", "亜", count = 1, lastUsedSequence = 1),
             PredictionHistoryEntry("あ", "阿", count = 2, lastUsedSequence = 1),
@@ -275,7 +276,7 @@ class ScreenPredictionRankerTest {
     }
 
     @Test
-    fun learnsOpeningAnchorAndSuffixIndependentlyAndCanDisableContext() {
+    fun `記録を無効にしても文頭と直前の語と接尾辞の履歴を文脈設定に従って使う`() {
         val model = model(
             "L\tあ\t亜\tkanji\t8\t40",
             "L\tあ\t阿\tkanji\t1\t1",
@@ -283,8 +284,9 @@ class ScreenPredictionRankerTest {
             "T\ts:前の語\tあ\t亜\t32",
         )
         val previous = ScreenPredictionContext().afterCommit("前の語")
-        val opening = ScreenPredictionQuery(previous.afterCommit("。"))
-        val continuation = ScreenPredictionQuery(previous)
+        val options = PredictionOptions.EXTENDED.copy(learning = false)
+        val opening = ScreenPredictionQuery(previous.afterCommit("。"), options = options)
+        val continuation = ScreenPredictionQuery(previous, options = options)
         val openingHistory = PredictionHistoryEntry("あ", "阿", count = 99, opening = true)
         val pairHistory = PredictionHistoryEntry("あ", "阿", previousWord = "前の語", count = 99)
         val suffixHistory = PredictionHistoryEntry("あ", "阿", count = 99, suffix = "前の語")
@@ -299,7 +301,7 @@ class ScreenPredictionRankerTest {
     }
 
     @Test
-    fun vocabularyLearningAndKatakanaAreIndependent() {
+    fun `既存の予測履歴は記録を無効にしても参照しカタカナは個別に切り替える`() {
         val model = model("L\tあ\t亜\tkanji\t10\t0")
         val query = ScreenPredictionQuery(ScreenPredictionContext(), "あ")
         val history = listOf(
@@ -311,9 +313,10 @@ class ScreenPredictionRankerTest {
         fun surfaces(options: PredictionOptions) = model.rank(query.copy(options = options), sources, history)
             .items.map { it.surface }.toSet()
 
+        assertEquals(setOf("阿"), surfaces(PredictionOptions.TRADITIONAL))
         assertEquals(setOf("阿", "朝"), surfaces(PredictionOptions(learning = true)))
-        assertEquals(setOf("阿", "アト"), surfaces(PredictionOptions(katakana = true)))
-        assertEquals(setOf("阿", "亜"), surfaces(PredictionOptions(vocabulary = true)))
+        assertEquals(setOf("阿", "朝", "アト"), surfaces(PredictionOptions(katakana = true)))
+        assertEquals(setOf("阿", "朝", "亜"), surfaces(PredictionOptions(vocabulary = true)))
     }
 
     @Test

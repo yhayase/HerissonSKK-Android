@@ -260,32 +260,34 @@ class AsyncPredictionDictionaryTest {
     }
 
     @Test fun `画面予測は許可された履歴だけをバックグラウンドで読み込む`() {
-        data class Case(val options: PredictionOptions, val allowed: Boolean, val read: String?, val surface: String?)
-        val learning = PredictionOptions(learning = true)
-        val replay = PredictionOptions(katakana = true)
-        for ((options, allowed, expectedRead, expectedSurface) in listOf(
-            Case(learning, true, "全体", "朝"),
-            Case(replay, true, "カタカナ", "アト"),
-            Case(learning.copy(katakana = true), false, null, null),
-            Case(PredictionOptions.TRADITIONAL, true, null, null),
+        data class Case(val options: PredictionOptions, val allowed: Boolean, val bulk: Boolean,
+            val reads: List<String>, val surfaces: Set<String>)
+        for ((options, allowed, bulk, expectedReads, expectedSurfaces) in listOf(
+            Case(PredictionOptions(katakana = true, learning = true), true, true, listOf("全体"), setOf("朝", "アト")),
+            Case(PredictionOptions(katakana = true), true, false, listOf("全体", "あ"), setOf("朝", "アト")),
+            Case(PredictionOptions(direct = true), true, true, listOf("全体"), setOf("朝")),
+            Case(PredictionOptions.EXTENDED.copy(vocabulary = false), false, true, emptyList(), emptySet()),
+            Case(PredictionOptions.TRADITIONAL, true, true, emptyList(), emptySet()),
         )) {
             val background = QueueExecutor()
             val reads = mutableListOf<String>()
+            val history = listOf(PredictionHistoryEntry("あさ", "朝"),
+                PredictionHistoryEntry("あと", "アト", katakana = true))
             val delegate = object : BasicSkkDictionary {
                 override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
                 override fun predict(query: PredictionQuery) = PredictionSearchResult.ConfirmedEmpty
 
-                override fun allPredictionHistory(): List<PredictionHistoryEntry> {
+                override fun allPredictionHistory(): List<PredictionHistoryEntry>? {
                     reads += "全体"
                     checkNotNull(PredictionCancellation.current)
-                    return listOf(PredictionHistoryEntry("あさ", "朝"))
+                    return history.takeIf { bulk }
                 }
 
-                override fun katakanaPredictionHistory(prefix: String, exact: Boolean): List<PredictionHistoryEntry> {
-                    reads += "カタカナ"
+                override fun predictionHistory(prefix: String, previousWord: String?, exact: Boolean):
+                    List<PredictionHistoryEntry> {
+                    reads += prefix
                     checkNotNull(PredictionCancellation.current)
-                    assertEquals("あ", prefix)
-                    return listOf(PredictionHistoryEntry("あと", "アト", katakana = true))
+                    return history.filter { it.reading.startsWith(prefix) }
                 }
             }
             val dictionary = AsyncPredictionDictionary(delegate, background, QueueExecutor(),
@@ -295,10 +297,10 @@ class AsyncPredictionDictionaryTest {
             assertPending(dictionary.predict(query))
             assertTrue(reads.isEmpty())
             background.runNext()
-            assertEquals(listOfNotNull(expectedRead), reads)
+            assertEquals(expectedReads, reads)
             val result = dictionary.predict(query)
-            if (expectedSurface == null) assertEquals(PredictionSearchResult.ConfirmedEmpty, result)
-            else assertEquals(expectedSurface, (result as PredictionSearchResult.Ready).items.single().committedText)
+            if (expectedSurfaces.isEmpty()) assertEquals(PredictionSearchResult.ConfirmedEmpty, result)
+            else assertEquals(expectedSurfaces, (result as PredictionSearchResult.Ready).items.map { it.committedText }.toSet())
         }
     }
 

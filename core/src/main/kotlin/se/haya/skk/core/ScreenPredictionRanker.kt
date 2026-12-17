@@ -84,7 +84,8 @@ class ScreenPredictionRanker private constructor(
         val localCounts = HashMap<String, UserCounts>()
         val replays = UserCounts()
         var clock = 0L
-        for (entry in history.take(PredictionHistoryEntry.MAX_ENTRIES)) {
+        val personalHistory = if (query.options.enabled) history.take(PredictionHistoryEntry.MAX_ENTRIES) else emptyList()
+        for (entry in personalHistory) {
             PredictionCancellation.check()
             if (!entry.isValid() || entry.katakana && !query.options.katakana ||
                 '#' in entry.reading || numericTemplate.containsMatchIn(entry.surface) ||
@@ -92,7 +93,6 @@ class ScreenPredictionRanker private constructor(
             ) continue
             val term = Term(entry.reading, entry.surface)
             if (entry.katakana && query.typed.isNotEmpty()) replays.add(term, entry)
-            if (!query.options.learning) continue
             val counts = when {
                 entry.previousWord != null -> localCounts.forKey(ANCHOR_PREFIX + entry.previousWord, contextKeys)
                 entry.suffix != null -> localCounts.forKey(SUFFIX_PREFIX + entry.suffix, contextKeys)
