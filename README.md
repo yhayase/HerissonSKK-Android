@@ -11,3 +11,7 @@ HerissonSKK は、Android 向けの SKK 日本語入力アプリです。物理�
 作者は Yasuhiro Hayase です。開発には OpenAI Codex を使用し、コード・試験・文書の作成や調査に AI を活用しています。アイコンは ChatGPT の画像生成を使って制作し、Codex で整形しました。アプリは入力内容や登録語を AI サービスへ送信しません。
 
 開発に参加する場合は、[開発ガイド](docs/development.md)と[ドキュメント案内](docs/README.md)を参照してください。
+
+## 謝辞
+
+拡張予測の設計では、日本語入力エンジン [Akaza](https://github.com/akaza-im/akaza) が隣り合う語と1語飛ばした語の両方の関係を変換に生かす手法を参考にしました。手法と検証に使える統計を公開した Akaza の開発者の皆さん、作品を電子化し公開している青空文庫の皆さんに感謝します。[参考にした手法とコーパスの関係](docs/screen-prediction-data.md#先行事例と謝辞)に実験と配布版の違いを記載しています。

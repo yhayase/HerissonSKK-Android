@@ -4,6 +4,14 @@
 青空文庫収録ファイルの取り扱い規準
 https://www.aozora.gr.jp/guide/kijyunn.html
 
+参考にした手法と謝辞
+
+拡張予測の予備実験では、日本語入力エンジン Akaza が隣接 bigram と1語飛ばしの skip-bigram を併用する手法を参考にし、akaza-corpus-stats v2026.0216.0 の full 版を使いました。この公開統計は、日本語 Wikipedia、青空文庫、CC-100 日本語版に由来します。HerissonSKK も青空文庫を利用し、以下の11作品から配布用の統計を独自に集計しました。Akaza のコードや公開統計は同梱していません。
+
+手法と統計を公開した Akaza の開発者の皆さん、青空文庫の作品の入力・校正・公開に携わる皆さんに感謝します。
+https://github.com/akaza-im/akaza/blob/46722280223ac44496c3a7c4f5b4b8abf999f8f9/README.md#L197-L199
+https://github.com/akaza-im/akaza-corpus-stats/releases/tag/v2026.0216.0
+
 出典と制作情報
 
 次の 11 作品から語彙・頻度を集計しました。入力・校正・底本の詳しい情報は各図書カードのリンク先にあります。

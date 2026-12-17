@@ -2,6 +2,27 @@
 
 画面キーボード用の候補生成と遷移の順位付けに使う第 1 版のデータは [screen-v1.tsv.gz](../core/src/main/resources/se/haya/skk/core/prediction/screen-v1.tsv.gz) です。圧縮済みのファイルは 411,953 バイトで、SHA-256 は `4964571f256601b464e3646a611dc20c8c9c949534d17dc701651c879df7d2d5` です。
 
+## 先行事例と謝辞
+
+予測候補の順位付けを検討する際に、[Akaza の skip-bigram の解説](https://github.com/akaza-im/akaza/blob/46722280223ac44496c3a7c4f5b4b8abf999f8f9/README.md#L197-L199)を参考にしました。Akaza は隣接する2語の関係（bigram）と、間に1語を挟む2語の関係（skip-bigram）をビタビ法による変換経路の探索に組み込みます。例えば、名詞と形容詞の間に助詞が入っても、名詞を手掛かりに同音の形容詞を区別できます。
+
+HerissonSKK の予備実験では、この考え方を SKK の補完候補の順位付けに応用しました。試作モデル M3 では、単語の出現頻度から求めた対数スコアに、直前の語とその一つ前の語からそれぞれ求めた後続語の相対頻度の平方根を、重みを付けて加えました。配布版では、直前の明示確定語と入力末尾1〜3文字を手掛かりにします。Akaza の変換コード、ビタビ法による連文節変換、M3 の単語単位の skip-bigram は採用していません。
+
+### コーパスの共通点と違い
+
+| 用途 | 集計元と処理 |
+| --- | --- |
+| 予備実験 M3 | [akaza-corpus-stats v2026.0216.0](https://github.com/akaza-im/akaza-corpus-stats/releases/tag/v2026.0216.0) の full 版から unigram、bigram、skip-bigram の集計値を取り込みました。[アーカイブと同じ内容の出典表示](https://github.com/akaza-im/akaza-corpus-stats/blob/b2f7d6b3ea08eca8f68d62add2ee42750a4ddeac/NOTICE) によると、集計元は日本語 Wikipedia、青空文庫、CC-100 日本語版で、形態素解析には Vibrato と IPADIC を使っています。 |
+| HerissonSKK 配布版 | 青空文庫の11作品を MeCab と IPADIC で解析し、独自に集計しました。補足語彙を19件加えています。Akaza の集計値や試作モデルの係数は同梱していません。 |
+
+実験に使用した `akaza-corpus-stats-full.tar.gz` の SHA-256 は `4eaafb8135ae733b29c88db755a3033eba7872896539be8e02103a4aa47ebb78` です。
+
+両者は青空文庫と解析辞書 IPADIC を共通に使っています。Akaza の[集計手順](https://github.com/akaza-im/akaza-corpus-stats/blob/b2f7d6b3ea08eca8f68d62add2ee42750a4ddeac/Makefile#L112-L118)が参照する[青空文庫テキストの固定版](https://github.com/aozorahack/aozorabunko_text/tree/0984f7dc18a2270bdfd2ff99bf14fd1b3ebb4f65/cards)と、下記の固定版一覧の `lexicon` 行を作品番号で照合すると、11作品すべてに対応する計12ファイルがあります。
+
+ただし、[リリース当時の Akaza の読み込み処理](https://github.com/akaza-im/akaza/blob/be2d2be2881d08650413a0bd6ec5602e64a824f6/akaza-data/src/corpus_reader/aozora_bunko.rs#L93-L114)を適用すると、11ファイルはパスに `_ruby_` を含むため、残る[森鴎外『青年』の別ファイル](https://github.com/aozorahack/aozorabunko_text/blob/0984f7dc18a2270bdfd2ff99bf14fd1b3ebb4f65/cards/000129/files/2522_ruby/2522_ruby.txt)は「第3水準」を含むため、すべて集計対象から外れます。[ビルド手順](https://github.com/akaza-im/akaza-corpus-stats/blob/b2f7d6b3ea08eca8f68d62add2ee42750a4ddeac/README.md#L20)は読み込みツールの版を固定しておらず、公開アーカイブに処理済みの作品一覧もありません。実際の集計結果での重複や、ほかの資料を経由した本文の重複までは判定できません。
+
+手法の解説と再現実験に使える統計を公開した Akaza の開発者の皆さん、作品の入力・校正・公開に携わる青空文庫の皆さんに感謝します。
+
 ## 出典と分割
 
 青空文庫で著作権が切れていると表示される作品のうち、1930 年までに初出の 11 作品を使用します。入力ファイルの URL と SHA-256、役割は[固定版一覧](../scripts/prediction/aozora-sources.tsv)にあります。生成には `lexicon` の行を使います。`fit` と `dev` は予測ラボで係数を試作した際の分割です。端末では語彙・頻度と入力履歴を用いる方式を採用したため、試作の係数は配布データに収録しません。[同梱の出典・許諾通知](../core/src/main/resources/META-INF/Screen-Prediction.txt)

@@ -14,6 +14,8 @@ EUC-JIS-2004 の復号には Project X0213 の[対応表](https://x0213.org/code
 
 ## 画面キーボードの予測データ
 
+拡張予測の設計で参考にした Akaza の手法、予備実験で使用した公開統計、配布版とのコーパスの共通点は[先行事例と謝辞](screen-prediction-data.md#先行事例と謝辞)に記載しています。
+
 画面用の予測には、青空文庫で著作権が切れている作品の本文から集計した語彙・頻度を同梱します。元の本文、SKK-JISYO、京都大学ウェブ文書リードコーパス（KWDLC）、Akaza の集計データは同梱しません。KWDLC は配布元が研究目的で公開しているため、予測ラボで使い、配布版の語彙・頻度は青空文庫の作品から集計します。[青空文庫収録ファイルの取り扱い規準](https://www.aozora.gr.jp/guide/kijyunn.html)と [KWDLC の利用上の注意](https://raw.githubusercontent.com/ku-nlp/KWDLC/c6ae49d29eca4e1134c6676d682adf5ed6a25f5a/README.md)に基づきます。
 
 「その他」→「ライセンス」→「画面キーボードの予測データ」で作品・著者・底本・入力・校正の出典と、生成時に使用する IPADIC の許諾原文を確認できます。解析器と辞書ファイルは生成環境で使います。独自の補足語彙と生成スクリプトには本体と同じ MIT ライセンスを適用します。作品の固定版、集計・配布対象、確認方法は[予測データの生成](screen-prediction-data.md)に記録します。[同梱の通知](../core/src/main/resources/META-INF/Screen-Prediction.txt)
