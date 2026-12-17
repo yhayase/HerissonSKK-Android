@@ -181,6 +181,84 @@ class AsyncPredictionDictionaryTest {
         assertEquals(1, notifications)
     }
 
+    @Test fun `未消化ローマ字は先頭取得分で再試行して上限に収まった分岐を残す`() {
+        val searched = mutableListOf<PredictionQuery>()
+        val delegate = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun predict(query: PredictionQuery): PredictionSearchResult {
+                searched += query
+                return when (query.prefix) {
+                    "あか" -> ready("赤色")
+                    "あき" -> PredictionSearchResult.Indeterminate(PredictionSearchFailure.RESULT_LIMIT)
+                    "あく" -> if (query.limit == 16) ready("悪役")
+                        else PredictionSearchResult.Indeterminate(PredictionSearchFailure.RESULT_LIMIT)
+                    else -> error("想定外の読み")
+                }
+            }
+        }
+        val direct = Executor { it.run() }
+        val dictionary = AsyncPredictionDictionary(delegate, direct, direct,
+            { AsyncPredictionRevision(1, 1, 1) }) { _, _ -> }
+        val screen = ScreenPredictionQuery(ScreenPredictionContext().afterDirectKana("あ"), "k", direct = true,
+            alternativePrefixes = listOf("か", "き", "く"), options = PredictionOptions.TRADITIONAL)
+        val query = PredictionQuery("あか", limit = 16, workLimit = 30, totalResultCharsLimit = 300, screen = screen)
+
+        val result = dictionary.predict(query) as PredictionSearchResult.Ready
+
+        assertEquals(setOf("赤色", "悪役"), result.items.map { it.committedText }.toSet())
+        assertTrue(result.items.all { it.replaceLength == 1 })
+        assertEquals(false, result.hasMore)
+        assertEquals(listOf("あか" to 64, "あき" to 64, "あか" to 16, "あき" to 16, "あく" to 16),
+            searched.map { it.prefix to it.limit })
+        assertTrue(searched.all { it.workLimit == 10 && it.totalResultCharsLimit == 100 })
+        assertEquals(result, dictionary.predict(query.copy(limit = 64)))
+        assertEquals(5, searched.size)
+    }
+
+    @Test fun `未消化ローマ字は辞書が作業上限でも語彙と履歴から置換長ゼロの候補を出す`() {
+        val delegate = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun predict(query: PredictionQuery) =
+                PredictionSearchResult.Indeterminate(PredictionSearchFailure.WORK_LIMIT)
+
+            override fun allPredictionHistory() = listOf(PredictionHistoryEntry("なつ", "那津", count = 1000))
+        }
+        val direct = Executor { it.run() }
+        val dictionary = AsyncPredictionDictionary(delegate, direct, direct,
+            { AsyncPredictionRevision(1, 1, 1) }) { _, _ -> }
+        val screen = ScreenPredictionQuery(ScreenPredictionContext(), "n", direct = true,
+            alternativePrefixes = listOf("な", "ん"), options = PredictionOptions(vocabulary = true, learning = true))
+
+        val result = dictionary.predict(PredictionQuery("な", limit = 16, screen = screen)) as PredictionSearchResult.Ready
+        val surfaces = result.items.map { it.committedText }
+
+        assertTrue("ない" in surfaces)
+        assertTrue("那津" in surfaces)
+        assertTrue(result.items.all { it.replaceLength == 0 })
+        assertEquals(false, result.hasMore)
+    }
+
+    @Test fun `未消化ローマ字の検索で候補がなければ上限超過を返し他の失敗も優先する`() {
+        val limitFailure = PredictionSearchResult.Indeterminate(PredictionSearchFailure.WORK_LIMIT)
+        val unavailable = PredictionSearchResult.Indeterminate(PredictionSearchFailure.UNAVAILABLE)
+        for ((otherResult, expected) in listOf(
+            PredictionSearchResult.ConfirmedEmpty to limitFailure,
+            unavailable to unavailable,
+        )) {
+            val delegate = object : BasicSkkDictionary {
+                override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+                override fun predict(query: PredictionQuery) = if (query.prefix == "か") limitFailure else otherResult
+            }
+            val direct = Executor { it.run() }
+            val dictionary = AsyncPredictionDictionary(delegate, direct, direct,
+                { AsyncPredictionRevision(1, 1, 1) }) { _, _ -> }
+            val screen = ScreenPredictionQuery(ScreenPredictionContext(), "k", direct = true,
+                alternativePrefixes = listOf("か", "き"), options = PredictionOptions.TRADITIONAL)
+
+            assertEquals(expected, dictionary.predict(PredictionQuery("か", screen = screen)))
+        }
+    }
+
     @Test fun `画面予測は許可された履歴だけをバックグラウンドで読み込む`() {
         data class Case(val options: PredictionOptions, val allowed: Boolean, val read: String?, val surface: String?)
         val learning = PredictionOptions(learning = true)

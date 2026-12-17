@@ -193,17 +193,24 @@ internal class AsyncPredictionDictionary(
     private fun loadBoundedScreenPrediction(query: PredictionQuery): PredictionSearchResult {
         val widened = loadScreenPrediction(query)
         if (query.limit <= INITIAL_SCREEN_LIMIT || widened !is PredictionSearchResult.Indeterminate ||
-            (widened.failure != PredictionSearchFailure.RESULT_LIMIT &&
-                widened.failure != PredictionSearchFailure.WORK_LIMIT)) return widened
+            !widened.isBudgetLimit()) return widened
 
-        // 全ページ分が上限に収まらない場合でも、確定できた先頭取得分は同じ問い合わせに保存します。
-        val initial = loadScreenPrediction(query.copy(limit = INITIAL_SCREEN_LIMIT))
+        // 全ページ分が上限に収まらない場合は先頭取得分で再試行します。
+        // 直接入力の未消化ローマ字では、再試行でも上限に達した分岐を除いて候補を集めます。
+        val screen = checkNotNull(query.screen)
+        val initial = loadScreenPrediction(
+            query.copy(limit = INITIAL_SCREEN_LIMIT),
+            allowPartial = screen.direct && screen.alternativePrefixes.isNotEmpty(),
+        )
         return if (initial is PredictionSearchResult.Ready) {
             initial.copy(items = initial.items.take(INITIAL_SCREEN_LIMIT), hasMore = false)
         } else initial
     }
 
-    private fun loadScreenPrediction(query: PredictionQuery): PredictionSearchResult {
+    private fun PredictionSearchResult.Indeterminate.isBudgetLimit() =
+        failure == PredictionSearchFailure.RESULT_LIMIT || failure == PredictionSearchFailure.WORK_LIMIT
+
+    private fun loadScreenPrediction(query: PredictionQuery, allowPartial: Boolean = false): PredictionSearchResult {
         val screen = checkNotNull(query.screen)
         if (screen.typed.isEmpty()) {
             if (!screen.options.continuation) return PredictionSearchResult.ConfirmedEmpty
@@ -220,14 +227,20 @@ internal class AsyncPredictionDictionary(
                 totalResultCharsLimit = query.totalResultCharsLimit / prefixes.size)
         } else if (prefixes.isNotEmpty()) mapOf(prefixes.first() to skkQuery) else emptyMap()
         val skk = linkedMapOf<String, List<PredictionCandidate>>()
+        var budgetFailure: PredictionSearchResult.Indeterminate? = null
         for ((prefix, search) in searches) {
             when (val result = loadAllPrefixes(search)) {
                 is PredictionSearchResult.Ready -> skk[prefix] = result.items
                 PredictionSearchResult.ConfirmedEmpty -> Unit
-                is PredictionSearchResult.Indeterminate -> return result
+                is PredictionSearchResult.Indeterminate -> {
+                    if (!allowPartial || !result.isBudgetLimit()) return result
+                    budgetFailure = budgetFailure ?: result
+                }
             }
         }
-        return screenRanker.rank(screen, skk, loadScreenHistory(screen, prefixes)).asSearchResult()
+        PredictionCancellation.check()
+        val ranked = screenRanker.rank(screen, skk, loadScreenHistory(screen, prefixes)).asSearchResult()
+        return if (ranked == PredictionSearchResult.ConfirmedEmpty) budgetFailure ?: ranked else ranked
     }
 
     private fun loadScreenHistory(screen: ScreenPredictionQuery, prefixes: List<String>): List<PredictionHistoryEntry> {

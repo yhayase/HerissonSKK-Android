@@ -17,6 +17,7 @@ import se.haya.skk.core.PredictionCandidate
 import se.haya.skk.core.PredictionCancellation
 import se.haya.skk.core.TouchCandidatePageMeasurement
 import se.haya.skk.core.PredictionHistoryTarget
+import se.haya.skk.core.PredictionOptions
 import se.haya.skk.core.predictionCandidateRetainedChars
 import se.haya.skk.core.PredictionSearchFailure
 import se.haya.skk.core.PredictionSearchResult
@@ -26,6 +27,7 @@ import se.haya.skk.core.dictionary.SkkDictionaryDocument
 import se.haya.skk.core.dictionary.SkkDictionaryEncoding
 import se.haya.skk.core.dictionary.SkkDictionaryEntry
 import se.haya.skk.dictionary.SQLiteDictionaryRepository
+import se.haya.skk.dictionary.SQLiteSkkDictionary
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -52,6 +54,34 @@ class PredictionPrefixIntegrationTest {
         override fun execute(command: Runnable) { tasks.addLast(command) }
         fun runNext() { tasks.removeFirst().run() }
         fun runAll() { while (tasks.isNotEmpty()) runNext() }
+    }
+
+    @Test fun `子音の展開先の一つがSQLiteの上限を超えても別の読みの候補を表示する`() {
+        val name = "prediction-consonant-" + UUID.randomUUID() + ".db"
+        databases += name
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            // 同じ読みの全候補を解決するため、取得件数を16件に減らしても上限を超えます。
+            val large = List(32) { SkkDictionaryCandidate("長".repeat(420) + it) }
+            val entries = listOf("あか", "か", "な").map { SkkDictionaryEntry(it, large) } +
+                mapOf("あき" to "秋", "き" to "木", "に" to "二").map { (reading, surface) ->
+                    SkkDictionaryEntry(reading, listOf(SkkDictionaryCandidate(surface)))
+                }
+            repository.importSystem("system", "試験辞書", SkkDictionaryDocument(entries, SkkDictionaryEncoding.UTF8))
+            val dictionary = SQLiteSkkDictionary(repository, repository.loadMetadata(), emptyList())
+            for ((keys, expected) in mapOf("ak" to "秋", "k" to "木", "n" to "二")) {
+                val connection = BaseInputConnection(View(context), true)
+                Selection.setSelection(connection.editable, 0)
+                val session = EditorSession(1, connection, false, true, 0, 0, dictionary,
+                    screenPredictionEnabled = true, dictionaryExecutor = direct, callbackExecutor = direct,
+                    touchPredictionOptions = PredictionOptions(direct = true))
+                session.setTouchCandidatePresentation(true)
+                keys.forEach { session.handleTouchText(it.toString()) }
+                val page = checkNotNull(session.view.prediction)
+                assertEquals(keys, null, page.failure)
+                assertTrue(keys, page.items.any { it.committedText == expected && it.replaceLength == keys.length - 1 })
+                session.close()
+            }
+        }
     }
 
     private fun syntheticPredictions(query: PredictionQuery) = PredictionSearchResult.Ready(
