@@ -303,7 +303,8 @@ class SetupFragment : PreferenceFragmentCompat() {
         }
         category.addPreference(Preference(context).apply {
             title = "拡張予測の動作と学習"
-            summary = "${PredictionFeature.DIRECT.description}\n${PredictionFeature.LEARNING.description}"
+            summary = "${PredictionFeature.DIRECT.description}\n" +
+                "選んだ語や直前の文脈を端末内に記録し、予測に使います。追加学習を停止しても、保存済みの統計は使われます。"
             isSelectable = false
             isIconSpaceReserved = false
         })

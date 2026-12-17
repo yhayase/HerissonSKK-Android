@@ -30,7 +30,13 @@ class PredictionSettingsActivityTest {
         }
     }
 
-    @Test fun `カタカナ保存だけのカスタム設定と物理側の拡張設定を再作成後に一緒に保存できる`() {
+    @Test fun `カタカナ候補だけのカスタム設定と物理側の拡張設定を再作成後に一緒に保存できる`() {
+        val context = RuntimeEnvironment.getApplication()
+        context.getSharedPreferences("settings", MODE_PRIVATE).edit()
+            .putBoolean("save_personal_data", false).commit()
+        val stored = context.getSharedPreferences("prediction_settings", MODE_PRIVATE)
+        stored.edit()
+            .putBoolean("touch_learning", false).commit()
         val controller = Robolectric.buildActivity(PredictionSettingsActivity::class.java).setup()
         val fragment = controller.get().page()
         assertTrue(requireNotNull(fragment.findPreference<ListPreference>("touch_profile"))
@@ -38,14 +44,13 @@ class PredictionSettingsActivityTest {
         val katakana = requireNotNull(fragment.findPreference<SwitchPreferenceCompat>("touch_katakana"))
         val direct = requireNotNull(fragment.findPreference<SwitchPreferenceCompat>("touch_direct"))
         val continuation = requireNotNull(fragment.findPreference<SwitchPreferenceCompat>("touch_continuation"))
-        val vocabulary = requireNotNull(fragment.findPreference<SwitchPreferenceCompat>("touch_vocabulary"))
+        val learning = requireNotNull(fragment.findPreference<SwitchPreferenceCompat>("touch_learning"))
         assertTrue(katakana.isVisible && katakana.isEnabled)
         assertTrue(direct.isEnabled)
-        assertFalse(continuation.isEnabled)
-        assertTrue(continuation.summary.toString().contains("内蔵語彙"))
-        assertTrue(vocabulary.callChangeListener(true))
         assertTrue(continuation.isEnabled)
-        assertTrue(vocabulary.callChangeListener(false))
+        assertTrue(learning.isEnabled)
+        assertFalse(learning.isChecked)
+        assertEquals("予測用の個人統計を記録する", learning.title)
         assertTrue(katakana.callChangeListener(true))
         assertTrue(requireNotNull(fragment.findPreference<ListPreference>("physical_profile"))
             .callChangeListener(PredictionProfile.EXTENDED.name))
@@ -58,6 +63,7 @@ class PredictionSettingsActivityTest {
         assertEquals(PredictionOptions.TRADITIONAL, PredictionSettingsStore.read(activity, physical = true))
         activity.findViewById<Button>(R.id.settings_save).performClick()
         assertTrue(activity.isFinishing)
+        assertFalse(stored.getBoolean("touch_learning", true))
         assertEquals(PredictionOptions(katakana = true), PredictionSettingsStore.read(activity, physical = false))
         assertEquals(PredictionOptions.EXTENDED, PredictionSettingsStore.read(activity, physical = true))
         restored.pause().stop().destroy()

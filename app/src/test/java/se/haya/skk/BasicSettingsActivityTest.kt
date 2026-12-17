@@ -42,6 +42,31 @@ class BasicSettingsActivityTest {
     }
     @After fun cleanup() { BasicSettingsActivity.storeFactoryForTest = null }
 
+    @Test fun `追加学習の停止は標準でオフになり保存済みの許可を反転して表示する`() {
+        val key = BasicSetting.SAVE_PERSONAL_DATA
+        val initial = activity("learning").setup()
+        val initialPage = initial.get()
+        val stopLearning = learningSwitch(initialPage)
+        assertEquals("追加学習を停止する", stopLearning.title)
+        assertFalse(stopLearning.isChecked)
+        assertTrue(stopLearning.callChangeListener(true))
+        assertTrue(store.snapshot().getValue(key).savedValue)
+        initialPage.findViewById<Button>(R.id.settings_save).performClick()
+        tasks.removeFirst().run()
+        assertFalse(store.snapshot().getValue(key).savedValue)
+        initial.pause().stop().destroy()
+
+        val reopened = activity("learning").setup()
+        val reopenedPage = reopened.get()
+        assertTrue(learningSwitch(reopenedPage).isChecked)
+        reopenedPage.findViewById<Button>(R.id.settings_defaults).performClick()
+        (ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog)
+            .getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(learningSwitch(reopenedPage).isChecked)
+        reopened.pause().stop().destroy()
+    }
+
     @Test fun `変更を保存するまでは公開値が変わらず保存成功で戻る`() {
         val controller = activity().setup()
         val page = controller.get()
@@ -170,9 +195,14 @@ class BasicSettingsActivityTest {
         })
     }
 
-    private fun activity() = Robolectric.buildActivity(BasicSettingsActivity::class.java,
+    private fun activity(page: String = "display") = Robolectric.buildActivity(BasicSettingsActivity::class.java,
         Intent(RuntimeEnvironment.getApplication(), BasicSettingsActivity::class.java)
-            .putExtra(BasicSettingsActivity.EXTRA_PAGE, "display"))
+            .putExtra(BasicSettingsActivity.EXTRA_PAGE, page))
+
+    private fun learningSwitch(activity: BasicSettingsActivity): SwitchPreferenceCompat =
+        (activity.supportFragmentManager.findFragmentById(R.id.settings_content) as BasicSettingsFragment)
+            .findPreference<SwitchPreferenceCompat>(BasicSetting.SAVE_PERSONAL_DATA.preferenceKey)!!
+
     private fun change(activity: BasicSettingsActivity, value: Boolean) {
         val fragment = activity.supportFragmentManager.findFragmentById(R.id.settings_content) as BasicSettingsFragment
         val row = fragment.findPreference<SwitchPreferenceCompat>(BasicSetting.HIDE_TOUCH_WITH_HARDWARE.preferenceKey)!!

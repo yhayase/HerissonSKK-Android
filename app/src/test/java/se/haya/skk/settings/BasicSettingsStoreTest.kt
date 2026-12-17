@@ -196,8 +196,8 @@ class BasicSettingsStoreTest {
         activity = Robolectric.buildActivity(BasicSettingsActivity::class.java, Intent(context, BasicSettingsActivity::class.java)
             .putExtra(BasicSettingsActivity.EXTRA_PAGE, "learning")).setup()
         val original = activity!!.get()
-        switch(original, BasicSetting.SAVE_PERSONAL_DATA).callChangeListener(false)
-        switch(original, BasicSetting.SAVE_PERSONAL_DATA).isChecked = false
+        switch(original, BasicSetting.SAVE_PERSONAL_DATA).callChangeListener(true)
+        switch(original, BasicSetting.SAVE_PERSONAL_DATA).isChecked = true
         retry(original, BasicSetting.SAVE_PERSONAL_DATA).performClick()
         activity = activity!!.recreate()
         val recreated = activity!!.get()
@@ -206,7 +206,7 @@ class BasicSettingsStoreTest {
 
         worker.runAll()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
-        assertFalse(switch(recreated, BasicSetting.SAVE_PERSONAL_DATA).isChecked)
+        assertTrue(switch(recreated, BasicSetting.SAVE_PERSONAL_DATA).isChecked)
         assertTrue(status(recreated, BasicSetting.SAVE_PERSONAL_DATA).text.contains("保存できません"))
         assertEquals(View.VISIBLE, retry(recreated, BasicSetting.SAVE_PERSONAL_DATA).visibility)
         assertEquals(null, policy.request(true))

@@ -111,7 +111,8 @@ class BasicSettingsFragment : PreferenceFragmentCompat() {
         activity.keys.forEach { key ->
             val labels = when (key) {
                 BasicSetting.CONFIRM_ONLY_ENTER -> "Enterで確定だけ行う" to "オフの場合、確定後に改行します"
-                BasicSetting.SAVE_PERSONAL_DATA -> "変換結果を学習する" to "登録した語と候補の使用履歴を保存します"
+                BasicSetting.SAVE_PERSONAL_DATA -> getString(R.string.save_personal_data) to
+                    getString(R.string.save_personal_data_explanation)
                 BasicSetting.DYNAMIC_COMPLETION -> "見出し語の補完" to "入力中の読みから補完候補を表示します"
                 BasicSetting.HIDE_TOUCH_WITH_HARDWARE -> "物理キーボード接続中は画面の文字キーを隠す" to "候補とモードはポップアップで表示します"
                 BasicSetting.SHOW_STATUS -> "入力モードを表示する" to "あ・ア・Aなどのモードを表示します"
@@ -124,10 +125,11 @@ class BasicSettingsFragment : PreferenceFragmentCompat() {
                 summary = labels.second
                 isPersistent = false
                 isIconSpaceReserved = false
-                setDefaultValue(activity.draft.getValue(key))
-                isChecked = activity.draft.getValue(key)
+                val checked = switchValue(key, activity.draft.getValue(key))
+                setDefaultValue(checked)
+                isChecked = checked
                 setOnPreferenceChangeListener { _, value ->
-                    activity.draft[key] = value as Boolean
+                    activity.draft[key] = switchValue(key, value as Boolean)
                     activity.changed()
                     true
                 }
@@ -137,6 +139,9 @@ class BasicSettingsFragment : PreferenceFragmentCompat() {
     }
     internal fun refresh() {
         val activity = requireActivity() as BasicSettingsActivity
-        rows.forEach { (key, row) -> row.isChecked = activity.draft.getValue(key) }
+        rows.forEach { (key, row) -> row.isChecked = switchValue(key, activity.draft.getValue(key)) }
     }
+
+    private fun switchValue(key: BasicSetting, value: Boolean) =
+        if (key == BasicSetting.SAVE_PERSONAL_DATA) !value else value
 }

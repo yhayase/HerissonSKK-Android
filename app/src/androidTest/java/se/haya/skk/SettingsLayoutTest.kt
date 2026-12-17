@@ -125,8 +125,8 @@ class SettingsLayoutTest {
         )
         assertBasicPage(
             page = "学習と補完",
-            label = "変換結果を学習する",
-            summary = "登録した語と候補の使用履歴を保存します",
+            label = "追加学習を停止する",
+            summary = instrumentation.targetContext.getString(R.string.save_personal_data_explanation),
         )
     }
 

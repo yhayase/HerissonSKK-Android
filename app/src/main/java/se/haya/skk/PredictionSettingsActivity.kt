@@ -6,7 +6,6 @@ import androidx.preference.PreferenceCategory
 import androidx.preference.PreferenceFragmentCompat
 import androidx.preference.SwitchPreferenceCompat
 import se.haya.skk.core.PredictionOptions
-import se.haya.skk.settings.BasicSetting
 import se.haya.skk.settings.KeyboardPredictionSettings
 import se.haya.skk.settings.PredictionFeature
 import se.haya.skk.settings.PredictionKeyboard
@@ -113,6 +112,7 @@ class PredictionSettingsFragment : PreferenceFragmentCompat() {
                 SwitchPreferenceCompat(context).apply {
                     key = PredictionSettingsStore.featureKey(keyboard, feature)
                     title = feature.label
+                    summary = feature.description
                     isSingleLineTitle = false
                     widgetLayoutResource = R.layout.preference_widget_material_switch
                     isPersistent = false
@@ -129,14 +129,7 @@ class PredictionSettingsFragment : PreferenceFragmentCompat() {
         refresh()
     }
 
-    override fun onResume() {
-        super.onResume()
-        refresh()
-    }
-
     internal fun refresh() {
-        val globalLearning = requireContext().getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
-            .getBoolean(BasicSetting.SAVE_PERSONAL_DATA.preferenceKey, BasicSetting.SAVE_PERSONAL_DATA.defaultValue)
         profileRows.forEach { (keyboard, row) ->
             val settings = activitySettings.draft.getValue(keyboard)
             val options = settings.options
@@ -144,15 +137,6 @@ class PredictionSettingsFragment : PreferenceFragmentCompat() {
             featureRows.getValue(keyboard).forEach { (feature, preference) ->
                 preference.isVisible = settings.profile == PredictionProfile.CUSTOM
                 preference.isChecked = feature.read(options)
-                val unavailable = when {
-                    feature == PredictionFeature.CONTINUATION && !options.vocabulary &&
-                        !(options.learning && globalLearning) -> "内蔵語彙または予測の履歴を有効にしてください。"
-                    (feature == PredictionFeature.LEARNING || feature == PredictionFeature.KATAKANA) && !globalLearning ->
-                        "「学習と補完」で「変換結果を学習する」を有効にしてください。"
-                    else -> null
-                }
-                preference.isEnabled = unavailable == null
-                preference.summary = unavailable ?: feature.description
             }
         }
     }
