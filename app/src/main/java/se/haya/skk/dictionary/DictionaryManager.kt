@@ -777,7 +777,8 @@ class DictionaryManager(
         val ids = metadata.sources.map { it.id }.toSet()
         val fallbacks = if (metadata.allowFallback) fallbackSystems.filterNot { it.id in ids } else emptyList()
         val sqlite = SQLiteSkkDictionary(repository, metadata, fallbacks)
-        return Published(DateSkkDictionary(NumericSkkDictionary(sqlite), dateClock, dateZoneProvider), DictionaryManagerStatus.Ready(),
+        val numeric = NumericSkkDictionary(sqlite, predictionsIncludeUsage = true)
+        return Published(DateSkkDictionary(numeric, dateClock, dateZoneProvider), DictionaryManagerStatus.Ready(),
             fallbacks.associate { it.id to it.generation }, published.inputEpoch, sqlite = sqlite)
     }
 

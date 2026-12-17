@@ -27,6 +27,7 @@ import se.haya.skk.core.dictionary.SkkDictionaryDocument
 import se.haya.skk.core.dictionary.SkkDictionaryEncoding
 import se.haya.skk.core.dictionary.SkkDictionaryEntry
 import se.haya.skk.dictionary.SQLiteDictionaryRepository
+import se.haya.skk.dictionary.DictionaryManager
 import se.haya.skk.dictionary.SQLiteSkkDictionary
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -79,6 +80,35 @@ class PredictionPrefixIntegrationTest {
                 val page = checkNotNull(session.view.prediction)
                 assertEquals(keys, null, page.failure)
                 assertTrue(keys, page.items.any { it.committedText == expected && it.replaceLength == keys.length - 1 })
+                session.close()
+            }
+        }
+    }
+
+    @Test fun `辞書管理器を通す直接予測で候補ごとの使用順再取得が遅延読込の上限を使い切らない`() {
+        val name = "prediction-usage-" + UUID.randomUUID() + ".db"
+        databases += name
+        val repository = SQLiteDictionaryRepository(context, name)
+        DictionaryManager(repository, direct, direct).use { manager ->
+            // 5通りの読みで計320候補。候補ごとに再照会すると遅延読込の上限256回を超えます。
+            val entries = listOf("あか", "あき", "あく", "あけ", "あこ", "か", "き", "く", "け", "こ",
+                "な", "に", "ぬ", "ね", "の").map { reading ->
+                SkkDictionaryEntry(reading, List(64) { SkkDictionaryCandidate("候補$reading$it") })
+            }
+            repository.importSystem("system", "試験辞書", SkkDictionaryDocument(entries, SkkDictionaryEncoding.UTF8))
+            manager.loadAsync()
+            for (keys in listOf("ak", "k", "n")) {
+                val connection = BaseInputConnection(View(context), true)
+                Selection.setSelection(connection.editable, 0)
+                val session = EditorSession(1, connection, false, true, 0, 0, manager,
+                    screenPredictionEnabled = true, dictionaryExecutor = direct, callbackExecutor = direct,
+                    touchPredictionOptions = PredictionOptions(direct = true))
+                session.setTouchCandidatePresentation(true)
+                keys.forEach { session.handleTouchText(it.toString()) }
+                val page = checkNotNull(session.view.prediction)
+                assertEquals(keys, null, page.failure)
+                assertTrue(keys, page.items.isNotEmpty())
+                assertTrue(keys, page.items.all { it.replaceLength == keys.length - 1 })
                 session.close()
             }
         }
