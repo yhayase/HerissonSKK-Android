@@ -57,6 +57,23 @@ class PredictionHistoryTest {
         }
     }
 
+    @Test fun `統計記録の停止は待機中の予測履歴を取り消し個人辞書の保存許可は保つ`() {
+        manager.loadAsync()
+        drain()
+        val input = manager.captureInputWriteContext()
+        val skkPermit = requireNotNull(manager.personalDataPolicy.request(true))
+        val results = mutableListOf<PersonalWriteResult>()
+        fun save() = manager.recordPredictionHistory("はな", "花", null, false, true, input) { results.add(it) }
+        save()
+        manager.predictionStatsPolicy.setAllowed(false)
+        save()
+        manager.predictionStatsPolicy.setAllowed(true)
+        drain()
+        assertEquals(List(2) { PersonalWriteResult.Failed(PersonalWriteFailure.POLICY_REJECTED) }, results)
+        assertTrue(manager.personalDataPolicy.accepts(skkPermit))
+        assertTrue(manager.readBlocking { manager.allPredictionHistory() }.isEmpty())
+    }
+
     @Test fun `保護入力と許可の取り消しと消去前の入力世代からの保存を拒否する`() {
         manager.loadAsync()
         drain()

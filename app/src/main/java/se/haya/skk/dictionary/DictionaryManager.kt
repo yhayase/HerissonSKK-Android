@@ -244,6 +244,9 @@ class DictionaryManager(
         else current.sqlite?.katakanaPredictionHistory(prefix, exact).orEmpty()
     }
 
+    // 個人辞書の書き込み許可を保ったまま、待機中の予測履歴だけを取り消せるようにします。
+    internal val predictionStatsPolicy = PersonalDataPolicy()
+
     @Synchronized
     fun recordPredictionHistory(
         reading: String,
@@ -258,8 +261,9 @@ class DictionaryManager(
     ) {
         check(!closed) { "辞書管理器は閉じています" }
         val permit = personalDataPolicy.request(originAllowsSaving)
-        if (permit == null || !acceptsInputWrite(inputContext)) {
-            val reason = if (permit == null) PersonalWriteFailure.POLICY_REJECTED else PersonalWriteFailure.CONFLICT
+        val statsPermit = predictionStatsPolicy.request(originAllowsSaving)
+        if (permit == null || statsPermit == null || !acceptsInputWrite(inputContext)) {
+            val reason = if (permit == null || statsPermit == null) PersonalWriteFailure.POLICY_REJECTED else PersonalWriteFailure.CONFLICT
             deliver(callback, PersonalWriteResult.Failed(reason))
             return
         }
@@ -267,7 +271,7 @@ class DictionaryManager(
             val saved = runCatching {
                 repository.recordPredictionHistory(reading, surface, previousWord, katakana, suffix, opening) {
                     requireInputWrite(inputContext)
-                    personalDataPolicy.accepts(permit)
+                    personalDataPolicy.accepts(permit) && predictionStatsPolicy.accepts(statsPermit)
                 }
             }
             saved.exceptionOrNull()?.let {

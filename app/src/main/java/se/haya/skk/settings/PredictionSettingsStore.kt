@@ -15,8 +15,7 @@ internal enum class PredictionFeature(val label: String, val description: String
     CONTEXT("文脈で候補を並べ替える", "この入力欄で直前に入力した文字を使って候補を並べ替えます。"),
     DIRECT("直接入力から予測", "候補を選ぶと、直前に入力したかなの一部が候補の文字列に置き換わります。"),
     CONTINUATION("確定後に続きを予測", "確定した文字の後に続く候補を表示します。"),
-    KATAKANA("q で確定したカタカナを候補に出す", "保存済みのカタカナを予測に使います。新しい語の保存には「予測用の個人統計を記録する」が必要です。"),
-    LEARNING("予測用の個人統計を記録する", "選んだ語や、直前の末尾1〜3文字（直接入力を含む）と確定語の組を端末内に記録します。記録をオフにしても、保存済みの統計は予測に使われます。「追加学習を停止する」がオンの間は記録を停止します。"),
+    KATAKANA("q で確定したカタカナを候補に出す", "保存済みのカタカナを予測に使います。新しい語の保存は設定の「学習と補完」にある「予測用の個人統計を記録する」で制御します。"),
     ;
 
     fun read(options: PredictionOptions): Boolean = with(options) {
@@ -26,7 +25,6 @@ internal enum class PredictionFeature(val label: String, val description: String
             DIRECT -> direct
             CONTINUATION -> continuation
             KATAKANA -> katakana
-            LEARNING -> learning
         }
     }
 
@@ -37,7 +35,6 @@ internal enum class PredictionFeature(val label: String, val description: String
             DIRECT -> copy(direct = enabled)
             CONTINUATION -> copy(continuation = enabled)
             KATAKANA -> copy(katakana = enabled)
-            LEARNING -> copy(learning = enabled)
         }
     }
 }
@@ -48,7 +45,7 @@ internal data class KeyboardPredictionSettings(
 ) {
     val options: PredictionOptions get() = when (profile) {
         PredictionProfile.TRADITIONAL -> PredictionOptions.TRADITIONAL
-        PredictionProfile.EXTENDED -> PredictionOptions.EXTENDED
+        PredictionProfile.EXTENDED -> PredictionOptions.EXTENDED.copy(learning = false)
         PredictionProfile.CUSTOM -> custom ?: PredictionOptions.TRADITIONAL
     }
 
@@ -66,8 +63,17 @@ internal enum class PredictionKeyboard(val prefix: String, val label: String) {
 internal object PredictionSettingsStore {
     private const val PREFS = "prediction_settings"
 
-    fun read(context: Context, physical: Boolean): PredictionOptions =
-        readProfiles(context).getValue(if (physical) PredictionKeyboard.PHYSICAL else PredictionKeyboard.TOUCH).options
+    fun read(context: Context, physical: Boolean): PredictionOptions {
+        val options = readProfiles(context)
+            .getValue(if (physical) PredictionKeyboard.PHYSICAL else PredictionKeyboard.TOUCH).options
+        return options.copy(learning = options.enabled && BasicSetting.SAVE_PERSONAL_DATA.read(context) &&
+            BasicSetting.RECORD_PREDICTION_STATS.read(context))
+    }
+
+    internal fun legacyRecordingDefault(context: Context): Boolean {
+        val stored = preferences(context).all
+        return PredictionKeyboard.entries.none { stored["${it.prefix}_learning"] == false }
+    }
 
     fun readProfiles(context: Context): Map<PredictionKeyboard, KeyboardPredictionSettings> {
         val stored = preferences(context).all

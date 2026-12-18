@@ -7,6 +7,7 @@ import androidx.preference.ListPreference
 import androidx.preference.SwitchPreferenceCompat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -15,6 +16,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import se.haya.skk.core.PredictionOptions
+import se.haya.skk.settings.BasicSetting
+import se.haya.skk.settings.PredictionKeyboard
 import se.haya.skk.settings.PredictionProfile
 import se.haya.skk.settings.PredictionSettingsStore
 
@@ -44,13 +47,11 @@ class PredictionSettingsActivityTest {
         val katakana = requireNotNull(fragment.findPreference<SwitchPreferenceCompat>("touch_katakana"))
         val direct = requireNotNull(fragment.findPreference<SwitchPreferenceCompat>("touch_direct"))
         val continuation = requireNotNull(fragment.findPreference<SwitchPreferenceCompat>("touch_continuation"))
-        val learning = requireNotNull(fragment.findPreference<SwitchPreferenceCompat>("touch_learning"))
+        assertNull(fragment.findPreference<SwitchPreferenceCompat>("touch_learning"))
+        assertNull(fragment.findPreference<SwitchPreferenceCompat>("physical_learning"))
         assertTrue(katakana.isVisible && katakana.isEnabled)
         assertTrue(direct.isEnabled)
         assertTrue(continuation.isEnabled)
-        assertTrue(learning.isEnabled)
-        assertFalse(learning.isChecked)
-        assertEquals("予測用の個人統計を記録する", learning.title)
         assertTrue(katakana.callChangeListener(true))
         assertTrue(requireNotNull(fragment.findPreference<ListPreference>("physical_profile"))
             .callChangeListener(PredictionProfile.EXTENDED.name))
@@ -65,8 +66,38 @@ class PredictionSettingsActivityTest {
         assertTrue(activity.isFinishing)
         assertFalse(stored.getBoolean("touch_learning", true))
         assertEquals(PredictionOptions(katakana = true), PredictionSettingsStore.read(activity, physical = false))
-        assertEquals(PredictionOptions.EXTENDED, PredictionSettingsStore.read(activity, physical = true))
+        assertEquals(PredictionOptions.EXTENDED.copy(learning = false), PredictionSettingsStore.read(activity, physical = true))
         restored.pause().stop().destroy()
+    }
+
+    @Test fun `拡張予測からカスタムへの変更は記録設定と独立して保存される`() {
+        val context = RuntimeEnvironment.getApplication()
+        val prefs = context.getSharedPreferences("settings", MODE_PRIVATE)
+        assertTrue(PredictionSettingsStore.initialize(context, mapOf(
+            PredictionKeyboard.TOUCH to PredictionProfile.EXTENDED,
+            PredictionKeyboard.PHYSICAL to PredictionProfile.TRADITIONAL,
+        )))
+        val original = PredictionSettingsStore.readProfiles(context)
+        val draft = original + (PredictionKeyboard.TOUCH to
+            original.getValue(PredictionKeyboard.TOUCH).withProfile(PredictionProfile.CUSTOM))
+        assertTrue(PredictionSettingsStore.save(context, original, draft))
+        assertEquals(draft, PredictionSettingsStore.readProfiles(context))
+        for (recording in listOf(false, true)) {
+            prefs.edit().putBoolean(BasicSetting.RECORD_PREDICTION_STATS.preferenceKey, recording).commit()
+            assertEquals(draft, PredictionSettingsStore.readProfiles(context))
+            assertEquals(PredictionOptions.EXTENDED.copy(learning = recording),
+                PredictionSettingsStore.read(context, physical = false))
+            assertEquals(PredictionOptions.TRADITIONAL, PredictionSettingsStore.read(context, physical = true))
+        }
+    }
+
+    @Test fun `全機能オフのカスタムでは記録設定がオンでも記録しない`() {
+        val context = RuntimeEnvironment.getApplication()
+        val original = PredictionSettingsStore.readProfiles(context)
+        val draft = original + (PredictionKeyboard.PHYSICAL to
+            original.getValue(PredictionKeyboard.PHYSICAL).withProfile(PredictionProfile.CUSTOM))
+        assertTrue(PredictionSettingsStore.save(context, original, draft))
+        assertEquals(PredictionOptions.TRADITIONAL, PredictionSettingsStore.read(context, physical = true))
     }
 
     private fun PredictionSettingsActivity.page() =

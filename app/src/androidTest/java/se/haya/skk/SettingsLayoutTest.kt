@@ -26,18 +26,21 @@ import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.contrib.RecyclerViewActions
 import androidx.test.espresso.matcher.ViewMatchers.hasDescendant
 import androidx.test.espresso.matcher.ViewMatchers.isAssignableFrom
+import androidx.test.espresso.matcher.ViewMatchers.isChecked
 import androidx.test.espresso.matcher.ViewMatchers.isCompletelyDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.isDescendantOfA
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.isEnabled
 import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
 import androidx.test.espresso.matcher.ViewMatchers.withId
+import androidx.test.espresso.matcher.ViewMatchers.withParent
 import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.espresso.util.TreeIterables
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.hamcrest.Matcher
 import org.hamcrest.Matchers.allOf
+import org.hamcrest.Matchers.not
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -127,7 +130,27 @@ class SettingsLayoutTest {
             page = "学習と補完",
             label = "追加学習を停止する",
             summary = instrumentation.targetContext.getString(R.string.save_personal_data_explanation),
+            additionalLabel = "予測用の個人統計を記録する",
         )
+    }
+
+    @Test fun pauseLearningTemporarilyUnchecksAndDisablesStatistics() {
+        openSettings()
+        openPage("学習と補完")
+        val pause = onView(withText("追加学習を停止する"))
+        val title = withText("予測用の個人統計を記録する")
+        val row = allOf(withParent(preferenceList), hasDescendant(title))
+        val statistics = onView(allOf(withId(androidx.preference.R.id.switchWidget), isDescendantOfA(row)))
+        statistics.check(matches(allOf(isEnabled(), isChecked())))
+        pause.perform(click())
+        statistics.check(matches(allOf(not(isEnabled()), not(isChecked()))))
+        pause.perform(click())
+        statistics.check(matches(allOf(isEnabled(), isChecked())))
+        onView(title).perform(click())
+        pause.perform(click())
+        statistics.check(matches(allOf(not(isEnabled()), not(isChecked()))))
+        pause.perform(click())
+        statistics.check(matches(allOf(isEnabled(), not(isChecked()))))
     }
 
     @Test fun systemAndToolbarBackPreserveUnsavedSettingsUntilDiscard() {
@@ -190,11 +213,12 @@ class SettingsLayoutTest {
         }
     }
 
-    private fun assertBasicPage(page: String, label: String, summary: String) {
+    private fun assertBasicPage(page: String, label: String, summary: String, additionalLabel: String? = null) {
         openPage(page)
         val chrome = assertChrome(page)
         assertVisibleText(label)
         assertVisibleText(summary)
+        additionalLabel?.let(::assertVisibleText)
         assertNoCategorySpinner()
         assertChrome(page, chrome)
         capture("settings-basic-${page.hashCode()}")

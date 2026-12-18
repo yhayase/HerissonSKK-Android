@@ -9,7 +9,7 @@ import java.io.File
 import java.util.concurrent.Executor
 import se.haya.skk.core.BasicSkkAction
 import se.haya.skk.core.DictionaryQuery
-import se.haya.skk.core.PredictionOptions
+import se.haya.skk.settings.BasicSetting
 import se.haya.skk.core.dictionary.*
 import se.haya.skk.dictionary.BuiltinDictionary
 import se.haya.skk.dictionary.DictionaryManager
@@ -130,10 +130,11 @@ class CandidateLearningPersistenceServiceTest {
         for (mode in listOf("予測のみ停止", "全体停止", "入力先の学習禁止")) {
             withService { service, manager, _ ->
                 val profiles = PredictionSettingsStore.readProfiles(service)
-                val custom = KeyboardPredictionSettings(PredictionProfile.CUSTOM,
-                    PredictionOptions.EXTENDED.copy(learning = mode != "予測のみ停止"))
+                val extended = KeyboardPredictionSettings(PredictionProfile.EXTENDED)
+                service.getSharedPreferences("settings", 0).edit()
+                    .putBoolean(BasicSetting.RECORD_PREDICTION_STATS.preferenceKey, mode != "予測のみ停止").commit()
                 assertTrue(PredictionSettingsStore.save(service, profiles,
-                    profiles + (PredictionKeyboard.PHYSICAL to custom)))
+                    profiles + (PredictionKeyboard.PHYSICAL to extended)))
                 manager.recordPredictionHistory("れぷら", "レプラ", null, true, true,
                     manager.captureInputWriteContext()) {}
                 val before = manager.allPredictionHistory()

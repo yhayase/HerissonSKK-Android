@@ -302,9 +302,9 @@ class SetupFragment : PreferenceFragmentCompat() {
             }
         }
         category.addPreference(Preference(context).apply {
-            title = "拡張予測の動作と学習"
+            title = "拡張予測の動作と個人統計"
             summary = "${PredictionFeature.DIRECT.description}\n" +
-                "選んだ語や直前の文脈を端末内に記録し、予測に使います。追加学習を停止しても、保存済みの統計は使われます。"
+                "選んだ語や直前の文脈を端末内に記録し、予測に使います。記録は設定の「学習と補完」にある「予測用の個人統計を記録する」で変更できます。記録を停止しても、保存済みの統計は使われます。"
             isSelectable = false
             isIconSpaceReserved = false
         })

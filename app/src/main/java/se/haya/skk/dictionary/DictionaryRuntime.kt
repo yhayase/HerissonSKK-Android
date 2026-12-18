@@ -1,6 +1,7 @@
 package se.haya.skk.dictionary
 
 import android.content.Context
+import se.haya.skk.settings.BasicSetting
 
 /** IME と設定画面で同じ公開済み世代を利用します。Activity は保持しません。 */
 object DictionaryRuntime {
@@ -13,10 +14,8 @@ object DictionaryRuntime {
             listOf(BuiltinDictionary.source)
         } else emptyList(),
     ).also {
-        it.personalDataPolicy.setAllowed(
-            context.applicationContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
-                .getBoolean("save_personal_data", true),
-        )
+        it.personalDataPolicy.setAllowed(BasicSetting.SAVE_PERSONAL_DATA.read(context))
+        it.predictionStatsPolicy.setAllowed(BasicSetting.RECORD_PREDICTION_STATS.read(context))
         instance = it
         it.loadAsync()
     }

@@ -17,6 +17,7 @@ import se.haya.skk.dictionary.PersonalDataPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -183,6 +184,28 @@ class BasicSettingsStoreTest {
         assertTrue(personal.savedValue)
         assertTrue(personal.visibleValue)
         assertTrue(prefs.getBoolean("save_personal_data", false))
+    }
+
+    @Test fun `個人統計の保存に失敗しても記録を停止し再試行の成功後だけ再開する`() {
+        val key = BasicSetting.RECORD_PREDICTION_STATS
+        val prefs = preferences()
+        val worker = ManualExecutor()
+        val policy = PersonalDataPolicy()
+        var fail = true
+        val store = BasicSettingsStore(prefs, worker, Executor { it.run() },
+            { error("個人辞書の学習許可は変更しません") },
+            { editor -> if (fail) { editor.apply(); false } else editor.commit() },
+            setStatsAllowed = policy::setAllowed)
+        store.saveBatch(mapOf(key to false)) { assertFalse(it) }
+        assertNull(policy.request(true))
+        worker.runAll()
+        assertTrue(store.snapshot().getValue(key).savedValue)
+        assertFalse(store.snapshot().getValue(key).visibleValue)
+        fail = false
+        store.saveBatch(mapOf(key to true)) { assertTrue(it) }
+        assertNull(policy.request(true))
+        worker.runAll()
+        assertTrue(policy.request(true) != null)
     }
 
     @Test fun `回転中の保存失敗は停止中と未保存を表示し再試行できる`() {
