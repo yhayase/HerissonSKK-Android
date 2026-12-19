@@ -1,5 +1,6 @@
 package se.haya.skk.core.dictionary
 
+import se.haya.skk.core.PredictionHistoryEntry
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
@@ -11,6 +12,62 @@ import org.junit.Test
 
 class CompleteDictionaryBackupCodecTest {
     private val codec = CompleteDictionaryBackupCodec()
+
+    @Test fun `予測履歴の偽のカタカナ指定と不正な集計と旧版への混入を拒否する`() {
+        val valid = PredictionHistoryEntry("かな", "カナ", lastUsedSequence = 1, katakana = true)
+        fun write(entry: PredictionHistoryEntry, version: Int = 6) {
+            codec.write(sequenceOf(
+                BackupRecord.Header(COMPLETE_DICTIONARY_BACKUP_FORMAT, version, "test"),
+                BackupRecord.Source("personal", "個人", BackupSourceKind.PERSONAL, 0, true, 0),
+                BackupRecord.SourceVersion("personal", 0),
+                BackupRecord.History(entry),
+                BackupRecord.End(1, 0, 0, 1, historyCount = 1),
+            ), ByteArrayOutputStream())
+        }
+        write(valid)
+        for (entry in listOf(
+            valid.copy(count = 0), valid.copy(lastUsedSequence = 0), valid.copy(surface = "仮名"),
+            valid.copy(previousWord = "前"), valid.copy(reading = "か".repeat(129)),
+            valid.copy(katakana = false, surface = "複数 の 語"),
+        )) assertThrows(CompleteDictionaryBackupException::class.java) { write(entry) }
+        assertThrows(CompleteDictionaryBackupException::class.java) { write(valid, 5) }
+    }
+
+    @Test fun `版7の予測履歴は不正な末尾と集計種別の重複と同一行の重複を拒否する`() {
+        val records = listOf(
+            BackupRecord.Header(COMPLETE_DICTIONARY_BACKUP_FORMAT, 7, "test"),
+            BackupRecord.Source("personal", "個人", BackupSourceKind.PERSONAL, 0, true, 0),
+            BackupRecord.SourceVersion("personal", 0),
+            BackupRecord.History(PredictionHistoryEntry("かな", "カナ", suffix = "甲😀乙", lastUsedSequence = 1)),
+            BackupRecord.End(1, 0, 0, 1, historyCount = 1),
+        )
+        val output = ByteArrayOutputStream()
+        codec.write(records.asSequence(), output)
+        val valid = output.toString(Charsets.UTF_8.name())
+        for (invalid in listOf(
+            valid.replace("甲😀乙", ""),
+            valid.replace("甲😀乙", "甲😀乙丙"),
+            valid.replace("甲😀乙", "か\u3099"),
+            valid.replace("甲😀乙", "甲 乙"),
+            valid.replace("\"opening\":false", "\"opening\":true"),
+            valid.replace("\"previousWord\":null", "\"previousWord\":\"前\""),
+            valid.replace("\"katakana\":false", "\"katakana\":true"),
+        )) {
+            assertEquals(CompleteDictionaryBackupError.INVALID_VALUE,
+                assertThrows(CompleteDictionaryBackupException::class.java) {
+                    codec.validate(invalid.byteInputStream()) {}
+                }.error)
+        }
+        val historyLine = valid.lineSequence().first { "\"type\":\"history\"" in it }
+        val duplicate = valid.replace(historyLine, "$historyLine\n$historyLine")
+        assertEquals(CompleteDictionaryBackupError.DUPLICATE_IDENTITY,
+            assertThrows(CompleteDictionaryBackupException::class.java) { codec.validate(duplicate.byteInputStream()) {} }.error)
+        assertEquals(CompleteDictionaryBackupError.INVALID_VALUE,
+            assertThrows(CompleteDictionaryBackupException::class.java) {
+                codec.write((listOf(BackupRecord.Header(COMPLETE_DICTIONARY_BACKUP_FORMAT, 6, "test")) + records.drop(1))
+                    .asSequence(), ByteArrayOutputStream())
+            }.error)
+    }
 
     @Test
     fun `全レコードを特殊文字と null を保って往復する`() {
@@ -132,7 +189,7 @@ class CompleteDictionaryBackupCodecTest {
             "{\"type\":\"header\",\"format\":\"$COMPLETE_DICTIONARY_BACKUP_FORMAT\",\"version\":1,\"producerVersion\":\"x\",\"extra\":0}\n" to CompleteDictionaryBackupError.UNKNOWN_FIELD,
             "{\"type\":\"header\",\"type\":\"header\",\"format\":\"$COMPLETE_DICTIONARY_BACKUP_FORMAT\",\"version\":1,\"producerVersion\":\"x\"}\n" to CompleteDictionaryBackupError.DUPLICATE_FIELD,
             "{\"type\":\"header\",\"format\":\"$COMPLETE_DICTIONARY_BACKUP_FORMAT\",\"version\":1.0,\"producerVersion\":\"x\"}\n" to CompleteDictionaryBackupError.INVALID_JSON,
-            "{\"type\":\"header\",\"format\":\"$COMPLETE_DICTIONARY_BACKUP_FORMAT\",\"version\":6,\"producerVersion\":\"x\"}\n" to CompleteDictionaryBackupError.UNSUPPORTED_VERSION,
+            "{\"type\":\"header\",\"format\":\"$COMPLETE_DICTIONARY_BACKUP_FORMAT\",\"version\":${COMPLETE_DICTIONARY_BACKUP_VERSION + 1},\"producerVersion\":\"x\"}\n" to CompleteDictionaryBackupError.UNSUPPORTED_VERSION,
         )
 
         invalid.forEach { (text, expected) ->

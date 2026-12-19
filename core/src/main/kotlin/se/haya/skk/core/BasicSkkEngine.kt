@@ -39,6 +39,7 @@ data class DictionaryCandidate(
     val annotationIsPersonal: Boolean = false,
     val entrySection: SkkDictionarySection? = null,
     val dateExpression: Boolean = false,
+    val predictionOnly: Boolean = false,
 )
 
 /** 数値・日付展開後の表示候補を、永続化用の元辞書候補へ結びます。 */
@@ -64,7 +65,9 @@ data class CompletionConfig(
 /** 入力済み部分と、入力先へまだ反映しない提案部分を分離した表示です。 */
 data class DynamicCompletionView(val prefix: String, val suffix: String)
 
-/** 画面用の前方一致候補です。未判定を候補なしへ読み替えません。 */
+enum class PredictionPhase { READING, DIRECT, CONTINUATION }
+
+/** 画面用の予測候補です。未判定を候補なしへ読み替えません。 */
 data class PredictionView(
     val items: List<PredictionCandidate> = emptyList(),
     val fallbackText: String? = null,
@@ -75,7 +78,11 @@ data class PredictionView(
     val canNextPage: Boolean = false,
     val loadingMore: Boolean = false,
     val hasMore: Boolean = false,
-)
+    val phase: PredictionPhase = PredictionPhase.READING,
+    val physical: Boolean = false,
+) {
+    val replacesDirectInput: Boolean get() = phase == PredictionPhase.DIRECT
+}
 
 /**
  * フェーズ 2 用の同期辞書境界です。
@@ -92,6 +99,12 @@ fun interface BasicSkkDictionary {
 
     /** 数値・送り展開後の確定文字列に対応する使用順です。 */
     fun predictionUsage(target: PredictionHistoryTarget): Long? = null
+
+    fun predictionHistory(prefix: String, previousWord: String? = null, exact: Boolean = false): List<PredictionHistoryEntry> =
+        emptyList()
+    fun katakanaPredictionHistory(prefix: String, exact: Boolean = false): List<PredictionHistoryEntry> =
+        predictionHistory(prefix, exact = exact).filter { it.katakana }
+    fun allPredictionHistory(): List<PredictionHistoryEntry>? = null
 
     /** 公開済みのメモリー内スナップショットから、前方一致する見出し語を返します。 */
     fun complete(query: CompletionQuery): List<String> = emptyList()
@@ -156,10 +169,11 @@ sealed interface BasicSkkAction {
         val expectedCandidate: PredictionCandidate? = null,
         val expectedView: PredictionView? = null,
     ) : BasicSkkAction
-    /** 現在の候補集合にある絶対位置を、タッチ等の明示操作で確定します。 */
+    /** 現在の候補集合にある絶対位置を確定します。 */
     data class SelectCandidate(
         val index: Int,
         val expectedCandidate: DictionaryCandidate? = null,
+        val explicit: Boolean = true,
     ) : BasicSkkAction
     data object ToDirect : BasicSkkAction
     data object ToFullwidth : BasicSkkAction
@@ -224,6 +238,9 @@ data class BasicSkkResult(
     val view: BasicSkkView,
     val notice: String? = null,
     val effects: List<BasicSkkEffect> = emptyList(),
+    val predictionCommit: PredictionHistoryEntry? = null,
+    /** 次の入力に伴って暗黙に確定した範囲の終端です。後続の文字は履歴に使えます。 */
+    val implicitCandidatePrefixLength: Int = 0,
 )
 
 /**
@@ -244,6 +261,7 @@ class BasicSkkEngine(
     private val candidatePageCapacityProvider: ((List<DictionaryCandidate>, Int) -> Int)? = null,
     private val touchCandidatePageCapacityProvider:
         ((List<DictionaryCandidate>, Int, Boolean, Boolean) -> TouchCandidatePageMeasurement)? = null,
+    private val physicalPredictionPageCapacityProvider: ((List<DictionaryCandidate>, Int) -> Int?)? = null,
 ) {
     constructor(dictionary: BasicSkkDictionary) : this(dictionary, RegistrationPolicy())
 
@@ -284,6 +302,21 @@ class BasicSkkEngine(
     private var completionCycle: CompletionCycle? = null
     private var dynamicCompletion: String? = null
     private var touchPredictionEnabled = false
+    private var legacyReadingPrediction = true
+    private var predictionOptions = PredictionOptions.EXTENDED
+    private var physicalPrediction = false
+    private var screenContext: ScreenPredictionContext? = null
+    private var idlePredictionQuery: ScreenPredictionQuery? = null
+
+    fun configureScreenPrediction(context: ScreenPredictionContext?, idleQuery: ScreenPredictionQuery? = null,
+        legacyReading: Boolean = false, options: PredictionOptions = PredictionOptions.EXTENDED,
+        physical: Boolean = false) {
+        legacyReadingPrediction = legacyReading
+        predictionOptions = options
+        physicalPrediction = physical
+        screenContext = context
+        idlePredictionQuery = idleQuery
+    }
     private var prediction: PredictionView? = null
     private var predictionDemand = PredictionDemand()
     private var predictionDemandEpoch = 0L
@@ -475,15 +508,45 @@ class BasicSkkEngine(
     }
 
     private fun refreshPrediction() {
-        if (!touchPredictionEnabled || deletion != null || registrations.lastOrNull()?.savingToken != null ||
-            phase != InputPhase.READING && phase != InputPhase.ABBREV ||
-            okuriBoundary != null || okuriConsonant != null || okuriText().isNotEmpty() ||
-            buffer.text.isEmpty() && romanizer.pending.isEmpty()) {
+        val pending = romanizer.pending
+        val idle = idlePredictionQuery?.takeIf {
+            val pendingRequest = it.direct && it.typed.isEmpty()
+            phase == InputPhase.IDLE && registrations.isEmpty() &&
+                pendingRequest == pending.isNotEmpty()
+        }
+        if ((!touchPredictionEnabled && !physicalPrediction) ||
+            physicalPrediction && (registrations.isNotEmpty() || phase == InputPhase.ABBREV || completionCycle != null) ||
+            deletion != null || registrations.lastOrNull()?.savingToken != null ||
+            !legacyReadingPrediction && screenContext == null ||
+            idle == null && (phase != InputPhase.READING && phase != InputPhase.ABBREV ||
+                okuriBoundary != null || okuriConsonant != null || okuriText().isNotEmpty() ||
+                buffer.text.isEmpty() && romanizer.pending.isEmpty())) {
             clearPredictionDemand()
             return
         }
         val abbrev = phase == InputPhase.ABBREV
-        val prefixes = if (abbrev || romanizer.pending.isEmpty()) listOf(buffer.text) else {
+        val pendingDirect = idle != null && pending.isNotEmpty()
+        val idleScreen = if (pendingDirect) {
+            when (val expansion = romanRuleSet.possibleDirectOutputs(pending, PredictionQuery.MAX_PREFIXES)) {
+                is RomanPredictionExpansion.Complete -> {
+                    if (expansion.outputs.isEmpty()) {
+                        clearPredictionDemand()
+                        return
+                    }
+                    checkNotNull(idle).copy(
+                        typed = pending, alternativePrefixes = expansion.outputs, options = predictionOptions,
+                    )
+                }
+                RomanPredictionExpansion.Indeterminate -> {
+                    clearPredictionDemand()
+                    prediction = PredictionView(failure = PredictionSearchFailure.WORK_LIMIT,
+                        phase = PredictionPhase.DIRECT, physical = physicalPrediction)
+                    return
+                }
+            }
+        } else idle?.copy(options = predictionOptions)
+        val prefixes = if (idleScreen != null) idleScreen.prefixes
+        else if (abbrev || romanizer.pending.isEmpty()) listOf(buffer.text) else {
             when (val expansion = romanRuleSet.possibleOutputs(
                 romanizer.pending, PredictionQuery.MAX_PREFIXES,
             )) {
@@ -508,17 +571,25 @@ class BasicSkkEngine(
                 }
             }
         }
-        if (prefixes.isEmpty()) return
-        val fallback = if (abbrev) buffer.text else
+        if (prefixes.isEmpty() && idleScreen?.typed != "") {
+            clearPredictionDemand()
+            return
+        }
+        val fallback = if (idle != null || physicalPrediction) null else if (abbrev) buffer.text else
             renderKana(buffer.text, readingStartMode) + romanizer.pending
         val query = PredictionQuery(
-            prefix = prefixes.first(),
+            prefix = prefixes.firstOrNull().orEmpty(),
             abbrev = abbrev,
-            commonReading = touchReading,
+            commonReading = idle?.direct == true || touchReading,
             alternativePrefixes = prefixes.drop(1),
             limit = PREDICTION_BATCH_SIZE,
+            screen = idleScreen ?: screenContext?.takeIf { !abbrev }?.let {
+                ScreenPredictionQuery(it, buffer.text + romanizer.pending,
+                    alternativePrefixes = prefixes.takeIf { romanizer.pending.isNotEmpty() }.orEmpty(),
+                    options = predictionOptions)
+            },
         )
-        val key = PredictionDemandKey(query, fallback, mode, readingStartMode, phase, predictionDemandEpoch)
+        val key = PredictionDemandKey(query, fallback, mode, readingStartMode, phase, predictionDemandEpoch, physicalPrediction)
         if (predictionDemand.key != key) {
             predictionDemand = PredictionDemand(key = key, awaitingResult = true)
             prediction = null
@@ -541,20 +612,29 @@ class BasicSkkEngine(
                             break
                         }
                         finishPredictionBatch(PredictionView(
-                            items = found.items.take(limit).map(::renderPredictionItem),
+                            items = java.util.Collections.unmodifiableList(found.items.take(limit).map(::renderPredictionItem)),
                             hasMore = found.hasMore && limit < PredictionQuery.MAX_RESULTS,
                             loadingMore = previous?.loadingMore == true,
+                            phase = key.presentationPhase,
+                            physical = key.physical,
                         ))
                     }
                     PredictionSearchResult.ConfirmedEmpty -> {
                         if (previous == null || previous.items.isEmpty()) {
-                            finishPredictionBatch(PredictionView(fallbackText = key.fallbackText))
+                            if (key.presentationPhase == PredictionPhase.CONTINUATION) {
+                                prediction = null
+                                predictionDemand = predictionDemand.copy(awaitingResult = false, requestedStart = null)
+                            } else {
+                                finishPredictionBatch(PredictionView(fallbackText = key.fallbackText,
+                                    phase = key.presentationPhase, physical = key.physical))
+                            }
                         } else failPredictionRequest(PredictionSearchFailure.UNAVAILABLE)
                     }
                     is PredictionSearchResult.Indeterminate -> {
                         if (found.failure == PredictionSearchFailure.PENDING) {
                             if (previous == null || previous.items.isEmpty()) {
-                                prediction = PredictionView(failure = found.failure)
+                                prediction = PredictionView(failure = found.failure, phase = key.presentationPhase,
+                                    physical = key.physical)
                             }
                             break
                         }
@@ -580,7 +660,10 @@ class BasicSkkEngine(
 
     private fun failPredictionRequest(failure: PredictionSearchFailure) {
         predictionDemand = predictionDemand.copy(awaitingResult = false, requestedStart = null)
-        prediction = (prediction ?: PredictionView()).copy(failure = failure, hasMore = false, loadingMore = false)
+        val current = prediction ?: PredictionView(
+            phase = predictionDemand.key?.presentationPhase ?: PredictionPhase.READING,
+            physical = predictionDemand.key?.physical == true)
+        prediction = current.copy(failure = failure, hasMore = false, loadingMore = false)
     }
 
     /** 公開した先頭ページに候補を追加できる場合だけ、次の取得範囲を要求します。 */
@@ -653,6 +736,12 @@ class BasicSkkEngine(
             }
         }
         val remaining = displayed.size - start
+        if (current.physical) {
+            val capacity = (physicalPredictionPageCapacityProvider?.invoke(displayed, start)
+                ?: candidatePageCapacityProvider?.invoke(displayed, start)
+                ?: candidatePageSizeProvider()).coerceAtLeast(1)
+            return TouchCandidatePageMeasurement(capacity.coerceAtMost(remaining), capacity > remaining)
+        }
         fun measure(pageControls: Boolean): TouchCandidatePageMeasurement {
             val measured = measureTouchPageCapacity(displayed, start, pageControls) ?: run {
                 val capacity = candidatePageSizeProvider().coerceAtLeast(1)
@@ -807,7 +896,9 @@ class BasicSkkEngine(
         dynamicCompletion = null
         // 画面予測は非同期で更新します。ここで同期補完を検索すると、読みの表示まで
         // 辞書読込待ちへ巻き戻されるため、画面予測中は補完候補を重ねません。
-        if (touchPredictionEnabled) return
+        if (touchPredictionEnabled && (legacyReadingPrediction || screenContext != null) ||
+            physicalPrediction && screenContext != null && phase == InputPhase.READING &&
+            registrations.isEmpty()) return
         if (!completionConfig.dynamicEnabled || completionCycle != null || deletion != null) return
         if (registrations.lastOrNull()?.savingToken != null) return
         if (phase != InputPhase.READING && phase != InputPhase.ABBREV) return
@@ -1334,7 +1425,7 @@ class BasicSkkEngine(
     }
 
     private fun onLiteral(text: String): Outcome = when (phase) {
-        InputPhase.SELECTING -> commitCandidate(candidateIndex).then(onLiteral(text))
+        InputPhase.SELECTING -> commitCandidate(candidateIndex, explicit = false).then(onLiteral(text))
         InputPhase.ABBREV -> {
             insertBuffer(text)
             Outcome(true)
@@ -1383,9 +1474,9 @@ class BasicSkkEngine(
                 if (character == 'X' && deletionEnabled) return startCandidateDeletion()
                 if (character == ' ') return selectNext()
                 if (character == 'x') return selectPrevious()
-                if (character == '>') return commitCandidate(candidateIndex).then(startSuffix())
+                if (character == '>') return commitCandidate(candidateIndex, explicit = false).then(startSuffix())
             }
-            return commitCandidate(candidateIndex).then(onCharacter(character, interpretCommands))
+            return commitCandidate(candidateIndex, explicit = false).then(onCharacter(character, interpretCommands))
         }
         if (phase == InputPhase.ABBREV) {
             if (interpretCommands && character == ' ') return lookup()
@@ -1689,7 +1780,7 @@ class BasicSkkEngine(
 
     private fun onHalfwidth(): Outcome {
         if (mode == InputMode.DIRECT || mode == InputMode.FULLWIDTH) return Outcome(false)
-        if (phase == InputPhase.SELECTING) return commitCandidate(candidateIndex).then(toggleHalfwidthMode())
+        if (phase == InputPhase.SELECTING) return commitCandidate(candidateIndex, explicit = false).then(toggleHalfwidthMode())
         if (phase == InputPhase.ABBREV) {
             val value = if (buffer.text.all { it.code in 0x21..0x7e || it == ' ' }) {
                 KanaTransforms.toFullwidthAscii(buffer.text)
@@ -1739,7 +1830,7 @@ class BasicSkkEngine(
         EditableBuffer(action.text)
         if (phase == InputPhase.SELECTING) {
             val next = action.copy(boundary = action.boundary || pendingTouchBoundary)
-            return commitCandidate(touchPageStart()).then(onTouchText(next))
+            return commitCandidate(touchPageStart(), explicit = false).then(onTouchText(next))
         }
         var outcome = Outcome(true)
         val boundary = action.boundary || pendingTouchBoundary
@@ -1763,6 +1854,7 @@ class BasicSkkEngine(
         if (phase != InputPhase.READING && phase != InputPhase.ABBREV) return Outcome(true)
         finishPendingIntoBuffer()
         val canonical = TouchKana.canonical(buffer.text)
+        val canRecord = !halfwidth && phase == InputPhase.READING && registrations.isEmpty()
         val output = when {
             halfwidth -> buildString {
                 canonical.forEach { character ->
@@ -1776,7 +1868,7 @@ class BasicSkkEngine(
         }
         clearComposition()
         mode = readingStartMode
-        return Outcome(true, output)
+        return Outcome(true, output, predictionCommit = if (canRecord) katakanaPredictionCommit(canonical, output) else null)
     }
 
     private fun cyclePreviousKana(target: EditableBuffer): Boolean {
@@ -1836,7 +1928,7 @@ class BasicSkkEngine(
                 Outcome(true, pending)
             } else Outcome(true)
             InputPhase.READING -> commitReadingAsToggledKana()
-            InputPhase.SELECTING -> commitCandidate(candidateIndex).then(dispatchSemanticCommand(action))
+            InputPhase.SELECTING -> commitCandidate(candidateIndex, explicit = false).then(dispatchSemanticCommand(action))
             InputPhase.ABBREV -> Outcome(true)
         }
         BasicSkkAction.StartReading -> when (phase) {
@@ -1845,12 +1937,12 @@ class BasicSkkEngine(
                 Outcome(true, pending).then(startReading())
             } else Outcome(true)
             InputPhase.READING -> commitRawReading().then(startReading())
-            InputPhase.SELECTING -> commitCandidate(candidateIndex).then(startReading())
+            InputPhase.SELECTING -> commitCandidate(candidateIndex, explicit = false).then(startReading())
             InputPhase.ABBREV -> Outcome(true)
         }
         BasicSkkAction.StartAbbrev ->
             if (phase == InputPhase.SELECTING) {
-                commitCandidate(candidateIndex).then(startAbbrev())
+                commitCandidate(candidateIndex, explicit = false).then(startAbbrev())
             } else if (phase == InputPhase.IDLE && mode.isKana) {
                 val pending = finishIdlePending()
                 Outcome(true, pending).then(startAbbrev())
@@ -1865,7 +1957,7 @@ class BasicSkkEngine(
                 insertBuffer(">")
                 lookup()
             }
-            InputPhase.SELECTING -> commitCandidate(candidateIndex).then(startSuffix())
+            InputPhase.SELECTING -> commitCandidate(candidateIndex, explicit = false).then(startSuffix())
             InputPhase.ABBREV -> Outcome(true)
         }
         BasicSkkAction.ConvertNext -> when (phase) {
@@ -1893,12 +1985,12 @@ class BasicSkkEngine(
             if (phase == InputPhase.SELECTING && action.index in candidates.indices) {
                 val candidate = candidates[action.index]
                 if (action.expectedCandidate == null || candidate === action.expectedCandidate) {
-                    commitCandidate(action.index)
+                    commitCandidate(action.index, explicit = action.explicit)
                 } else Outcome(true)
             } else Outcome(true)
         BasicSkkAction.ToDirect ->
             if (phase == InputPhase.SELECTING) {
-                commitCandidate(candidateIndex).then(dispatchSemanticCommand(action))
+                commitCandidate(candidateIndex, explicit = false).then(dispatchSemanticCommand(action))
             } else if (phase == InputPhase.READING) {
                 commitReadingForModeSwitch(InputMode.DIRECT)
             } else if (phase == InputPhase.IDLE && mode.isKana) {
@@ -1908,7 +2000,7 @@ class BasicSkkEngine(
             } else Outcome(true)
         BasicSkkAction.ToFullwidth ->
             if (phase == InputPhase.SELECTING) {
-                commitCandidate(candidateIndex).then(dispatchSemanticCommand(action))
+                commitCandidate(candidateIndex, explicit = false).then(dispatchSemanticCommand(action))
             } else if (phase == InputPhase.READING) {
                 commitReadingForModeSwitch(InputMode.FULLWIDTH)
             } else if (phase == InputPhase.IDLE && mode.isKana) {
@@ -1937,17 +2029,19 @@ class BasicSkkEngine(
             readingKey = item.historyTarget.readingKey,
             okuri = item.historyTarget.okuriCondition,
             abbrev = phase == InputPhase.ABBREV,
-            commonReading = touchReading,
+            commonReading = touchReading || current.replacesDirectInput,
         )
-        val effects = if (learningEnabled && registrationPolicy.savingAllowed && registrations.isEmpty()) {
-            val learnedCandidate = DictionaryCandidate(
+        val learnedCandidate = if (item.candidate.predictionOnly) {
+            extensionLearningCandidate(query, item.committedText)
+        } else {
+            item.candidate.copy(
                 text = item.historyTarget.templateText,
-                annotation = item.candidate.annotation,
-                annotationIsPersonal = item.candidate.annotationIsPersonal,
-                entrySection = item.candidate.entrySection,
                 okuriCondition = item.historyTarget.okuriCondition,
-                selection = item.candidate.selection,
+                dateExpression = item.candidate.dateExpression || item.historyTarget.dateExpression,
             )
+        }
+        val effects = if (learnedCandidate != null && learningEnabled &&
+            registrationPolicy.savingAllowed && registrations.isEmpty()) {
             listOf(BasicSkkEffect.LearnCandidate(CandidateCommitRequest(
                 operationId = nextOperationId++,
                 sessionGeneration = registrationPolicy.sessionGeneration,
@@ -1957,9 +2051,25 @@ class BasicSkkEngine(
                 historyTarget = item.historyTarget,
             )))
         } else emptyList()
-        clearComposition()
-        mode = readingStartMode
-        return Outcome(true, item.committedText, effects = effects)
+        if (current.phase == PredictionPhase.READING) {
+            clearComposition()
+            mode = readingStartMode
+        } else {
+            idlePredictionQuery = null
+            if (current.replacesDirectInput) romanizer.reset()
+        }
+        return Outcome(true, item.committedText, effects = effects,
+            predictionCommit = predictionCommit(query, item.candidate, item.committedText, item.historyTarget))
+    }
+
+    private fun extensionLearningCandidate(query: DictionaryQuery, surface: String): DictionaryCandidate? {
+        val reading = query.readingKey
+        if (query.abbrev || query.okuri != null || !isKanaPredictionReading(reading) ||
+            !PredictionHistoryEntry.validWord(surface) ||
+            surface.codePoints().noneMatch { Character.UnicodeScript.of(it) == Character.UnicodeScript.HAN }) return null
+        // 語尾が一致する場合は送りありと送りなしを区別できません。
+        if (TouchKana.canonical(surface).last() == reading.last()) return null
+        return DictionaryCandidate(surface, entrySection = SkkDictionarySection.OKURI_NASI)
     }
 
     private fun setInputMode(target: InputMode): Outcome {
@@ -2026,7 +2136,16 @@ class BasicSkkEngine(
         val registrationQuery: DictionaryQuery
         candidates = try {
             registrationQuery = dictionary.registrationQuery(query)
-            dictionary.lookup(query).toList()
+            val exact = dictionary.lookup(query).toList()
+            if ((touchPredictionEnabled || physicalPrediction) && screenContext != null &&
+                predictionOptions.katakana && registrations.isEmpty() &&
+                !query.abbrev && okuriBoundary == null && PredictionHistoryEntry.validWord(stem)) {
+                val ordinary = exact.mapTo(hashSetOf(), DictionaryCandidate::text)
+                val history = dictionary.katakanaPredictionHistory(stem, exact = true)
+                exact + history.filter { it.katakana && it.reading == stem && ordinary.add(it.surface) }.map {
+                    DictionaryCandidate(it.surface, predictionOnly = true)
+                }
+            } else exact
         } catch (unavailable: DictionaryUnavailableException) {
             selectionReturnState = returnState
             restoreSelectionReturnState()
@@ -2252,7 +2371,7 @@ class BasicSkkEngine(
         selectionRegistrationQuery = null
     }
 
-    private fun commitCandidate(index: Int): Outcome {
+    private fun commitCandidate(index: Int, explicit: Boolean = true): Outcome {
         val candidate = candidates[index]
         val committed = candidate.text + renderedOkuriText()
         val output = committed + conversionSuffix
@@ -2260,7 +2379,8 @@ class BasicSkkEngine(
         val learnedCandidate = candidate.learningTarget?.let {
             DictionaryCandidate(it.templateText, it.annotation, it.okuriCondition, annotationIsPersonal = it.annotationIsPersonal, entrySection = it.entrySection, dateExpression = it.dateExpression)
         } ?: candidate
-        val effects = if (learningEnabled && registrationPolicy.savingAllowed && registrations.isEmpty()) {
+        val effects = if (!candidate.predictionOnly && learningEnabled &&
+            registrationPolicy.savingAllowed && registrations.isEmpty()) {
             listOf(BasicSkkEffect.LearnCandidate(CandidateCommitRequest(
                 operationId = nextOperationId++,
                 sessionGeneration = registrationPolicy.sessionGeneration,
@@ -2276,10 +2396,32 @@ class BasicSkkEngine(
                 ),
             )))
         } else emptyList()
+        val history = if (explicit) predictionCommit(selectedQuery, candidate, committed) else null
         clearComposition()
         mode = readingStartMode
-        return Outcome(true, output, effects = effects)
+        return Outcome(true, output, effects = effects, predictionCommit = history,
+            implicitCandidatePrefixLength = if (explicit) 0 else committed.length)
     }
+
+    private fun predictionCommit(
+        query: DictionaryQuery, candidate: DictionaryCandidate, surface: String,
+        target: PredictionHistoryTarget? = null,
+    ): PredictionHistoryEntry? {
+        if (registrations.isNotEmpty() || query.abbrev || candidate.dateExpression || candidate.learningTarget != null ||
+            target?.dateExpression == true || '#' in query.readingKey || target?.templateText?.contains('#') == true
+        ) return null
+        val reading = query.readingKey
+        val okuriKey = query.okuri != null && SkkDictionarySection.infer(reading) == SkkDictionarySection.OKURI_ARI &&
+            isKanaPredictionReading(reading.dropLast(1))
+        return PredictionHistoryEntry(reading, surface).takeIf {
+            (isKanaPredictionReading(reading) || okuriKey ||
+                reading == surface && isPredictionPunctuation(surface)) && it.isValid()
+        }
+    }
+
+    private fun isKanaPredictionReading(reading: String): Boolean =
+        PredictionHistoryEntry.validWord(reading) && reading.any { it in 'ぁ'..'ゖ' } &&
+            reading.all { it in 'ぁ'..'ゖ' || it == 'ー' }
 
     private fun commitRawReading(): Outcome {
         finishPendingIntoBuffer()
@@ -2316,6 +2458,7 @@ class BasicSkkEngine(
 
     private fun commitReadingAsToggledKana(): Outcome {
         finishPendingIntoBuffer()
+        val reading = buffer.text
         val rendered = when (readingStartMode) {
             InputMode.HIRAGANA -> KanaTransforms.hiraganaToKatakana(buffer.text)
             InputMode.KATAKANA -> buffer.text
@@ -2324,8 +2467,13 @@ class BasicSkkEngine(
         }
         clearComposition()
         mode = readingStartMode
-        return Outcome(true, rendered)
+        return Outcome(true, rendered, predictionCommit = katakanaPredictionCommit(reading, rendered))
     }
+
+    private fun katakanaPredictionCommit(reading: String, surface: String) =
+        PredictionHistoryEntry(reading, surface, katakana = true).takeIf {
+            registrations.isEmpty() && it.isValid()
+        }
 
     private fun finishIdlePending(): String {
         val output = renderKana(romanizer.finish(), mode)
@@ -2509,6 +2657,8 @@ class BasicSkkEngine(
         view = view(),
         notice = outcome.notice,
         effects = outcome.effects,
+        predictionCommit = outcome.predictionCommit,
+        implicitCandidatePrefixLength = outcome.implicitCandidatePrefixLength,
     )
 
     private fun editorReadingView(snapshot: ReadingSnapshot): EditorReadingView {
@@ -2640,12 +2790,19 @@ class BasicSkkEngine(
 
     private data class PredictionDemandKey(
         val query: PredictionQuery,
-        val fallbackText: String,
+        val fallbackText: String?,
         val mode: InputMode,
         val readingStartMode: InputMode,
         val phase: InputPhase,
         val epoch: Long,
-    )
+        val physical: Boolean,
+    ) {
+        val presentationPhase: PredictionPhase get() = when {
+            query.screen?.direct == true -> PredictionPhase.DIRECT
+            query.screen?.typed == "" -> PredictionPhase.CONTINUATION
+            else -> PredictionPhase.READING
+        }
+    }
 
     private data class PredictionDemand(
         val key: PredictionDemandKey? = null,
@@ -2739,17 +2896,21 @@ class BasicSkkEngine(
         val commit: String = "",
         val notice: String? = null,
         val effects: List<BasicSkkEffect> = emptyList(),
+        val predictionCommit: PredictionHistoryEntry? = null,
+        val implicitCandidatePrefixLength: Int = 0,
     ) {
         fun then(next: Outcome) = Outcome(
             handled || next.handled,
             commit + next.commit,
             next.notice ?: notice,
             effects + next.effects,
+            next.predictionCommit ?: predictionCommit,
+            if (next.implicitCandidatePrefixLength != 0) commit.length + next.implicitCandidatePrefixLength
+            else implicitCandidatePrefixLength,
         )
     }
 
     private companion object {
-        const val PREDICTION_BATCH_SIZE = 16
         val AUTO_CONVERSION_ASCII_PUNCTUATION = setOf('.', ',', ']', '}', '?', '!', ';', ':', ')')
         val AUTO_CONVERSION_PUNCTUATION = setOf(
             "、", "。", "．", "，", "？", "」", "！", "；", "：", "）", "”",

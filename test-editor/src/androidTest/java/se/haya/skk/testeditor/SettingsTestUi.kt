@@ -104,3 +104,64 @@ private fun updateTouchKeyVisibility(
                 }
         }) { "設定" in it }
 }
+
+/** 拡張予測が必要な試験だけ、対象キーボードの方式を切り替えます。 */
+internal fun withExtendedPredictionThroughSettings(
+    instrumentation: Instrumentation,
+    physical: Boolean = false,
+    imePackage: String = "se.haya.skk",
+    block: () -> Unit,
+) {
+    var previous: String? = null
+    java.io.Closeable {
+        previous?.let { updatePredictionProfile(instrumentation, physical, imePackage, it) }
+    }.use {
+        updatePredictionProfile(instrumentation, physical, imePackage, "拡張予測") { previous = it }
+        block()
+    }
+}
+
+private fun updatePredictionProfile(
+    instrumentation: Instrumentation,
+    physical: Boolean,
+    imePackage: String,
+    profile: String,
+    beforeChange: (String) -> Unit = {},
+) {
+    val device = UiDevice.getInstance(instrumentation)
+    device.executeShellCommand("am start -W -a android.intent.action.VIEW -f 0x14000000 -n $imePackage/se.haya.skk.SettingsActivity")
+    fun toolbar(title: String) = By.res(imePackage, "settings_top_bar").hasDescendant(By.text(title))
+    val entry = By.text("予測入力")
+    check(device.wait(Until.hasObject(toolbar("設定")), 8000)) {
+        "通常の設定画面がありません"
+    }
+    val list = device.findObject(By.res(imePackage, "recycler_view")) ?: error("設定一覧がありません")
+    val link = list.findObject(entry) ?: list.findInVerticalList(Direction.DOWN) { it.findObject(entry) }
+        ?: error("予測入力の設定項目がありません")
+    link.click()
+
+    val label = if (physical) "物理キーボードの予測方式" else "画面キーボードの予測方式"
+    check(device.wait(Until.hasObject(toolbar("予測入力")), 8000)) { "予測入力設定が開きません" }
+    val profiles = device.findObject(By.res(imePackage, "recycler_view")) ?: error("予測方式の一覧がありません")
+    val selector = By.text(label)
+    val title = profiles.findObject(selector) ?: profiles.findInVerticalList(Direction.DOWN) { it.findObject(selector) }
+        ?: error("「$label」がありません")
+    val original = title.parent.findObject(By.res("android", "summary"))?.text
+        ?: error("「$label」の現在値がありません")
+    if (original != profile) {
+        beforeChange(original)
+        title.click()
+        val choice = device.wait(Until.findObject(By.text(profile).checkable(true)), 8000)
+            ?: error("予測方式「$profile」が選べません")
+        choice.click()
+    }
+    val save = device.wait(Until.findObject(By.res(imePackage, "settings_save").enabled(true)), 8000)
+        ?: error("予測入力設定の保存ボタンがありません")
+    save.click()
+    check(device.wait(Until.hasObject(toolbar("設定")), 8000)) {
+        "予測入力設定を保存できません"
+    }
+    check(device.pressBack() && device.wait(Until.gone(By.res(imePackage, "settings_top_bar")), 8000)) {
+        "保存後に設定画面を閉じられません"
+    }
+}

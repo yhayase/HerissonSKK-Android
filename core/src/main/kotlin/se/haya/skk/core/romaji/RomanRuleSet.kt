@@ -40,29 +40,84 @@ class RomanRuleSet private constructor(
             exact(pending + text)?.remaining == text.lowercase()
 
     /** 予測に使えるかなを、実行時と同じ残余規則から有界に列挙します。 */
-    fun possibleOutputs(pending: String, limit: Int = 64): RomanPredictionExpansion {
+    fun possibleOutputs(pending: String, limit: Int = 64): RomanPredictionExpansion =
+        possibleOutputs(pending, limit, expandResidual = false)
+
+    /** 直接入力では残余もかなへ進めます。同じ経路で出力を伴う規則と適用後の残余がともに一致したら反復を止めます。 */
+    internal fun possibleDirectOutputs(pending: String, limit: Int): RomanPredictionExpansion =
+        possibleOutputs(pending, limit, expandResidual = true)
+
+    private class ProductivePredictionPath(
+        val input: String,
+        val remaining: String,
+        val previous: ProductivePredictionPath?,
+    ) {
+        fun contains(input: String, remaining: String): Boolean {
+            var step: ProductivePredictionPath? = this
+            while (step != null) {
+                if (step.input == input && step.remaining == remaining) return true
+                step = step.previous
+            }
+            return false
+        }
+    }
+
+    private data class PredictionState(
+        val pending: String,
+        val output: String = "",
+        val path: ProductivePredictionPath? = null,
+    )
+
+    private fun possibleOutputs(pending: String, limit: Int, expandResidual: Boolean): RomanPredictionExpansion {
         if (pending.isEmpty() || limit <= 0) return RomanPredictionExpansion.Complete(emptyList())
         val result = linkedSetOf<String>()
-        val queue = ArrayDeque<String>()
-        val discovered = linkedSetOf(pending)
-        val edges = linkedMapOf<String, MutableSet<String>>()
-        queue += pending
+        val initial = PredictionState(pending)
+        val queue = ArrayDeque<PredictionState>()
+        val discovered = linkedSetOf(initial)
+        val edges = linkedMapOf<PredictionState, MutableSet<PredictionState>>()
+        queue += initial
+        fun enqueue(state: PredictionState, target: PredictionState) {
+            edges.getOrPut(state) { linkedSetOf() } += target
+            if (discovered.add(target)) queue += target
+        }
         var work = 0
         while (queue.isNotEmpty()) {
             val state = queue.removeFirst()
-            for (rule in byPrefix[state].orEmpty()) {
+            if (expandResidual && result.any { state.output.startsWith(it) }) continue
+            val matching = byPrefix[state.pending]
+            val fallback = expandResidual && matching == null
+            val rules = if (fallback) {
+                // 規則の接頭辞にならない残余は、変換器と同じく一致した先頭の規則だけを適用します。
+                work += state.pending.length
+                if (work > MAX_PREDICTION_WORK) return RomanPredictionExpansion.Indeterminate
+                listOfNotNull(longestCompletedPrefix(state.pending))
+            } else matching.orEmpty()
+            for (rule in rules) {
                 if (++work > MAX_PREDICTION_WORK) return RomanPredictionExpansion.Indeterminate
                 val output = rule.terminalOutput ?: rule.output
+                val remaining = if (fallback) rule.remaining + state.pending.drop(rule.input.length) else rule.remaining
                 if (output.isNotEmpty()) {
-                    if (output.length > MAX_PREDICTION_OUTPUT_CHARS) {
+                    val followsResidual = expandResidual && remaining.isNotEmpty()
+                    if (followsResidual && state.path?.contains(rule.input, remaining) == true) continue
+                    val completed = state.output + output
+                    if (completed.length > MAX_PREDICTION_OUTPUT_CHARS) {
                         return RomanPredictionExpansion.Indeterminate
                     }
-                    if (result.add(output) && result.size > limit) {
+                    if (followsResidual) {
+                        enqueue(state, PredictionState(
+                            remaining, completed, ProductivePredictionPath(rule.input, remaining, state.path),
+                        ))
+                        continue
+                    }
+                    if (expandResidual) {
+                        if (result.any { completed.startsWith(it) }) continue
+                        result.removeAll { it.startsWith(completed) }
+                    }
+                    if (result.add(completed) && result.size > limit) {
                         return RomanPredictionExpansion.Indeterminate
                     }
-                } else if (rule.remaining.isNotEmpty()) {
-                    edges.getOrPut(state) { linkedSetOf() } += rule.remaining
-                    if (discovered.add(rule.remaining)) queue += rule.remaining
+                } else if (remaining.isNotEmpty()) {
+                    enqueue(state, state.copy(pending = remaining))
                 }
             }
         }

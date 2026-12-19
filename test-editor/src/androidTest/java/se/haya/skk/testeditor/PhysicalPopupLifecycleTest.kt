@@ -17,12 +17,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.regex.Pattern
 
 /** 同じ実 EditText の回転で、登録スタックと入力本文を失わないことを確認します。 */
 @RunWith(AndroidJUnit4::class)
@@ -35,6 +37,64 @@ class PhysicalPopupLifecycleTest {
         }
     }
     private val device = UiDevice.getInstance(instrumentation)
+
+    @Test fun hardwarePredictionAppearsWithoutTouchKeysAndContinuesAfterSelection() {
+        withExtendedPredictionThroughSettings(instrumentation, physical = true) {
+            ActivityScenario.launch(StableEditorActivity::class.java).use { scenario ->
+                lateinit var editor: EditText
+                scenario.onActivity { editor = it.editor }
+                awaitStablePhysicalEditor(editor, UI_TIMEOUT_MS)
+                awaitEditorText(editor, "に", UI_TIMEOUT_MS) { type("Ni") }
+                waitUntil("物理入力の予測に「日本」が表示される") { imeContains("日本") }
+
+                val selection = By.pkg("se.haya.skk").selected(true).desc(Pattern.compile(".+", Pattern.DOTALL))
+                physicalKey(KeyEvent.KEYCODE_TAB, KeyEvent.META_SHIFT_ON)
+                waitUntil("Shift+Tab で予測候補が選ばれる") { device.hasObject(selection) }
+                physicalKey(KeyEvent.KEYCODE_G, KeyEvent.META_CTRL_ON)
+                waitUntil("Ctrl+g で予測候補の選択が解除される") { !device.hasObject(selection) }
+                scenario.onActivity {
+                    assertEquals("に", editor.text.toString())
+                    assertEquals(0, BaseInputConnection.getComposingSpanStart(editor.text))
+                }
+
+                awaitEditorText(editor, "にほn", UI_TIMEOUT_MS) { type("hon") }
+                waitUntil("読みの続きを入力すると物理予測が再表示される") { imeContains("日本") }
+                physicalKey(KeyEvent.KEYCODE_TAB)
+                val selectedDescription = device.awaitUiStep(UI_TIMEOUT_MS, "Tab", "選んだ候補の本文",
+                    observe = { device.findObject(selection)?.contentDescription }) { !it.isNullOrBlank() }
+                val selected = checkNotNull(selectedDescription).substringBefore("、注釈: ")
+                awaitEditorText(editor, selected + "あ", UI_TIMEOUT_MS) {
+                    physicalKey(KeyEvent.KEYCODE_A, KeyEvent.META_SHIFT_ON)
+                }
+                scenario.onActivity {
+                    assertEquals(selected.length, BaseInputConnection.getComposingSpanStart(editor.text))
+                }
+            }
+        }
+    }
+
+    @Test fun hardwareTabAndEnterCommitPredictionForPendingDirectRomaji() {
+        withExtendedPredictionThroughSettings(instrumentation, physical = true) {
+            ActivityScenario.launch(StableEditorActivity::class.java).use { scenario ->
+                lateinit var editor: EditText
+                scenario.onActivity { editor = it.editor }
+                awaitStablePhysicalEditor(editor, UI_TIMEOUT_MS)
+                awaitEditorText(editor, "ky", UI_TIMEOUT_MS) { type("ky") }
+                waitUntil("未消化の「ky」から予測候補「今日」が表示される") { imeContains("今日") }
+
+                val selection = By.pkg("se.haya.skk").selected(true).desc(Pattern.compile(".+", Pattern.DOTALL))
+                physicalKey(KeyEvent.KEYCODE_TAB)
+                val description = device.awaitUiStep(UI_TIMEOUT_MS, "Tab", "選んだ予測候補の本文",
+                    observe = { device.findObject(selection)?.contentDescription }) { !it.isNullOrBlank() }
+                val selected = checkNotNull(description).substringBefore("、注釈: ")
+                expectEditorState(editor, UI_TIMEOUT_MS, "Enter", "候補「$selected」を確定し、未確定範囲が消える",
+                    action = { physicalKey(KeyEvent.KEYCODE_ENTER) }) {
+                    editor.text.toString() == selected && BaseInputConnection.getComposingSpanStart(editor.text) == -1
+                }
+                awaitEditorText(editor, selected + "あ", UI_TIMEOUT_MS) { type("a") }
+            }
+        }
+    }
 
     @Test fun backHidesPhysicalPopupUntilNextKeyWithoutLeavingEditor() {
         withPhysicalRegistration { scenario, editor ->

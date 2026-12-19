@@ -12,6 +12,14 @@ HerissonSKK 本体の独自コードと独自文書には [MIT ライセンス](
 
 EUC-JIS-2004 の復号には Project X0213 の[対応表](https://x0213.org/codetable/euc-jis-2004-std.txt)（2009 年 5 月 3 日版）を同梱しています。この表は自由な利用・変更・配布が許可されており、原表の著作権表示と許諾文を保持します。[原表](../core/src/main/resources/se/haya/skk/core/dictionary/euc-jis-2004-std.txt)は変更せず、取得元・SHA-256 と許諾原文を [Project X0213 の通知](../core/src/main/resources/META-INF/Project-X0213.txt)に記録します。独自の復号コードには本体の MIT ライセンスが適用されますが、表の許諾を MIT へ置き換えません。GPL の実装や対応表は同梱していません。
 
+## 画面キーボードの予測データ
+
+拡張予測の設計で参考にした Akaza の手法、予備実験で使用した公開統計、配布版とのコーパスの共通点は[先行事例と謝辞](screen-prediction-data.md#先行事例と謝辞)に記載しています。
+
+画面用の予測には、青空文庫で著作権が切れている作品の本文から集計した語彙・頻度を同梱します。元の本文、SKK-JISYO、京都大学ウェブ文書リードコーパス（KWDLC）、Akaza の集計データは同梱しません。KWDLC は配布元が研究目的で公開しているため、予測ラボで使い、配布版の語彙・頻度は青空文庫の作品から集計します。[青空文庫収録ファイルの取り扱い規準](https://www.aozora.gr.jp/guide/kijyunn.html)と [KWDLC の利用上の注意](https://raw.githubusercontent.com/ku-nlp/KWDLC/c6ae49d29eca4e1134c6676d682adf5ed6a25f5a/README.md)に基づきます。
+
+「その他」→「ライセンス」→「画面キーボードの予測データ」で作品・著者・底本・入力・校正の出典と、生成時に使用する IPADIC の許諾原文を確認できます。解析器と辞書ファイルは生成環境で使います。独自の補足語彙と生成スクリプトには本体と同じ MIT ライセンスを適用します。作品の固定版、集計・配布対象、確認方法は[予測データの生成](screen-prediction-data.md)に記録します。[同梱の通知](../core/src/main/resources/META-INF/Screen-Prediction.txt)
+
 ## 外部辞書
 
 公式カタログの S、L、人名、地名辞書には GPL-2.0-or-later、郵便番号辞書データには public domain の指定があります。郵便番号辞書を生成するプログラムの GPL と、生成後の辞書データの指定は区別します。[アプリ同梱の外部辞書説明](../core/src/main/resources/META-INF/external-dictionaries.txt)に取得元と表示を記載しています。取得時点のファイル、ヘッダー、ハッシュ、文字コードと条件の根拠は[辞書出典資料](audit/dictionary-sources.md)から確認できます。取得 URL が将来返すファイルは変わり得るため、その資料だけで端末ごとの取得版を保証しません。

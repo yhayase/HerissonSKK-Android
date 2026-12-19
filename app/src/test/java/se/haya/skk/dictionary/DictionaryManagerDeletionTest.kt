@@ -166,6 +166,26 @@ class DictionaryManagerDeletionTest {
         manager.close(); serial.runAll()
     }
 
+    @Test fun `削除と抑止は同じ読みと表記の予測履歴を除き他候補の履歴を保持する`() {
+        SQLiteDictionaryRepository(context, databaseName()).use { repository ->
+            repository.importSystem("system", "辞書", document("かな /候補/候補二/"))
+            repository.replacePersonal(document("かな /個人/"))
+            repository.recordPredictionHistory("かな", "候補", "前", false, suffix = "前") { true }
+            repository.recordPredictionHistory("かな", "個人", null, false, opening = true) { true }
+            repository.recordPredictionHistory("かな", "候補二", null, false) { true }
+            repository.deleteCandidate(
+                DeleteCandidateRequest(1, systemRequest().origins + StoredCandidateOriginRef(
+                    "personal", 1, CandidateOriginKind.PERSONAL, "かな", "個人", null,
+                )),
+                emptyMap(),
+            )
+            val output = java.io.ByteArrayOutputStream()
+            assertEquals(1, repository.writeCompleteBackup(output, emptyList(), "test").historyCount)
+            repository.recordPredictionHistory("かな", "候補", null, false) { true }
+            assertEquals(listOf("候補二"), repository.allPredictionHistory(repository.dictionaryRevision()).map { it.surface })
+        }
+    }
+
     @Test fun `組込候補の削除は要求ではなく管理器の固定承認表で抑止する`() {
         val repository = SQLiteDictionaryRepository(context, databaseName())
         val serial = ManualExecutor()

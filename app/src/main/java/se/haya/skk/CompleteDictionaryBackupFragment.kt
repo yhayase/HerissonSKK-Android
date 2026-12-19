@@ -22,7 +22,7 @@ class CompleteDictionaryBackupFragment : PreferenceFragmentCompat() {
         backupCategory.addPreference(action(
             KEY_EXPORT,
             "完全辞書バックアップを保存",
-            "個人辞書、追加辞書、有効状態、優先順、非表示指定を保存します。",
+            "個人辞書、追加辞書、有効状態、優先順、非表示指定、使用履歴と予測履歴を平文で保存します。",
             host::exportBackup,
         ))
         backupCategory.addPreference(action(

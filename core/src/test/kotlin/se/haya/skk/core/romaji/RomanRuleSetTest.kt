@@ -80,6 +80,31 @@ class RomanRuleSetTest {
         assertTrue(listOf("な", "に", "ぬ", "ね", "の", "ん").all(n.outputs::contains))
     }
 
+    @Test fun `直接予測は異なる残余規則をたどり促音の同じ規則は繰り返さない`() {
+        val chain = RomanRuleSet.compile(listOf(
+            RomajiRule("ba", "あ", "k"),
+            RomajiRule("ka", "か", "s"),
+            RomajiRule("sa", "さ"),
+        ))
+        assertEquals("あかさ", Romanizer(chain).feed("baaa"))
+        assertEquals(RomanPredictionExpansion.Complete(listOf("あかさ")), chain.possibleDirectOutputs("b", 64))
+        val standard = RomanRuleSet.standard.possibleDirectOutputs("k", 64) as RomanPredictionExpansion.Complete
+        assertTrue(standard.outputs.contains("っか"))
+        assertTrue(standard.outputs.none { it == "っ" || it.startsWith("っっ") })
+    }
+
+    @Test fun `直接予測は規則にない残余を一致した先頭と後続に分けて処理する`() {
+        for ((remaining, expected) in listOf("kx" to "あかさ", "kkx" to "あかかさ")) {
+            val rules = RomanRuleSet.compile(listOf(
+                RomajiRule("ba", "あ", remaining),
+                RomajiRule("k", "か"),
+                RomajiRule("x", "さ"),
+            ))
+            assertEquals(expected, Romanizer(rules).feed("ba"))
+            assertEquals(RomanPredictionExpansion.Complete(listOf(expected)), rules.possibleDirectOutputs("b", 64))
+        }
+    }
+
     @Test fun `予測は空出力の長い残余鎖を反復処理し未検証循環と件数超過を未判定にする`() {
         val tokens = List(RomanRuleSet.MAX_RULES) { token(it) }
         val chain = RomanRuleSet.compile(tokens.mapIndexed { index, input ->

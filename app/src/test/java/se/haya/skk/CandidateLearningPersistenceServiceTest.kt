@@ -9,12 +9,17 @@ import java.io.File
 import java.util.concurrent.Executor
 import se.haya.skk.core.BasicSkkAction
 import se.haya.skk.core.DictionaryQuery
+import se.haya.skk.settings.BasicSetting
 import se.haya.skk.core.dictionary.*
 import se.haya.skk.dictionary.BuiltinDictionary
 import se.haya.skk.dictionary.DictionaryManager
 import se.haya.skk.dictionary.SQLiteDictionaryRepository
 import se.haya.skk.input.EditorSession
 import se.haya.skk.settings.CustomizationStore
+import se.haya.skk.settings.KeyboardPredictionSettings
+import se.haya.skk.settings.PredictionKeyboard
+import se.haya.skk.settings.PredictionProfile
+import se.haya.skk.settings.PredictionSettingsStore
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -118,6 +123,34 @@ class CandidateLearningPersistenceServiceTest {
             assertEquals("日本", reopened.lookup(DictionaryQuery("にほん")).first().text)
         } finally {
             reopened.close()
+        }
+    }
+
+    @Test fun `予測の記録だけを止めると個人辞書だけが学習し全体停止と学習禁止欄では両方の履歴を保持する`() {
+        for (mode in listOf("予測のみ停止", "全体停止", "入力先の学習禁止")) {
+            withService { service, manager, _ ->
+                val profiles = PredictionSettingsStore.readProfiles(service)
+                val extended = KeyboardPredictionSettings(PredictionProfile.EXTENDED)
+                service.getSharedPreferences("settings", 0).edit()
+                    .putBoolean(BasicSetting.RECORD_PREDICTION_STATS.preferenceKey, mode != "予測のみ停止").commit()
+                assertTrue(PredictionSettingsStore.save(service, profiles,
+                    profiles + (PredictionKeyboard.PHYSICAL to extended)))
+                manager.recordPredictionHistory("れぷら", "レプラ", null, true, true,
+                    manager.captureInputWriteContext()) {}
+                val before = manager.allPredictionHistory()
+                assertEquals("レプラ", before.single().surface)
+                manager.personalDataPolicy.setAllowed(mode != "全体停止")
+                val flags = if (mode == "入力先の学習禁止") EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING else 0
+                val session = start(service, flags)
+                session.handle(BasicSkkAction.Text("Repura "))
+                assertEquals(mode, "レプラ", session.view.candidate?.selected?.text)
+                session.handle(BasicSkkAction.Enter)
+                selectSecondAndCommit(session)
+                service.onFinishInput()
+                assertEquals(mode, before, manager.allPredictionHistory())
+                val expected = if (mode == "予測のみ停止") "二本" else "日本"
+                assertEquals(mode, expected, manager.lookup(DictionaryQuery("にほん")).first().text)
+            }
         }
     }
 

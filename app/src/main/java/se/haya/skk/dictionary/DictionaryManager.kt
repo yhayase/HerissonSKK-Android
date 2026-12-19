@@ -29,6 +29,7 @@ import se.haya.skk.core.date.DateSkkDictionary
 import java.time.Clock
 import java.time.ZoneId
 import se.haya.skk.core.PredictionHistoryTarget
+import se.haya.skk.core.PredictionHistoryEntry
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchResult
 
@@ -221,6 +222,72 @@ class DictionaryManager(
         originAllowsSaving: Boolean,
         callback: (PersonalWriteResult) -> Unit,
     ) = savePersonalCandidate(key, candidate, originAllowsSaving, captureInputWriteContext(), null, callback = callback)
+
+    /** 読みが空の場合は直前の一語に続いた語だけを返します。 */
+    override fun predictionHistory(
+        prefix: String, previousWord: String?, exact: Boolean,
+    ): List<PredictionHistoryEntry> = readForCaller {
+        val current = published
+        if (current.inputWritesBlocked) emptyList()
+        else current.sqlite?.predictionHistory(prefix, previousWord, exact).orEmpty()
+    }
+
+    override fun allPredictionHistory(): List<PredictionHistoryEntry> = readForCaller {
+        val current = published
+        if (current.inputWritesBlocked) emptyList()
+        else current.sqlite?.allPredictionHistory().orEmpty()
+    }
+
+    override fun katakanaPredictionHistory(prefix: String, exact: Boolean): List<PredictionHistoryEntry> = readForCaller {
+        val current = published
+        if (current.inputWritesBlocked) emptyList()
+        else current.sqlite?.katakanaPredictionHistory(prefix, exact).orEmpty()
+    }
+
+    // 個人辞書の書き込み許可を保ったまま、待機中の予測履歴だけを取り消せるようにします。
+    internal val predictionStatsPolicy = PersonalDataPolicy()
+
+    @Synchronized
+    fun recordPredictionHistory(
+        reading: String,
+        surface: String,
+        previousWord: String?,
+        katakana: Boolean,
+        originAllowsSaving: Boolean,
+        inputContext: DictionaryInputWriteContext,
+        suffix: String? = null,
+        opening: Boolean = false,
+        callback: (PersonalWriteResult) -> Unit,
+    ) {
+        check(!closed) { "辞書管理器は閉じています" }
+        val permit = personalDataPolicy.request(originAllowsSaving)
+        val statsPermit = predictionStatsPolicy.request(originAllowsSaving)
+        if (permit == null || statsPermit == null || !acceptsInputWrite(inputContext)) {
+            val reason = if (permit == null || statsPermit == null) PersonalWriteFailure.POLICY_REJECTED else PersonalWriteFailure.CONFLICT
+            deliver(callback, PersonalWriteResult.Failed(reason))
+            return
+        }
+        serialExecutor.execute {
+            val saved = runCatching {
+                repository.recordPredictionHistory(reading, surface, previousWord, katakana, suffix, opening) {
+                    requireInputWrite(inputContext)
+                    personalDataPolicy.accepts(permit) && predictionStatsPolicy.accepts(statsPermit)
+                }
+            }
+            saved.exceptionOrNull()?.let {
+                deliver(callback, PersonalWriteResult.Failed(personalWriteFailure(it)))
+                return@execute
+            }
+            val loaded = runCatching { buildPublished() }
+            if (loaded.isSuccess) publish(loaded.getOrThrow()) else publishRefreshFailure()
+            deliver(callback, if (loaded.isSuccess) PersonalWriteResult.Applied else PersonalWriteResult.SavedButNotApplied)
+        }
+    }
+
+    fun clearPredictionHistory(callback: (DictionaryManagerWriteResult<Unit>) -> Unit) = writeThenReload(callback) {
+        repository.clearPredictionHistory()
+        invalidateInputContexts()
+    }
 
     fun saveConfirmedCandidate(
         key: String,
@@ -587,7 +654,7 @@ class DictionaryManager(
                         return@execute
                     }
                     // コミット直後に旧入力を失効させます。再公開できなくても元へ戻しません。
-                    invalidateInputContextsAfterRestore()
+                    invalidateInputContexts()
                     val summary = saved.getOrThrow()
                     val loaded = runCatching { buildPublished() }
                     if (loaded.isSuccess) {
@@ -608,7 +675,7 @@ class DictionaryManager(
     }
 
     @Synchronized
-    private fun invalidateInputContextsAfterRestore() {
+    private fun invalidateInputContexts() {
         if (!closed) {
             pendingPromotions.clear()
             published = published.copy(inputEpoch = Any(), inputWritesBlocked = true)
@@ -714,7 +781,8 @@ class DictionaryManager(
         val ids = metadata.sources.map { it.id }.toSet()
         val fallbacks = if (metadata.allowFallback) fallbackSystems.filterNot { it.id in ids } else emptyList()
         val sqlite = SQLiteSkkDictionary(repository, metadata, fallbacks)
-        return Published(DateSkkDictionary(NumericSkkDictionary(sqlite), dateClock, dateZoneProvider), DictionaryManagerStatus.Ready(),
+        val numeric = NumericSkkDictionary(sqlite, predictionsIncludeUsage = true)
+        return Published(DateSkkDictionary(numeric, dateClock, dateZoneProvider), DictionaryManagerStatus.Ready(),
             fallbacks.associate { it.id to it.generation }, published.inputEpoch, sqlite = sqlite)
     }
 

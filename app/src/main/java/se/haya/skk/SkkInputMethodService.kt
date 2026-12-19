@@ -34,6 +34,7 @@ import se.haya.skk.settings.CustomizationStore
 import se.haya.skk.settings.CustomizationStoreStatus
 import se.haya.skk.settings.TouchKeyboardSettings
 import se.haya.skk.settings.TouchKeyboardSettingsStore
+import se.haya.skk.settings.PredictionSettingsStore
 import se.haya.skk.input.EditorSession
 import se.haya.skk.input.HardwareKeyMapper
 import se.haya.skk.input.KeyPressLedger
@@ -56,6 +57,7 @@ import se.haya.skk.core.CandidateDeletionOutcome
 import se.haya.skk.core.CandidateDeletionFailure
 import se.haya.skk.core.CandidateView
 import se.haya.skk.core.LabeledCandidate
+import se.haya.skk.core.PredictionSearchFailure
 import se.haya.skk.core.RegistrationView
 import se.haya.skk.core.TouchCandidatePageMeasurement
 import se.haya.skk.core.dictionary.SkkDictionaryCandidate
@@ -92,7 +94,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private var candidatePresentationBoundary: CandidatePresentationBoundary? = null
     private class SessionWriteContext(var value: DictionaryInputWriteContext)
     private var sessionWriteContext: SessionWriteContext? = null
-    private var dictionaryRestoreNotice: String? = null
+    private var dictionaryChangeNotice: String? = null
     private var appEmacsNotice: String? = null
     private var sessionCustomization: se.haya.skk.settings.CustomizationSettings? = null
     private val mapper = HardwareKeyMapper()
@@ -237,7 +239,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         session?.close()
         session = null
         sessionWriteContext = null
-        dictionaryRestoreNotice = null
+        dictionaryChangeNotice = null
         advanceInputGeneration()
         mapper.reset()
         quoteNext.reset()
@@ -340,6 +342,13 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                     })
                 }
             }, completionConfig = completionConfig, romanRuleSet = custom.romanRuleSet,
+            screenPredictionEnabled = true,
+            touchPredictionOptions = PredictionSettingsStore.read(this, physical = false),
+            physicalPredictionOptions = PredictionSettingsStore.read(this, physical = true),
+            predictionHistoryRecorder = { entry, previousWord, suffix, opening ->
+                dictionaries.recordPredictionHistory(entry.reading, entry.surface, previousWord,
+                    entry.katakana, learningAllowed, writeContext.value, suffix = suffix, opening = opening) { }
+            },
             emacsEnabled = custom.emacsEnabled,
             internalEmacsEnabled = custom.internalEmacsEnabled,
             touchEditorAction = info.imeOptions and EditorInfo.IME_MASK_ACTION,
@@ -381,6 +390,11 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 }
                 candidateStatusView?.measureTouchPage(texts, start, pageControls, adaptiveRows = !registering)
                     ?: TouchCandidatePageMeasurement(1, false)
+            },
+            physicalPredictionPageCapacityProvider = { candidates, start ->
+                if (shouldShowTouchCharacters()) candidateStatusView
+                    ?.measureTouchPage(candidates.map { it.text }, start)
+                    ?.let { it.count + if (it.canFitMore) 1 else 0 } else null
             },
             candidatePageSizeProvider = {
                 custom.candidateDisplay.pageSize(
@@ -615,7 +629,10 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             }
             keyboard.configure(sessionTouchSettings, orientation)
             touchKeyboardView = keyboard
-            touchCandidateOverlay = TouchCandidateOverlay(this, keyboard.candidateStatusView)
+            touchCandidateOverlay = TouchCandidateOverlay(this, keyboard.candidateStatusView) { height ->
+                // 下端揃えの文字面を動かさず、実測した候補行の分だけ入力欄を押し上げます。
+                inputHost?.setPadding(0, height, 0, 0)
+            }
             candidateStatusView = keyboard.candidateStatusView
             statusView = keyboard.candidateStatusView.statusTextView
             keyboard.candidateStatusView.setOnCandidateTapListener(::onCandidateTapped)
@@ -688,7 +705,9 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             val top = location[1].coerceAtLeast(0)
             outInsets.contentTopInsets = top
             outInsets.visibleTopInsets = top
-            outInsets.touchableRegion.set(location[0], top, location[0] + host.width, location[1] + host.height)
+            // 候補行のタップは子窓が受け取り、親窓は文字面側だけを引き受けます。
+            val keysTop = (location[1] + host.paddingTop).coerceAtLeast(0)
+            outInsets.touchableRegion.set(location[0], keysTop, location[0] + host.width, location[1] + host.height)
         } else {
             outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_VISIBLE
         }
@@ -718,7 +737,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 CursorAnchorAcceptance.matches(it, current.expectedCursorSelection, current.expectedCursorComposition)
         }
         if (renderedRegistration == null) {
-            overlay.show(parent, area, renderedPresentation, current.touchComposition, validAnchor)
+            overlay.show(parent, area, renderedPresentation, current.touchComposition, validAnchor,
+                predictionPending = !current.failed && current.view.prediction?.failure == PredictionSearchFailure.PENDING)
         } else overlay.dismiss()
     }
 
@@ -1159,7 +1179,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         super.onDestroy()
     }
 
-    /** 復元前の確認を終了してから、新しい辞書への保存を許可します。本文は置換しません。 */
+    /** 辞書の復元や予測履歴の消去前に始めた確認を終了してから、保存を再開します。本文は置換しません。 */
     private fun onDictionaryStatusChanged() {
         val context = sessionWriteContext
         val current = session
@@ -1168,7 +1188,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             mapper.reset()
             quoteNext.reset()
             context.value = dictionaries.captureInputWriteContext()
-            dictionaryRestoreNotice = "辞書を復元しました。未確定の表示文字を残し、変換・登録・削除の確認を終了しました。"
+            dictionaryChangeNotice = "辞書または予測履歴が更新されました。未確定の表示文字を残し、変換・登録・削除の確認を終了しました。"
         }
         current?.refreshPredictionDictionary()
         render()
@@ -1270,6 +1290,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
 
     internal fun handlePhysicalHostBack() {
         if (!physicalHostRequested) return
+        session?.dismissPhysicalPrediction()
         physicalHostAllowed = false
         setPhysicalHostShown(false)
     }
@@ -1356,7 +1377,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 })
                 val registration = current.view.registration
                 val candidate = if (registration == null) current.view.candidate else registration.innerCandidate
-                val prediction = current.view.prediction.takeIf { shouldShowTouchCharacters() }
+                val prediction = current.view.prediction?.takeIf { touch || it.physical }
                 // 物理候補の menu はインライン選択を終えた後だけ作られます。
                 // タッチ専用 pageItems を代用すると、まだ選べないラベルを表示してしまいます。
                 val items = candidateItemsForPresentation(candidate, shouldShowTouchCharacters())
@@ -1381,7 +1402,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                             if (deletion.numericTemplate) add("元の数値テンプレートと、その展開候補すべてが対象です")
                             add(if (deletion.saving) "削除を保存しています" else "y: 削除する / n・Ctrl+g: 戻る")
                         }
-                        dictionaryRestoreNotice?.let { add(preview(it, 64)) }
+                        dictionaryChangeNotice?.let { add(preview(it, 64)) }
                     }
                     current.view.completion?.takeIf { registration == null }?.let { completion ->
                         val prefix = preview(completion.prefix, 64)
@@ -1405,7 +1426,9 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 val identity = candidate?.takeIf { it.menu.isNotEmpty() }?.let {
                     CandidateDetailIdentity(it.index, it.selected.text, it.selected.annotation)
                 }
-                val selectedMenuIndex = candidate?.takeIf { it.menu.isNotEmpty() }?.menu
+                val selectedMenuIndex = if (prediction?.physical == true) {
+                    current.physicalPredictionSelectedIndex?.minus(prediction.pageStart)
+                } else candidate?.takeIf { it.menu.isNotEmpty() }?.menu
                     ?.indexOfFirst { item -> item.candidate === candidate.selected }
                     ?.takeIf { it >= 0 }
                 val selectedPreviewTruncated = candidate?.takeIf { selectedMenuIndex != null }?.let {
@@ -1442,7 +1465,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                     canPreviousPage = prediction?.canPreviousPage ?: (candidate?.canPreviousPage == true),
                     canNextPage = prediction?.canNextPage ?: (candidate?.canNextPage == true),
                     showPageControls = prediction?.let {
-                        it.canPreviousPage || it.canNextPage || it.loadingMore
+                        touch && (it.canPreviousPage || it.canNextPage || it.loadingMore)
                     } ?: (candidate != null),
                     registration = registration?.let {
                         RegistrationPresentation.from(it, touch, current.view.completion)
@@ -1491,7 +1514,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         touchKeyboardView?.updateReadingConversion(touchReadingConversionAvailable(current))
         touchKeyboardView?.updateShiftPending(current?.engine?.state?.touchShiftPending == true)
         touchKeyboardView?.updateSpaceAction(current != null && !current.protectedInput && (
-            current.view.prediction != null || current.view.candidate != null ||
+            current.view.prediction?.phase == se.haya.skk.core.PredictionPhase.READING || current.view.candidate != null ||
                 current.view.registration?.innerCandidate != null || current.view.registration?.innerComposing != null ||
                 current.engine.state.phase != se.haya.skk.core.InputPhase.IDLE))
         touchKeyboardView?.updatePrimaryAction(when {
@@ -1529,9 +1552,10 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 CandidateTargetKind.READING_FALLBACK -> prediction === target.candidate && prediction.fallbackText != null
                 else -> false
             }
-            if (!matches || !shouldShowTouchCharacters()) return
-            current.handleTouch(BasicSkkAction.CommitPrediction(target.index,
-                expectedCandidate = prediction.items.getOrNull(target.index), expectedView = prediction))
+            if (!matches || !prediction.physical && !shouldShowTouchCharacters()) return
+            val action = BasicSkkAction.CommitPrediction(target.index,
+                expectedCandidate = prediction.items.getOrNull(target.index), expectedView = prediction)
+            if (prediction.physical) current.handle(action) else current.handleTouch(action)
             render()
             return
         }
@@ -1539,7 +1563,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         val item = (candidate?.menu.orEmpty() + candidate?.pageItems.orEmpty())
             .firstOrNull { it.index == target.index } ?: return
         if (item.candidate !== target.candidate) return
-        current.handle(BasicSkkAction.SelectCandidate(target.index, item.candidate))
+        val action = BasicSkkAction.SelectCandidate(target.index, item.candidate)
+        if (shouldShowTouchCharacters()) current.handleTouchCandidateRow(action) else current.handle(action)
         render()
     }
 

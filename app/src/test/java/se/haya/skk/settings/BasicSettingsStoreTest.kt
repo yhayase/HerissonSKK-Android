@@ -17,6 +17,7 @@ import se.haya.skk.dictionary.PersonalDataPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -185,6 +186,28 @@ class BasicSettingsStoreTest {
         assertTrue(prefs.getBoolean("save_personal_data", false))
     }
 
+    @Test fun `個人統計の保存に失敗しても記録を停止し再試行の成功後だけ再開する`() {
+        val key = BasicSetting.RECORD_PREDICTION_STATS
+        val prefs = preferences()
+        val worker = ManualExecutor()
+        val policy = PersonalDataPolicy()
+        var fail = true
+        val store = BasicSettingsStore(prefs, worker, Executor { it.run() },
+            { error("個人辞書の学習許可は変更しません") },
+            { editor -> if (fail) { editor.apply(); false } else editor.commit() },
+            setStatsAllowed = policy::setAllowed)
+        store.saveBatch(mapOf(key to false)) { assertFalse(it) }
+        assertNull(policy.request(true))
+        worker.runAll()
+        assertTrue(store.snapshot().getValue(key).savedValue)
+        assertFalse(store.snapshot().getValue(key).visibleValue)
+        fail = false
+        store.saveBatch(mapOf(key to true)) { assertTrue(it) }
+        assertNull(policy.request(true))
+        worker.runAll()
+        assertTrue(policy.request(true) != null)
+    }
+
     @Test fun `回転中の保存失敗は停止中と未保存を表示し再試行できる`() {
         val prefs = preferences()
         val worker = ManualExecutor()
@@ -196,8 +219,8 @@ class BasicSettingsStoreTest {
         activity = Robolectric.buildActivity(BasicSettingsActivity::class.java, Intent(context, BasicSettingsActivity::class.java)
             .putExtra(BasicSettingsActivity.EXTRA_PAGE, "learning")).setup()
         val original = activity!!.get()
-        switch(original, BasicSetting.SAVE_PERSONAL_DATA).callChangeListener(false)
-        switch(original, BasicSetting.SAVE_PERSONAL_DATA).isChecked = false
+        switch(original, BasicSetting.SAVE_PERSONAL_DATA).callChangeListener(true)
+        switch(original, BasicSetting.SAVE_PERSONAL_DATA).isChecked = true
         retry(original, BasicSetting.SAVE_PERSONAL_DATA).performClick()
         activity = activity!!.recreate()
         val recreated = activity!!.get()
@@ -206,7 +229,7 @@ class BasicSettingsStoreTest {
 
         worker.runAll()
         Shadows.shadowOf(Looper.getMainLooper()).idle()
-        assertFalse(switch(recreated, BasicSetting.SAVE_PERSONAL_DATA).isChecked)
+        assertTrue(switch(recreated, BasicSetting.SAVE_PERSONAL_DATA).isChecked)
         assertTrue(status(recreated, BasicSetting.SAVE_PERSONAL_DATA).text.contains("保存できません"))
         assertEquals(View.VISIBLE, retry(recreated, BasicSetting.SAVE_PERSONAL_DATA).visibility)
         assertEquals(null, policy.request(true))

@@ -1,0 +1,149 @@
+package se.haya.skk.dictionary
+
+import android.database.Cursor
+import android.database.sqlite.SQLiteDatabase
+import java.text.Normalizer
+import se.haya.skk.core.PredictionCancellation
+import se.haya.skk.core.PredictionHistoryEntry
+
+internal fun SQLiteDatabase.createPredictionHistory() {
+    execSQL("""
+        CREATE TABLE prediction_history (
+            reading TEXT NOT NULL, surface TEXT NOT NULL, previous_word TEXT NOT NULL,
+            uses INTEGER NOT NULL, sequence INTEGER NOT NULL, katakana INTEGER NOT NULL,
+            suffix TEXT NOT NULL, opening INTEGER NOT NULL CHECK(opening IN (0,1)),
+            PRIMARY KEY(reading,surface,previous_word,suffix,opening),
+            CHECK((previous_word != '') + (suffix != '') + opening <= 1),
+            CHECK(suffix = '' OR length(suffix) BETWEEN 1 AND ${PredictionHistoryEntry.MAX_SUFFIX_CODE_POINTS}),
+            CHECK(katakana = 0 OR (katakana = 1 AND previous_word = '' AND suffix = '' AND opening = 0))
+        )
+    """.trimIndent())
+    execSQL("CREATE INDEX history_recency ON prediction_history(sequence DESC)")
+}
+
+internal fun SQLiteDatabase.migratePredictionHistoryFromV8() {
+    execSQL("ALTER TABLE prediction_history RENAME TO legacy_prediction_history")
+    execSQL("DROP INDEX history_recency")
+    createPredictionHistory()
+    execSQL("""
+        INSERT INTO prediction_history (rowid,reading,surface,previous_word,uses,sequence,katakana,suffix,opening)
+        SELECT rowid,reading,surface,previous_word,uses,sequence,katakana,'',0 FROM legacy_prediction_history
+    """.trimIndent())
+    execSQL("DROP TABLE legacy_prediction_history")
+}
+
+internal fun SQLiteDatabase.insertHistory(entry: PredictionHistoryEntry) {
+    execSQL("INSERT INTO prediction_history VALUES(?,?,?,?,?,?,?,?)", arrayOf<Any>(
+        entry.reading, entry.surface, entry.previousWord.orEmpty(), entry.count, entry.lastUsedSequence,
+        if (entry.katakana) 1 else 0, entry.suffix.orEmpty(), if (entry.opening) 1 else 0,
+    ))
+}
+
+internal fun Cursor.historyEntry() = PredictionHistoryEntry(
+    getString(0), getString(1), getString(2).ifEmpty { null }, getInt(3), getLong(4), getInt(5) != 0,
+    getString(6).ifEmpty { null }, getInt(7) != 0,
+)
+
+private fun SQLiteDatabase.nextHistorySequence(): Long {
+    val latest = rawQuery("SELECT COALESCE(MAX(sequence),0) FROM prediction_history", null).use {
+        check(it.moveToFirst())
+        it.getLong(0)
+    }
+    if (latest < Long.MAX_VALUE) return latest + 1
+
+    // 正の値を昇順に詰めるため、未更新の値とは衝突しません。同じ確定の集計を同順位に保ちます。
+    val sequences = rawQuery("SELECT DISTINCT sequence FROM prediction_history ORDER BY sequence", null).use {
+        buildList { while (it.moveToNext()) add(it.getLong(0)) }
+    }
+    sequences.forEachIndexed { index, old ->
+        val rank = index + 1L
+        if (rank != old) execSQL("UPDATE prediction_history SET sequence=? WHERE sequence=?", arrayOf(rank, old))
+    }
+    return sequences.size + 1L
+}
+
+internal fun SQLiteDatabase.recordHistory(
+    reading: String, surface: String, previousWord: String?, katakana: Boolean, suffix: String?, opening: Boolean,
+) {
+    val next = nextHistorySequence()
+    fun increment(entry: PredictionHistoryEntry) {
+        require(entry.isValid())
+        val openingFlag = if (entry.opening) 1 else 0
+        val replayFlag = if (entry.katakana) 1 else 0
+        compileStatement("""
+            UPDATE prediction_history SET uses=MIN(uses+1,2147483647), sequence=?, katakana=MAX(katakana,?)
+            WHERE reading=? AND surface=? AND previous_word=? AND suffix=? AND opening=?
+        """.trimIndent()).use {
+            it.bindLong(1, next)
+            it.bindLong(2, replayFlag.toLong())
+            it.bindString(3, reading)
+            it.bindString(4, surface)
+            it.bindString(5, entry.previousWord.orEmpty())
+            it.bindString(6, entry.suffix.orEmpty())
+            it.bindLong(7, openingFlag.toLong())
+            if (it.executeUpdateDelete() == 0) insertHistory(entry)
+        }
+    }
+    val single = PredictionHistoryEntry(reading, surface, lastUsedSequence = next)
+    increment(single.copy(katakana = katakana))
+    if (previousWord != null) increment(single.copy(previousWord = previousWord))
+    if (suffix != null) {
+        require(suffix.codePointCount(0, suffix.length) in 1..PredictionHistoryEntry.MAX_SUFFIX_CODE_POINTS)
+        val normalized = Normalizer.normalize(suffix, Normalizer.Form.NFC)
+        val lengths = minOf(PredictionHistoryEntry.MAX_SUFFIX_CODE_POINTS, normalized.codePointCount(0, normalized.length))
+        for (length in 1..lengths) {
+            val key = normalized.substring(normalized.offsetByCodePoints(normalized.length, -length))
+            if (PredictionHistoryEntry.validSuffix(key)) increment(single.copy(suffix = key))
+        }
+    }
+    if (opening) increment(single.copy(opening = true))
+    execSQL("""
+        DELETE FROM prediction_history WHERE rowid IN (
+            SELECT rowid FROM prediction_history
+            ORDER BY sequence DESC, (previous_word='' AND suffix='' AND opening=0) DESC, rowid DESC
+            LIMIT -1 OFFSET ${PredictionHistoryEntry.MAX_ENTRIES}
+        )
+    """.trimIndent())
+}
+
+internal fun SQLiteDatabase.readHistory(prefix: String, previousWord: String?, exact: Boolean): List<PredictionHistoryEntry> {
+    if (prefix.isEmpty() && previousWord.isNullOrEmpty()) return emptyList()
+    val condition = when {
+        prefix.isEmpty() -> """EXISTS (SELECT 1 FROM prediction_history p
+            WHERE p.reading=h.reading AND p.surface=h.surface AND p.previous_word=?)"""
+        exact -> "reading=?"
+        else -> "instr(reading,?)=1"
+    }
+    val args = arrayOf(previousWord.orEmpty(), prefix.ifEmpty { previousWord.orEmpty() })
+    return rawQuery("""
+        SELECT * FROM prediction_history h WHERE suffix='' AND opening=0 AND previous_word IN ('',?) AND $condition
+        ORDER BY sequence DESC, reading, surface, previous_word
+    """.trimIndent(), args).use { it.readHistoryEntries() }
+}
+
+internal fun SQLiteDatabase.readAllHistory(excludeSuppressed: String): List<PredictionHistoryEntry> =
+    rawQuery("""
+        SELECT h.* FROM prediction_history h WHERE $excludeSuppressed
+        ORDER BY sequence DESC, reading, surface, previous_word, suffix, opening
+        LIMIT ${PredictionHistoryEntry.MAX_ENTRIES}
+    """.trimIndent(), null).use { it.readHistoryEntries() }
+
+internal fun SQLiteDatabase.readKatakanaHistory(
+    prefix: String, exact: Boolean, excludeSuppressed: String,
+): List<PredictionHistoryEntry> {
+    if (prefix.isEmpty()) return emptyList()
+    val readingCondition = if (exact) "reading=?" else "instr(reading,?)=1"
+    return rawQuery("""
+        SELECT h.* FROM prediction_history h WHERE katakana=1 AND $readingCondition AND $excludeSuppressed
+        ORDER BY sequence DESC, reading, surface
+        LIMIT ${PredictionHistoryEntry.MAX_ENTRIES}
+    """.trimIndent(), arrayOf(prefix)).use { it.readHistoryEntries() }
+}
+
+private fun Cursor.readHistoryEntries(): List<PredictionHistoryEntry> =
+    buildList {
+        while (moveToNext()) {
+            PredictionCancellation.check()
+            add(historyEntry())
+        }
+    }

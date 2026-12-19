@@ -3,6 +3,7 @@ package se.haya.skk
 import android.os.Bundle
 import androidx.preference.PreferenceFragmentCompat
 import androidx.preference.SwitchPreferenceCompat
+import se.haya.skk.settings.BasicSaveStatus
 import se.haya.skk.settings.BasicSetting
 import se.haya.skk.settings.BasicSettingsRuntime
 import se.haya.skk.settings.BasicSettingsStore
@@ -22,14 +23,16 @@ class BasicSettingsActivity : SettingsPageActivity() {
         page = intent.getStringExtra(EXTRA_PAGE) ?: "display"
         val pageKeys = when (page) {
             "input" -> listOf(BasicSetting.CONFIRM_ONLY_ENTER)
-            "learning" -> listOf(BasicSetting.SAVE_PERSONAL_DATA, BasicSetting.DYNAMIC_COMPLETION)
+            "learning" -> listOf(BasicSetting.SAVE_PERSONAL_DATA, BasicSetting.RECORD_PREDICTION_STATS,
+                BasicSetting.DYNAMIC_COMPLETION)
             else -> listOf(BasicSetting.HIDE_TOUCH_WITH_HARDWARE, BasicSetting.SHOW_STATUS)
         }
         state = lastCustomNonConfigurationInstance as? DraftState ?: run {
+            val snapshot = store.snapshot()
             val original = pageKeys.associateWith { key -> savedInstanceState?.getBoolean("original.${key.name}",
-                store.snapshot().getValue(key).savedValue) ?: store.snapshot().getValue(key).savedValue }
+                snapshot.getValue(key).savedValue) ?: snapshot.getValue(key).savedValue }
             DraftState(original, pageKeys.associateWith { key -> savedInstanceState?.getBoolean(key.name,
-                original.getValue(key)) ?: original.getValue(key) }.toMutableMap())
+                snapshot.getValue(key).visibleValue) ?: snapshot.getValue(key).visibleValue }.toMutableMap())
         }
         super.onCreate(savedInstanceState)
         installSettingsPage(when (page) {
@@ -46,13 +49,18 @@ class BasicSettingsActivity : SettingsPageActivity() {
 
     private fun renderDraft() {
         if (state.result == true) { finish(); return }
-        (supportFragmentManager.findFragmentById(R.id.settings_content) as? BasicSettingsFragment)
-            ?.preferenceScreen?.isEnabled = !state.saving
+        (supportFragmentManager.findFragmentById(R.id.settings_content) as? BasicSettingsFragment)?.let {
+            it.preferenceScreen?.isEnabled = !state.saving
+            it.refresh()
+        }
         renderPageState(draft != state.original, state.saving, when {
             state.saving -> "保存しています…"
             state.result == false -> if (BasicSetting.SAVE_PERSONAL_DATA in keys &&
-                store.snapshot().getValue(BasicSetting.SAVE_PERSONAL_DATA).status == se.haya.skk.settings.BasicSaveStatus.FAILED)
+                store.snapshot().getValue(BasicSetting.SAVE_PERSONAL_DATA).status == BasicSaveStatus.FAILED)
                 "保存できませんでした。学習は停止中です。再試行してください。"
+                else if (BasicSetting.RECORD_PREDICTION_STATS in keys &&
+                    store.snapshot().getValue(BasicSetting.RECORD_PREDICTION_STATS).status == BasicSaveStatus.FAILED)
+                    "保存できませんでした。予測用の個人統計の記録は停止中です。再試行してください。"
                 else "保存できませんでした。もう一度保存してください。"
             else -> null
         })
@@ -64,7 +72,10 @@ class BasicSettingsActivity : SettingsPageActivity() {
         retained.saving = true
         retained.result = null
         renderDraft()
-        val changes = draft.filter { (key, value) -> value != state.original.getValue(key) }
+        val snapshot = store.snapshot()
+        val changes = draft.filter { (key, value) ->
+            value != state.original.getValue(key) || snapshot.getValue(key).status == BasicSaveStatus.FAILED
+        }
         store.saveBatch(changes) { success ->
             // Activityを捕捉せず、再作成後の画面へ同じ保存結果を渡します。
             retained.saving = false
@@ -75,7 +86,6 @@ class BasicSettingsActivity : SettingsPageActivity() {
 
     override fun resetDraftToDefaults() {
         keys.forEach { draft[it] = it.defaultValue }
-        (supportFragmentManager.findFragmentById(R.id.settings_content) as? BasicSettingsFragment)?.refresh()
         renderDraft()
     }
 
@@ -111,7 +121,10 @@ class BasicSettingsFragment : PreferenceFragmentCompat() {
         activity.keys.forEach { key ->
             val labels = when (key) {
                 BasicSetting.CONFIRM_ONLY_ENTER -> "Enterで確定だけ行う" to "オフの場合、確定後に改行します"
-                BasicSetting.SAVE_PERSONAL_DATA -> "変換結果を学習する" to "登録した語と候補の使用履歴を保存します"
+                BasicSetting.SAVE_PERSONAL_DATA -> getString(R.string.save_personal_data) to
+                    getString(R.string.save_personal_data_explanation)
+                BasicSetting.RECORD_PREDICTION_STATS -> "予測用の個人統計を記録する" to
+                    "画面・物理共通です。オフにすると、個人辞書の学習を続けながら、選んだ語や直前の末尾1〜3文字との組の記録を止めます。"
                 BasicSetting.DYNAMIC_COMPLETION -> "見出し語の補完" to "入力中の読みから補完候補を表示します"
                 BasicSetting.HIDE_TOUCH_WITH_HARDWARE -> "物理キーボード接続中は画面の文字キーを隠す" to "候補とモードはポップアップで表示します"
                 BasicSetting.SHOW_STATUS -> "入力モードを表示する" to "あ・ア・Aなどのモードを表示します"
@@ -124,19 +137,34 @@ class BasicSettingsFragment : PreferenceFragmentCompat() {
                 summary = labels.second
                 isPersistent = false
                 isIconSpaceReserved = false
-                setDefaultValue(activity.draft.getValue(key))
-                isChecked = activity.draft.getValue(key)
+                val checked = switchValue(key, activity.draft.getValue(key))
+                setDefaultValue(checked)
+                isChecked = checked
                 setOnPreferenceChangeListener { _, value ->
-                    activity.draft[key] = value as Boolean
+                    if (!isEnabled) return@setOnPreferenceChangeListener false
+                    activity.draft[key] = switchValue(key, value as Boolean)
                     activity.changed()
                     true
                 }
                 preferenceScreen.addPreference(this)
             }
         }
+        refresh()
     }
     internal fun refresh() {
         val activity = requireActivity() as BasicSettingsActivity
-        rows.forEach { (key, row) -> row.isChecked = activity.draft.getValue(key) }
+        rows.forEach { (key, row) ->
+            val allowed = key != BasicSetting.RECORD_PREDICTION_STATS ||
+                activity.draft.getValue(BasicSetting.SAVE_PERSONAL_DATA)
+            // 追加学習の停止中も個人統計の下書き値を保持します。
+            row.isEnabled = allowed
+            row.isChecked = allowed && switchValue(key, activity.draft.getValue(key))
+            if (key == BasicSetting.RECORD_PREDICTION_STATS) {
+                row.summaryOff = if (allowed) null else "追加学習を再開すると、停止前の設定に戻ります。"
+            }
+        }
     }
+
+    private fun switchValue(key: BasicSetting, value: Boolean) =
+        if (key == BasicSetting.SAVE_PERSONAL_DATA) !value else value
 }

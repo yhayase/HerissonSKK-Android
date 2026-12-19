@@ -1,5 +1,7 @@
 package se.haya.skk.core
 
+internal const val PREDICTION_BATCH_SIZE = 16
+
 /** 前方一致予測の検索条件です。完全一致も候補に含めます。 */
 data class PredictionQuery(
     val prefix: String,
@@ -11,6 +13,7 @@ data class PredictionQuery(
     val totalResultCharsLimit: Int = MAX_TOTAL_RESULT_CHARS,
     /** 共通見出し語は末尾英字から送りを推定しません。 */
     val commonReading: Boolean = false,
+    val screen: ScreenPredictionQuery? = null,
 ) {
     val prefixes: List<String> get() = listOf(prefix) + alternativePrefixes
 
@@ -40,6 +43,7 @@ data class PredictionCandidate(
     val lastUsedSequence: Long? = null,
     val dictionaryOrder: Int = 0,
     val candidateOrder: Int = 0,
+    val replaceLength: Int? = null,
 )
 
 enum class PredictionSearchFailure { PENDING, INVALID_INPUT, WORK_LIMIT, RESULT_LIMIT, UNAVAILABLE, UNSUPPORTED }

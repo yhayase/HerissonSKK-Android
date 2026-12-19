@@ -13,6 +13,15 @@ import androidx.preference.PreferenceCategory
 import androidx.preference.PreferenceFragmentCompat
 import java.io.Closeable
 import se.haya.skk.dictionary.network.NetworkDictionaryCatalog
+import se.haya.skk.settings.PredictionFeature
+import se.haya.skk.settings.PredictionKeyboard
+import se.haya.skk.settings.PredictionProfile
+import se.haya.skk.settings.PredictionSettingsStore
+
+internal enum class SetupSkkExperience(val label: String) {
+    BEGINNER("初めて使う"),
+    EXPERIENCED("使ったことがある"),
+}
 
 /** 初期設定を通常の設定一覧と分離します。 */
 class SetupActivity : SettingsPageActivity() {
@@ -24,6 +33,15 @@ class SetupActivity : SettingsPageActivity() {
     private var completionTarget = emptySet<String>()
     private var current = InitialDictionaryInstaller.State()
     private var followInstalledGeneral = false
+    internal var experience: SetupSkkExperience? = null
+    internal val predictionOverrides = mutableMapOf<PredictionKeyboard, PredictionProfile>()
+    internal val showPredictionSetup: Boolean get() =
+        !getSharedPreferences("setup", MODE_PRIVATE).getBoolean("completed", false)
+
+    internal fun recommendation(keyboard: PredictionKeyboard): PredictionProfile =
+        if (keyboard == PredictionKeyboard.TOUCH && experience == SetupSkkExperience.BEGINNER) {
+            PredictionProfile.EXTENDED
+        } else PredictionProfile.TRADITIONAL
 
     override fun onCreate(savedInstanceState: Bundle?) {
         followInstalledGeneral = savedInstanceState?.getBoolean("followInstalledGeneral") ?: true
@@ -31,6 +49,12 @@ class SetupActivity : SettingsPageActivity() {
         if (selected.isEmpty()) selected += "S"
         completing = savedInstanceState?.getBoolean("completing") ?: false
         completionTarget = savedInstanceState?.getStringArrayList("target")?.toSet() ?: emptySet()
+        experience = savedInstanceState?.getString("skkExperience")?.let(SetupSkkExperience::valueOf)
+        PredictionKeyboard.entries.forEach { keyboard ->
+            savedInstanceState?.getString("profile.${keyboard.prefix}")?.let {
+                predictionOverrides[keyboard] = PredictionProfile.valueOf(it)
+            }
+        }
         super.onCreate(savedInstanceState)
         installSettingsPage("初期設定", SetupFragment())
         setPageActions(::completeSetup)
@@ -81,6 +105,14 @@ class SetupActivity : SettingsPageActivity() {
         )
     }
     internal fun finishSetup() {
+        if (showPredictionSetup) {
+            val profiles = PredictionKeyboard.entries.associateWith { predictionOverrides[it] ?: recommendation(it) }
+            if (!PredictionSettingsStore.initialize(this, profiles)) {
+                completing = false
+                renderPageState(false, false, "予測入力の設定を保存できませんでした。もう一度試してください。")
+                return
+            }
+        }
         getSharedPreferences("setup", MODE_PRIVATE).edit().putBoolean("completed", true).apply()
         finish()
     }
@@ -89,6 +121,10 @@ class SetupActivity : SettingsPageActivity() {
         outState.putBoolean("completing", completing)
         outState.putStringArrayList("target", ArrayList(completionTarget))
         outState.putBoolean("followInstalledGeneral", followInstalledGeneral)
+        outState.putString("skkExperience", experience?.name)
+        predictionOverrides.forEach { (keyboard, profile) ->
+            outState.putString("profile.${keyboard.prefix}", profile.name)
+        }
         super.onSaveInstanceState(outState)
     }
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -109,11 +145,15 @@ class SetupFragment : PreferenceFragmentCompat() {
     private lateinit var retry: Preference
     private lateinit var priority: Preference
     private val additionalChoices = mutableListOf<CheckBoxPreference>()
+    private val predictionRows = mutableMapOf<PredictionKeyboard, ListPreference>()
+    private var experienceRow: ListPreference? = null
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         val context = requireContext()
         val activity = requireActivity() as SetupActivity
         additionalChoices.clear()
+        predictionRows.clear()
+        experienceRow = null
         preferenceScreen = preferenceManager.createPreferenceScreen(context)
 
         val input = PreferenceCategory(context).apply {
@@ -205,6 +245,7 @@ class SetupFragment : PreferenceFragmentCompat() {
             setOnPreferenceClickListener { activity.retry(); true }
             dictionaries.addPreference(this)
         }
+        if (activity.showPredictionSetup) addPredictionSetup(activity)
         preferenceScreen.addPreference(Preference(context).apply {
             title = "あとで設定する"
             summary = "辞書は設定画面から後で変更できます"
@@ -212,6 +253,71 @@ class SetupFragment : PreferenceFragmentCompat() {
             setOnPreferenceClickListener { activity.finishSetup(); true }
         })
         updatePriority()
+    }
+
+    private fun addPredictionSetup(activity: SetupActivity) {
+        val context = requireContext()
+        val category = PreferenceCategory(context).apply {
+            title = "3. 予測入力を選ぶ"
+            isIconSpaceReserved = false
+            preferenceScreen.addPreference(this)
+        }
+        experienceRow = ListPreference(context).apply {
+            key = "setup_skk_experience"
+            title = "SKKを使ったことがありますか？"
+            dialogTitle = title
+            entries = SetupSkkExperience.entries.map { it.label }.toTypedArray()
+            entryValues = SetupSkkExperience.entries.map { it.name }.toTypedArray()
+            value = activity.experience?.name
+            isPersistent = false
+            isIconSpaceReserved = false
+            summaryProvider = ListPreference.SimpleSummaryProvider.getInstance()
+            setOnPreferenceChangeListener { _, value ->
+                activity.experience = SetupSkkExperience.valueOf(value as String)
+                refreshPredictionSetup()
+                true
+            }
+            category.addPreference(this)
+        }
+        val profiles = listOf(PredictionProfile.TRADITIONAL, PredictionProfile.EXTENDED)
+        PredictionKeyboard.entries.forEach { keyboard ->
+            predictionRows[keyboard] = ListPreference(context).apply {
+                key = "setup_${PredictionSettingsStore.profileKey(keyboard)}"
+                title = "${keyboard.label}の予測方式"
+                dialogTitle = title
+                entries = profiles.map { it.label }.toTypedArray()
+                entryValues = profiles.map { it.name }.toTypedArray()
+                isPersistent = false
+                isIconSpaceReserved = false
+                summaryProvider = Preference.SummaryProvider<ListPreference> {
+                    val recommended = activity.recommendation(keyboard)
+                    if (it.value == recommended.name) "${recommended.label}（おすすめ）"
+                    else "${it.entry}（おすすめは${recommended.label}）"
+                }
+                setOnPreferenceChangeListener { _, value ->
+                    activity.predictionOverrides[keyboard] = PredictionProfile.valueOf(value as String)
+                    true
+                }
+                category.addPreference(this)
+            }
+        }
+        category.addPreference(Preference(context).apply {
+            title = "拡張予測の動作と個人統計"
+            summary = "${PredictionFeature.DIRECT.description}\n" +
+                "選んだ語や直前の文脈を端末内に記録し、予測に使います。記録は設定の「学習と補完」にある「予測用の個人統計を記録する」で変更できます。記録を停止しても、保存済みの統計は使われます。"
+            isSelectable = false
+            isIconSpaceReserved = false
+        })
+        refreshPredictionSetup()
+    }
+
+    private fun refreshPredictionSetup() {
+        val activity = requireActivity() as SetupActivity
+        experienceRow?.isEnabled = !activity.completing
+        predictionRows.forEach { (keyboard, row) ->
+            row.isEnabled = !activity.completing
+            row.value = (activity.predictionOverrides[keyboard] ?: activity.recommendation(keyboard)).name
+        }
     }
 
     override fun onResume() {
@@ -231,6 +337,7 @@ class SetupFragment : PreferenceFragmentCompat() {
             it.isEnabled = !activity.completing
             it.isChecked = it.key in activity.selected
         }
+        refreshPredictionSetup()
         updatePriority()
     }
 

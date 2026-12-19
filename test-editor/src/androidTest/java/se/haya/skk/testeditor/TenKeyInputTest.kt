@@ -46,6 +46,27 @@ import org.junit.runner.RunWith
 /** 公開設定と実IMEの指操作で10キーの入力・境界・確定を検証します。 */
 @RunWith(AndroidJUnit4::class)
 class TenKeyInputTest {
+    @Test fun directKanaPredictionCanReplaceReadingOrBeIgnored() = withExtendedPredictionThroughSettings(instrumentation) {
+        for (choose in listOf(true, false)) withEditor { editor, _ ->
+            tap("あ")
+            gesture("は", listOf(0 to -1))
+            tap("小゛゜")
+            tap("小゛゜")
+            awaitText(editor, "あぷ")
+            key("アプリ")
+            if (choose) {
+                tap("アプリ")
+                awaitText(editor, "アプリ")
+                composition(editor, false)
+                tap("あ")
+                awaitText(editor, "アプリあ")
+            } else {
+                tap("あ")
+                awaitText(editor, "あぷあ")
+            }
+        }
+    }
+
     @Test fun savedHoldTimeAppliesToTouchInputInTheNextEditor() {
         try {
             configureOperation(holdMillis = 100)
@@ -102,18 +123,20 @@ class TenKeyInputTest {
         composition(editor, false)
     }
 
-    @Test fun confirmCommitsReadingWithoutChoosingPrediction() = withEditor { editor, scenario ->
-        gesture("か", emptyList(), hold = true)
-        awaitText(editor, "か")
-        key("書く", exact = false)
-        composition(editor, true)
-        assertNoAction(scenario)
-        tap("確定")
-        awaitText(editor, "か")
-        composition(editor, false)
-        tap("あ")
-        awaitText(editor, "かあ")
-        assertNoAction(scenario)
+    @Test fun confirmCommitsReadingWithoutChoosingPrediction() = withExtendedPredictionThroughSettings(instrumentation) {
+        withEditor { editor, scenario ->
+            gesture("か", emptyList(), hold = true)
+            awaitText(editor, "か")
+            key("書く", exact = false)
+            composition(editor, true)
+            assertNoAction(scenario)
+            tap("確定")
+            awaitText(editor, "か")
+            composition(editor, false)
+            tap("あ")
+            awaitText(editor, "かあ")
+            assertNoAction(scenario)
+        }
     }
 
     @Test fun extendedRightFlickOpensSettingsFromBothLayouts() {
@@ -345,7 +368,9 @@ class TenKeyInputTest {
         }
     }
 
-    @Test fun candidateAnnotationPreservesKeyboardAndEditorGeometry() = withEditor { editor, scenario ->
+    @Test fun candidateAnnotationPreservesKeyboardAndEditorGeometry() = withExtendedPredictionThroughSettings(instrumentation, block = ::checkCandidateAnnotationGeometry)
+
+    private fun checkCandidateAnnotationGeometry() = withEditor { editor, scenario ->
         gesture("た", listOf(1 to 0), hold = true)
         // ホールドで読み入力に入ったことを、入力先の本文と未確定範囲で待ちます。
         awaitComposedText(editor, "て")
@@ -447,7 +472,7 @@ class TenKeyInputTest {
         composition(editor, false)
     }
 
-    @Test fun outsideAnnotationTouchPassesTheFirstTapHoldAndFlick() {
+    @Test fun outsideAnnotationTouchPassesTheFirstTapHoldAndFlick() = withExtendedPredictionThroughSettings(instrumentation) {
         repeat(3) { operation -> withEditor { editor, _ ->
             gesture("た", listOf(1 to 0), hold = true)
             awaitComposedText(editor, "て")
@@ -595,6 +620,7 @@ class TenKeyInputTest {
     }
 
     @Test fun geometrySlidersCanBeHiddenWithoutCommittingReading() = withEditor { editor, scenario ->
+        val imeWindow = AccessibilityWindowInfo.TYPE_INPUT_METHOD
         fun openAdjustment(guideScreenshot: String? = "layout-switch-guide") {
             gesture("QWERTYへ切替", listOf(0 to -1), hold = true, captureHeld = guideScreenshot)
             key("サイズ・位置を調整")
@@ -612,11 +638,11 @@ class TenKeyInputTest {
             restoreGeometry()
             tap("調整を閉じる")
             tap("⇧")
-            tap("か")
+            tap("か", imeWindow)
             awaitText(editor, "か")
             composition(editor, true)
-            val before = Rect().also(key("か")::getBoundsInScreen)
-            val originalBottom = Rect().also(key("わ")::getBoundsInScreen).bottom
+            val before = touchBounds("か", imeWindow)
+            val originalBottom = touchBounds("わ", imeWindow).bottom
             capture("geometry-initial")
             fun setSlider(label: String, fraction: Float) {
                 val node = key(label)
@@ -644,7 +670,7 @@ class TenKeyInputTest {
             awaitGeometryKey("か", "幅が ${before.width()} 未満になり、左端が ${before.left} より右に移動") {
                 it.width() < before.width() && it.left > before.left
             }
-            val bottomBeforeMargin = Rect().also(key("わ")::getBoundsInScreen).bottom
+            val bottomBeforeMargin = touchBounds("わ", imeWindow).bottom
             capture("geometry-resized")
             assertEquals("高さを下げるとキーボードの下端が移動しました（調整開始直後: $openedBottom）", originalBottom, bottomBeforeMargin)
             setSlider("10キーの下の余白", .25f)
@@ -655,7 +681,7 @@ class TenKeyInputTest {
             awaitGeometryKey("わ", "調整を閉じても下端が $bottomAfterMargin") { it.bottom == bottomAfterMargin }
             awaitText(editor, "か")
             composition(editor, true)
-            tap("か")
+            tap("か", imeWindow)
             awaitText(editor, "かか")
             openAdjustment()
             restoreGeometry()
@@ -677,7 +703,7 @@ class TenKeyInputTest {
         var last = Rect()
         key(label, windowType = AccessibilityWindowInfo.TYPE_INPUT_METHOD, ready = { node ->
             last = Rect().also(node::getBoundsInScreen)
-            !last.isEmpty && condition(last)
+            node.className?.toString() == "android.widget.Button" && node.isEnabled && !last.isEmpty && condition(last)
         }, timeoutMessage = { "$expected、最終観測=$last" })
         return last
     }
@@ -964,7 +990,7 @@ class TenKeyInputTest {
     private fun gesture(label: String, path: List<Pair<Int, Int>>, hold: Boolean = false, cancel: Boolean = false,
         stepMillis: Long = 0, holdMillis: Long = 450, captureHeld: String? = null,
         settleMotion: Boolean = true) {
-        val box = touchBounds(label)
+        val box = touchBounds(label, AccessibilityWindowInfo.TYPE_INPUT_METHOD)
         val context = instrumentation.targetContext
         val density = context.resources.displayMetrics.density
         // 最小のキー高でもフリック開始距離を越えるようにします。

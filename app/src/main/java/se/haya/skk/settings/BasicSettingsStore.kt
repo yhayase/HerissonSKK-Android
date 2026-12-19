@@ -11,10 +11,19 @@ import se.haya.skk.dictionary.DictionaryRuntime
 
 internal enum class BasicSetting(val preferenceKey: String, val defaultValue: Boolean) {
     SAVE_PERSONAL_DATA("save_personal_data", true),
+    RECORD_PREDICTION_STATS("record_prediction_stats", true),
     SHOW_STATUS("show_status", true),
     DYNAMIC_COMPLETION("dynamic_completion", false),
     HIDE_TOUCH_WITH_HARDWARE("hide_touch_keyboard_with_hardware", true),
-    CONFIRM_ONLY_ENTER("confirm_only_enter", false),
+    CONFIRM_ONLY_ENTER("confirm_only_enter", false);
+
+    fun read(context: Context): Boolean {
+        val prefs = context.applicationContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        if (this == RECORD_PREDICTION_STATS && !prefs.contains(preferenceKey)) {
+            return PredictionSettingsStore.legacyRecordingDefault(context)
+        }
+        return prefs.getBoolean(preferenceKey, defaultValue)
+    }
 }
 
 internal enum class BasicSaveStatus { IDLE, PENDING, SAVED, FAILED }
@@ -33,9 +42,19 @@ internal class BasicSettingsStore(
     private val callback: Executor,
     private val setPersonalAllowed: (Boolean) -> Unit,
     private val commitEditor: (SharedPreferences.Editor) -> Boolean = { it.commit() },
+    private val predictionStatsDefault: Boolean = BasicSetting.RECORD_PREDICTION_STATS.defaultValue,
+    private val setStatsAllowed: (Boolean) -> Unit = {},
 ) {
+    private fun storedValue(key: BasicSetting) = preferences.getBoolean(key.preferenceKey,
+        if (key == BasicSetting.RECORD_PREDICTION_STATS) predictionStatsDefault else key.defaultValue)
+
+    private fun valueAfterFailure(key: BasicSetting, previous: Boolean) = when (key) {
+        BasicSetting.SAVE_PERSONAL_DATA, BasicSetting.RECORD_PREDICTION_STATS -> false
+        else -> previous
+    }
+
     private val states = BasicSetting.entries.associateWith { key ->
-        val value = preferences.getBoolean(key.preferenceKey, key.defaultValue)
+        val value = storedValue(key)
         BasicSettingState(value, value)
     }.toMutableMap()
     private val observers = mutableSetOf<(Map<BasicSetting, BasicSettingState>) -> Unit>()
@@ -63,6 +82,7 @@ internal class BasicSettingsStore(
                 // 初期化を commit 前に済ませ、許可中の待機要求を直ちに失効させます。
                 // enable の commit はメモリー値を先に変えるため、成功まで禁止を維持します。
                 if (key == BasicSetting.SAVE_PERSONAL_DATA) setPersonalAllowed(false)
+                if (key == BasicSetting.RECORD_PREDICTION_STATS) setStatsAllowed(false)
                 val nextVersion = requestVersions.getValue(key) + 1
                 requestVersions[key] = nextVersion
                 states[key] = old.copy(visibleValue = value, status = BasicSaveStatus.PENDING, failedValue = null)
@@ -73,7 +93,7 @@ internal class BasicSettingsStore(
         notifyObservers()
         worker.execute {
             val hadValue = preferences.contains(key.preferenceKey)
-            val previous = preferences.getBoolean(key.preferenceKey, key.defaultValue)
+            val previous = storedValue(key)
             val saved = runCatching { commitEditor(preferences.edit().putBoolean(key.preferenceKey, value)) }
                 .getOrDefault(false)
             if (!saved) {
@@ -95,11 +115,12 @@ internal class BasicSettingsStore(
                             old.copy(savedValue = durableValue)
                         } else if (saved) {
                             if (key == BasicSetting.SAVE_PERSONAL_DATA && value) setPersonalAllowed(true)
+                            if (key == BasicSetting.RECORD_PREDICTION_STATS && value) setStatsAllowed(true)
                             old.copy(savedValue = value, visibleValue = value, status = BasicSaveStatus.SAVED)
                         } else {
                             // 保存失敗によって学習を自動再許可しません。
                             old.copy(savedValue = durableValue,
-                                visibleValue = if (key == BasicSetting.SAVE_PERSONAL_DATA) false else durableValue,
+                                visibleValue = valueAfterFailure(key, durableValue),
                                 status = BasicSaveStatus.FAILED, failedValue = value)
                         }
                     }
@@ -119,6 +140,7 @@ internal class BasicSettingsStore(
                 }
                 if (changed.isEmpty()) BatchSave(emptyMap(), emptyMap()) else {
                     if (BasicSetting.SAVE_PERSONAL_DATA in changed) setPersonalAllowed(false)
+                    if (BasicSetting.RECORD_PREDICTION_STATS in changed) setStatsAllowed(false)
                     val versions = changed.mapValues { (key, value) ->
                     val version = requestVersions.getValue(key) + 1
                     requestVersions[key] = version
@@ -135,7 +157,7 @@ internal class BasicSettingsStore(
         notifyObservers()
         worker.execute {
             val previous = batch.values.keys.associateWith { key ->
-                preferences.contains(key.preferenceKey) to preferences.getBoolean(key.preferenceKey, key.defaultValue)
+                preferences.contains(key.preferenceKey) to storedValue(key)
             }
             val edit = preferences.edit()
             batch.values.forEach { (key, value) -> edit.putBoolean(key.preferenceKey, value) }
@@ -158,9 +180,10 @@ internal class BasicSettingsStore(
                             states[key] = if (version != requestVersions.getValue(key)) old.copy(savedValue = durable)
                             else if (saved) {
                                 if (key == BasicSetting.SAVE_PERSONAL_DATA && value) setPersonalAllowed(true)
+                                if (key == BasicSetting.RECORD_PREDICTION_STATS && value) setStatsAllowed(true)
                                 BasicSettingState(value, value, BasicSaveStatus.SAVED)
                             } else BasicSettingState(durable,
-                                if (key == BasicSetting.SAVE_PERSONAL_DATA) false else durable,
+                                valueAfterFailure(key, durable),
                                 BasicSaveStatus.FAILED, value)
                         }
                     }
@@ -194,6 +217,8 @@ internal object BasicSettingsRuntime {
             Executors.newSingleThreadExecutor(),
             Executor { check(main.post(it)) },
             { allowed -> DictionaryRuntime.get(application).personalDataPolicy.setAllowed(allowed) },
+            predictionStatsDefault = PredictionSettingsStore.legacyRecordingDefault(application),
+            setStatsAllowed = { DictionaryRuntime.get(application).predictionStatsPolicy.setAllowed(it) },
         ).also { instance = it }
     }
 }

@@ -181,6 +181,14 @@ class KeyBindings(bindings: Map<SkkCommand, KeyGesture> = defaults) {
     fun resolveCommand(gesture: KeyGesture, state: BasicSkkState, view: BasicSkkView,
         emacsEnabled: Boolean = false): SkkCommand? {
         val context = context(state, view)
+        // 直接入力・連続入力の予測でも、現在の補完キー割当で候補を選びます。
+        val prediction = view.prediction
+        if (prediction?.physical == true && prediction.items.isNotEmpty() &&
+            (context == KeyBindingState.IDLE || context == KeyBindingState.PENDING && prediction.replacesDirectInput)) {
+            for (command in listOf(SkkCommand.COMPLETE, SkkCommand.COMPLETE_BACK)) {
+                if (bindings[command]?.matches(gesture) == true) return command
+            }
+        }
         bindings.entries.firstOrNull { (command, key) ->
             key.matches(gesture) && context in command.states && (emacsEnabled || !command.emacsOnly) &&
                 (command != SkkCommand.ACCEPT_COMPLETION || view.completion != null)

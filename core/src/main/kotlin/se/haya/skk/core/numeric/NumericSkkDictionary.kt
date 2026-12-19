@@ -24,7 +24,10 @@ enum class NumericLookupFailure { EXTRACTION, EXPANSION }
 class NumericLookupException(val failure: NumericLookupFailure) : RuntimeException("数値を展開できません")
 
 /** 数値を含む読みだけを正規化キーで検索し、表示候補を安全に展開します。 */
-class NumericSkkDictionary(private val raw: BasicSkkDictionary) : BasicSkkDictionary {
+class NumericSkkDictionary(
+    private val raw: BasicSkkDictionary,
+    private val predictionsIncludeUsage: Boolean = false,
+) : BasicSkkDictionary {
     override fun complete(query: CompletionQuery): List<String> = raw.complete(query)
 
     override fun predictionUsage(target: PredictionHistoryTarget): Long? = raw.predictionUsage(target)
@@ -39,7 +42,9 @@ class NumericSkkDictionary(private val raw: BasicSkkDictionary) : BasicSkkDictio
             return PredictionSearchResult.Indeterminate(PredictionSearchFailure.INVALID_INPUT)
         }
         if (!extraction.isUsable || !extraction.hasNumericSpans) {
-            return attachUsage(raw.predict(query), query.limit)
+            val result = raw.predict(query)
+            // 使用順を含めて順位付け済みの辞書では、未使用（null）も確定した結果です。
+            return if (predictionsIncludeUsage) result else attachUsage(result, query.limit)
         }
         // 数値を含む現在の読みは、通常変換と同じ経路でテンプレートを展開します。
         val expanded = try { lookup(DictionaryQuery(query.prefix, abbrev = query.abbrev, commonReading = query.commonReading)) } catch (cancelled: PredictionCancelledException) {

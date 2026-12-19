@@ -506,6 +506,27 @@ class DictionarySettingsActivity : SettingsPageActivity() {
         refreshPage()
     }
 
+    internal fun confirmClearPredictionHistory() {
+        if (busy) return
+        MaterialAlertDialogBuilder(this)
+            .setTitle("予測履歴を消去しますか？")
+            .setMessage("すぐに消去され、元に戻せません。個人辞書と従来の変換候補の使用履歴は残ります。")
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton("消去する") { _, _ ->
+                setBusy(true)
+                manager.clearPredictionHistory { result ->
+                    if (!active) return@clearPredictionHistory
+                    setBusy(false)
+                    setStatusText(when (result) {
+                        is DictionaryManagerWriteResult.Applied -> "予測履歴を消去しました。"
+                        is DictionaryManagerWriteResult.SavedButNotApplied -> "消去しましたが、辞書を再読み込みできませんでした。"
+                        DictionaryManagerWriteResult.Failed -> "予測履歴を消去できませんでした。"
+                    })
+                }
+            }
+            .show()
+    }
+
     internal fun confirmRestoreSuppression(
         suppression: CandidateSuppressionInfo,
         generation: Long,

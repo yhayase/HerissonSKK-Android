@@ -42,6 +42,95 @@ class BasicSettingsActivityTest {
     }
     @After fun cleanup() { BasicSettingsActivity.storeFactoryForTest = null }
 
+    @Test fun `追加学習の停止は標準でオフになり保存済みの許可を反転して表示する`() {
+        val key = BasicSetting.SAVE_PERSONAL_DATA
+        val initial = activity("learning").setup()
+        val initialPage = initial.get()
+        val stopLearning = learningSwitch(initialPage)
+        assertEquals("追加学習を停止する", stopLearning.title)
+        assertFalse(stopLearning.isChecked)
+        assertTrue(stopLearning.callChangeListener(true))
+        assertTrue(store.snapshot().getValue(key).savedValue)
+        initialPage.findViewById<Button>(R.id.settings_save).performClick()
+        tasks.removeFirst().run()
+        assertFalse(store.snapshot().getValue(key).savedValue)
+        initial.pause().stop().destroy()
+
+        val reopened = activity("learning").setup()
+        val reopenedPage = reopened.get()
+        assertTrue(learningSwitch(reopenedPage).isChecked)
+        reopenedPage.findViewById<Button>(R.id.settings_defaults).performClick()
+        (ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog)
+            .getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(learningSwitch(reopenedPage).isChecked)
+        reopened.pause().stop().destroy()
+    }
+
+    @Test fun `追加学習を停止すると記録をオフ表示にして下書きと保存済みの選択を保持する`() {
+        val key = BasicSetting.RECORD_PREDICTION_STATS
+        val controller = activity("learning").setup()
+        val page = controller.get()
+        val statistics = statisticsSwitch(page)
+        assertEquals("予測用の個人統計を記録する", statistics.title)
+        val screen = statistics.parent!!
+        assertEquals(listOf(BasicSetting.SAVE_PERSONAL_DATA, key, BasicSetting.DYNAMIC_COMPLETION)
+            .map { it.preferenceKey }, (0 until screen.preferenceCount).map { screen.getPreference(it).key })
+        assertEquals(key.defaultValue, statistics.isChecked)
+        assertTrue(statistics.isEnabled)
+        assertTrue(statistics.callChangeListener(true))
+        assertTrue(learningSwitch(page).callChangeListener(true))
+        assertFalse(statistics.isEnabled)
+        assertFalse(statistics.isChecked)
+        assertFalse(statistics.callChangeListener(false))
+        assertEquals(true, page.draft[key])
+        assertEquals(key.defaultValue, store.snapshot().getValue(key).savedValue)
+
+        controller.recreate()
+        val recreated = controller.get()
+        assertTrue(learningSwitch(recreated).isChecked)
+        assertFalse(statisticsSwitch(recreated).isChecked)
+        assertFalse(statisticsSwitch(recreated).isEnabled)
+        assertEquals(true, recreated.draft[key])
+        recreated.findViewById<Button>(R.id.settings_save).performClick()
+        tasks.removeFirst().run()
+        assertTrue(recreated.isFinishing)
+        assertTrue(store.snapshot().getValue(key).savedValue)
+        controller.pause().stop().destroy()
+
+        val reopened = activity("learning").setup()
+        val reopenedPage = reopened.get()
+        assertFalse(statisticsSwitch(reopenedPage).isChecked)
+        assertFalse(statisticsSwitch(reopenedPage).isEnabled)
+        assertTrue(learningSwitch(reopenedPage).callChangeListener(false))
+        assertTrue(statisticsSwitch(reopenedPage).isEnabled)
+        assertTrue(statisticsSwitch(reopenedPage).isChecked)
+        reopened.pause().stop().destroy()
+    }
+
+    @Test fun `追加学習の停止を解除すると記録オフの選択を復元して標準に戻せる`() {
+        val key = BasicSetting.RECORD_PREDICTION_STATS
+        val controller = activity("learning").setup()
+        val page = controller.get()
+        val statistics = statisticsSwitch(page)
+        assertTrue(statistics.callChangeListener(false))
+        assertTrue(learningSwitch(page).callChangeListener(true))
+        assertFalse(statistics.isEnabled)
+        assertTrue(learningSwitch(page).callChangeListener(false))
+        assertTrue(statistics.isEnabled)
+        assertFalse(statistics.isChecked)
+        assertTrue(learningSwitch(page).callChangeListener(true))
+        page.findViewById<Button>(R.id.settings_defaults).performClick()
+        (ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog)
+            .getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertFalse(learningSwitch(page).isChecked)
+        assertTrue(statistics.isEnabled)
+        assertEquals(key.defaultValue, statistics.isChecked)
+        assertEquals(key.defaultValue, page.draft[key])
+        controller.pause().stop().destroy()
+    }
+
     @Test fun `変更を保存するまでは公開値が変わらず保存成功で戻る`() {
         val controller = activity().setup()
         val page = controller.get()
@@ -170,9 +259,18 @@ class BasicSettingsActivityTest {
         })
     }
 
-    private fun activity() = Robolectric.buildActivity(BasicSettingsActivity::class.java,
+    private fun activity(page: String = "display") = Robolectric.buildActivity(BasicSettingsActivity::class.java,
         Intent(RuntimeEnvironment.getApplication(), BasicSettingsActivity::class.java)
-            .putExtra(BasicSettingsActivity.EXTRA_PAGE, "display"))
+            .putExtra(BasicSettingsActivity.EXTRA_PAGE, page))
+
+    private fun learningSwitch(activity: BasicSettingsActivity): SwitchPreferenceCompat =
+        (activity.supportFragmentManager.findFragmentById(R.id.settings_content) as BasicSettingsFragment)
+            .findPreference<SwitchPreferenceCompat>(BasicSetting.SAVE_PERSONAL_DATA.preferenceKey)!!
+
+    private fun statisticsSwitch(activity: BasicSettingsActivity): SwitchPreferenceCompat =
+        (activity.supportFragmentManager.findFragmentById(R.id.settings_content) as BasicSettingsFragment)
+            .findPreference<SwitchPreferenceCompat>(BasicSetting.RECORD_PREDICTION_STATS.preferenceKey)!!
+
     private fun change(activity: BasicSettingsActivity, value: Boolean) {
         val fragment = activity.supportFragmentManager.findFragmentById(R.id.settings_content) as BasicSettingsFragment
         val row = fragment.findPreference<SwitchPreferenceCompat>(BasicSetting.HIDE_TOUCH_WITH_HARDWARE.preferenceKey)!!

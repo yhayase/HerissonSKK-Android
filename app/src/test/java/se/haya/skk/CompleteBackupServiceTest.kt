@@ -54,6 +54,26 @@ class CompleteBackupServiceTest {
         }
     }
 
+    @Test fun `予測履歴の消去は辞書の復元と表示せず本文を残して変換を終える`() {
+        withService { service, manager, _, connection, _ ->
+            val current = session(service)
+            current.handle(BasicSkkAction.Text("Kana "))
+            assertNotNull(current.view.candidate)
+            val displayed = connection.editable.toString()
+            val writes = connection.textWrites
+
+            manager.clearPredictionHistory {}
+
+            val notice = ReflectionHelpers.getField<String>(service, "dictionaryChangeNotice")
+            assertFalse(notice.contains("復元"))
+            assertTrue(notice.contains("予測履歴"))
+            assertNull(current.view.candidate)
+            assertEquals(displayed, connection.editable.toString())
+            assertEquals(writes, connection.textWrites)
+            assertEquals(listOf("元候補"), manager.lookup(DictionaryQuery("かな")).map { it.text })
+        }
+    }
+
     @Test fun `復元通知は登録本文の古い保存確認も終了する`() {
         withService { service, _, repository, connection, restore ->
             val current = session(service)
