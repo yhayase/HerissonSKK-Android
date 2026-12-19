@@ -9,7 +9,7 @@ class EditorInputProfileTest {
     @Test fun `通常欄の文字種と学習に関する指定では初期かなを維持する`() {
         for (variation in listOf(InputType.TYPE_TEXT_VARIATION_NORMAL,
             InputType.TYPE_TEXT_VARIATION_FILTER, InputType.TYPE_TEXT_VARIATION_PERSON_NAME,
-            InputType.TYPE_TEXT_VARIATION_POSTAL_ADDRESS)) {
+            InputType.TYPE_TEXT_VARIATION_POSTAL_ADDRESS, InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT)) {
             val type = InputType.TYPE_CLASS_TEXT or variation or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             assertEquals(EditorInputProfile.ORDINARY, EditorInputProfile.from(type,
                 EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING))
@@ -34,6 +34,11 @@ class EditorInputProfileTest {
         for ((type, profile) in cases) {
             assertEquals(profile, EditorInputProfile.from(type, 0))
             assertEquals(profile, EditorInputProfile.from(type, EditorInfo.IME_FLAG_FORCE_ASCII))
+        }
+        for (variation in listOf(InputType.TYPE_TEXT_VARIATION_URI,
+            InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS)) {
+            val type = InputType.TYPE_CLASS_TEXT or variation or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            assertEquals(EditorInputProfile.ASCII, EditorInputProfile.from(type, 0))
         }
         assertEquals(EditorInputProfile.ASCII,
             EditorInputProfile.from(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_FORCE_ASCII))

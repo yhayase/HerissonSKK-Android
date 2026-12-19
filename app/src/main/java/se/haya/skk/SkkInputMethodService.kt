@@ -36,6 +36,8 @@ import se.haya.skk.settings.TouchKeyboardSettings
 import se.haya.skk.settings.TouchKeyboardSettingsStore
 import se.haya.skk.settings.PredictionSettingsStore
 import se.haya.skk.input.EditorSession
+import se.haya.skk.input.EditorInputProfile
+import se.haya.skk.settings.ScreenKeyboardLayout
 import se.haya.skk.input.HardwareKeyMapper
 import se.haya.skk.input.KeyPressLedger
 import se.haya.skk.input.QuoteNextKey
@@ -116,6 +118,11 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private val tenKeyController = se.haya.skk.input.TenKeyController()
     private var sessionTouchSettings = TouchKeyboardSettings()
     private var sessionTouchOrientation: Int? = null
+    private data class EditorIdentity(
+        val packageName: String?, val fieldId: Int, val fieldName: String?,
+        val inputType: Int, val imeOptions: Int, val bindingToken: IBinder?,
+    )
+    private var editorIdentity: EditorIdentity? = null
     private var lastDevice: Int? = null
     private var physicalHostAllowed = false
     private var physicalHostRequested = false
@@ -231,6 +238,13 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             }
         }
         configurationRestart = null
+        val identity = attribute?.let {
+            EditorIdentity(it.packageName, it.fieldId, it.fieldName, it.inputType, it.imeOptions,
+                currentInputBinding?.connectionToken)
+        }
+        val sameEditor = restarting && identity != null && identity == editorIdentity && session != null
+        val previousMode = session?.engine?.state?.mode?.takeIf { sameEditor }
+        editorIdentity = identity
         val allowPhysicalHostForSession = physicalHostAllowedForStartedInput(restarting, physicalHostAllowed)
         physicalHostAllowed = false
         setPhysicalHostShown(false)
@@ -256,10 +270,10 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             // 設定の準備前には標準規則で処理せず、元のキーを入力先へ渡します。
             customization.loadAsync {
                 if (generation == requestedGeneration) {
-                    startEditorSession(connection, info, allowPhysicalHostForSession, restarting)
+                    startEditorSession(connection, info, allowPhysicalHostForSession, sameEditor, previousMode)
                 }
             }
-        } else startEditorSession(connection, info, allowPhysicalHostForSession, restarting)
+        } else startEditorSession(connection, info, allowPhysicalHostForSession, sameEditor, previousMode)
     }
 
     private fun startEditorSession(
@@ -267,10 +281,15 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         info: EditorInfo,
         allowPhysicalHost: Boolean,
         restarting: Boolean,
+        previousMode: InputMode?,
     ) {
         val orientation = resources.configuration.orientation
         sessionTouchOrientation = orientation
-        sessionTouchSettings = TouchKeyboardSettingsStore.read(this, orientation)
+        val profile = EditorInputProfile.from(info.inputType, info.imeOptions)
+        if (!restarting || !profile.direct) {
+            sessionTouchSettings = TouchKeyboardSettingsStore.read(this, orientation)
+            if (profile.numeric) sessionTouchSettings = sessionTouchSettings.copy(layout = ScreenKeyboardLayout.TEN_KEY)
+        }
         val writeContext = SessionWriteContext(dictionaries.captureInputWriteContext())
         sessionWriteContext = writeContext
         val global = customization.snapshot
@@ -283,7 +302,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             global.withEmacsEditingMode(se.haya.skk.settings.EmacsEditingMode.DISABLED)
         }
         sessionCustomization = custom
-        val protected = isPassword(info.inputType) || info.inputType == InputType.TYPE_NULL
+        val protected = profile.protectedInput
         val learningAllowed = !protected && info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING == 0
         val completionConfig = se.haya.skk.core.CompletionConfig(
             dynamicEnabled = getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -342,6 +361,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                     })
                 }
             }, completionConfig = completionConfig, romanRuleSet = custom.romanRuleSet,
+            initialMode = previousMode?.takeIf { profile.direct }
+                ?: if (profile.direct) InputMode.DIRECT else InputMode.HIRAGANA,
             screenPredictionEnabled = true,
             touchPredictionOptions = PredictionSettingsStore.read(this, physical = false),
             physicalPredictionOptions = PredictionSettingsStore.read(this, physical = true),
@@ -404,7 +425,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 ).coerceAtMost(candidateStatusView?.visibleMenuCapacity(physical = true) ?: 1)
             })
         physicalHostAllowed = allowPhysicalHost && info.inputType != InputType.TYPE_NULL
-        tenKeyController.startEditorSession(info.inputType, restarting)
+        tenKeyController.startEditorSession(info.inputType, restarting, info.imeOptions)
         touchKeyboardView?.resetForEditorSession()
         touchKeyboardView?.configure(sessionTouchSettings, orientation)
         updateTouchKeyboardVisibility()
@@ -412,6 +433,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onFinishInput() {
+        if (!changingConfiguration) editorIdentity = null
         finishPhysicalKeyUpdate()
         deferredTouchShow = null
         keyboardTouchWindowCallback?.reset()
@@ -427,6 +449,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     override fun onUnbindInput() {
+        if (!changingConfiguration) editorIdentity = null
         finishPhysicalKeyUpdate()
         deferredTouchShow = null
         keyboardTouchWindowCallback?.reset()
@@ -1694,16 +1717,6 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     companion object {
         private const val IME_EVENT_TIMEOUT_MS = 2_500L
         private const val LEGACY_PHYSICAL_HIDE_TIMEOUT_MS = 1_000L
-
-        internal fun isPassword(type: Int): Boolean {
-            val variation = type and InputType.TYPE_MASK_VARIATION
-            return when (type and InputType.TYPE_MASK_CLASS) {
-                InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
-                InputType.TYPE_CLASS_TEXT -> variation in setOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,
-                    InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)
-                else -> false
-            }
-        }
     }
 }
 

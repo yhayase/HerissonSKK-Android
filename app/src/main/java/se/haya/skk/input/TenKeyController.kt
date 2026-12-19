@@ -1,6 +1,5 @@
 package se.haya.skk.input
 
-import android.text.InputType
 import se.haya.skk.core.InputMode
 import se.haya.skk.settings.TenKeyOperation
 
@@ -19,21 +18,22 @@ internal class TenKeyController {
         val wideNumber: Boolean, val uppercase: Boolean)
     private var ordinaryState: OrdinaryState? = null
     private var lastInputType: Int? = null
+    private var lastImeOptions: Int? = null
+    val autoReadingOverrides = mutableMapOf<Face, Boolean>()
+    var profile = EditorInputProfile.ORDINARY
+        private set
 
     /** 入力欄の初期面だけを切り替え、通常欄で選んだ文字種は保護します。 */
-    fun startEditorSession(inputType: Int, restarting: Boolean = false) {
+    fun startEditorSession(inputType: Int, restarting: Boolean = false, imeOptions: Int = 0) {
         nextBoundary = false
-        // 構成変更で編集セッションを作り直す場合も、この欄で選んだ面は維持します。
-        if (restarting && lastInputType == inputType) return
+        if (restarting && lastInputType == inputType && lastImeOptions == imeOptions) return
+        autoReadingOverrides.clear()
         lastInputType = inputType
-        val initialFace = when (inputType and InputType.TYPE_MASK_CLASS) {
-            InputType.TYPE_CLASS_NUMBER -> Face.NUMBER
-            InputType.TYPE_CLASS_TEXT -> when (inputType and InputType.TYPE_MASK_VARIATION) {
-                InputType.TYPE_TEXT_VARIATION_PASSWORD,
-                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
-                InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD -> Face.ALPHA
-                else -> null
-            }
+        lastImeOptions = imeOptions
+        profile = EditorInputProfile.from(inputType, imeOptions)
+        val initialFace = when {
+            profile.numeric -> Face.NUMBER
+            profile.direct && profile != EditorInputProfile.TYPE_NULL -> Face.ALPHA
             else -> null
         }
         if (initialFace != null) {
@@ -62,16 +62,20 @@ internal class TenKeyController {
     } }
     fun rows(): List<List<String>> = when (face) {
         Face.KANA -> KANA
-        Face.ALPHA -> ALPHA
-        Face.NUMBER -> NUMBER
+        Face.ALPHA -> if (profile == EditorInputProfile.ASCII) ASCII else ALPHA
+        Face.NUMBER -> when (profile) {
+            EditorInputProfile.PHONE -> PHONE
+            EditorInputProfile.DATE_TIME -> DATE_TIME
+            else -> NUMBER
+        }
     }
     fun output(row: List<String>, direction: Direction, modifier: Direction?): String? {
         if (modifier == Direction.UP && face != Face.NUMBER) {
             val number = when (face) {
                 Face.KANA -> KANA.indexOf(row).takeIf { it in 0..8 }?.plus(1)?.toString()
                     ?: if (row == KANA[10]) "0" else null
-                Face.ALPHA -> ALPHA.indexOf(row).takeIf { it in 0..8 }?.plus(1)?.toString()
-                    ?: if (row == ALPHA[10]) "0" else null
+                Face.ALPHA -> rows().indexOf(row).takeIf { it in 0..8 }?.plus(1)?.toString()
+                    ?: if (row == rows()[10]) "0" else null
                 else -> null
             }
             if (number != null) return width(number, wideNumber)
@@ -113,7 +117,13 @@ internal class TenKeyController {
     companion object {
         val KANA = listOf("あいうえお", "かきくけこ", "さしすせそ", "たちつてと", "なにぬねの", "はひふへほ", "まみむめも", "や「ゆ」よ", "らりるれろ", "小゛゜", "わをんー", "、。？！").map { it.map(Char::toString) }
         val ALPHA = listOf(listOf("@", "#", "/", "&", "_")) + listOf("abc", "def", "ghi", "jkl", "mno", "pqrs", "tuv", "wxyz", "a/A", "'\"()", ".,?!").map { it.map(Char::toString) }
+        val ASCII = ALPHA.toMutableList().apply {
+            this[0] = listOf("@", ".", "_", "-", "+")
+            this[11] = listOf("/", ",", ":", "?", "!")
+        }
         val NUMBER = (1..9).map { listOf(it.toString()) } + listOf(listOf("-", "+", "/", "*", "="), listOf("0", "(", ")", "%", ","), listOf(".", ",", ":", ";", "!"))
+        val PHONE = NUMBER.toMutableList().apply { this[9] = listOf("-", "+", "*", "#", "/") }
+        val DATE_TIME = NUMBER.toMutableList().apply { this[9] = listOf("-", "/", ":", "+", "*") }
     }
 }
 
