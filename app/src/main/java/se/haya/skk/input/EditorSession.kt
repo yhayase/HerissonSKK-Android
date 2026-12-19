@@ -17,6 +17,7 @@ import se.haya.skk.core.BasicSkkEffect
 import se.haya.skk.core.BasicSkkResult
 import se.haya.skk.core.CompletionConfig
 import se.haya.skk.core.editing.EditCommand
+import se.haya.skk.core.InputMode
 import se.haya.skk.core.InputPhase
 import se.haya.skk.core.RegistrationPolicy
 import se.haya.skk.core.RegistrationSaveRequest
@@ -85,6 +86,7 @@ class EditorSession(
     private val physicalPredictionOptions: PredictionOptions = PredictionOptions.TRADITIONAL,
     physicalPredictionPageCapacityProvider: ((List<DictionaryCandidate>, Int) -> Int?)? = null,
     private val predictionHistoryRecorder: ((PredictionHistoryEntry, String?, String?, Boolean) -> Unit)? = null,
+    initialMode: InputMode = InputMode.HIRAGANA,
 ) {
     private var connection = connection
     private val editPortFactory = editPortFactory
@@ -126,7 +128,8 @@ class EditorSession(
         candidatePageSizeProvider = candidatePageSizeProvider,
         candidatePageCapacityProvider = candidatePageCapacityProvider,
         touchCandidatePageCapacityProvider = touchCandidatePageCapacityProvider,
-        physicalPredictionPageCapacityProvider = physicalPredictionPageCapacityProvider)
+        physicalPredictionPageCapacityProvider = physicalPredictionPageCapacityProvider,
+        initialMode = initialMode)
     var view = BasicSkkView(null, null, null)
         private set
     var notice: String? = null
