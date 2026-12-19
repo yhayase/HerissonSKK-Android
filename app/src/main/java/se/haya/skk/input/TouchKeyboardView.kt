@@ -229,7 +229,7 @@ internal class TouchKeyboardView(
     internal fun switchLayout(target: ScreenKeyboardLayout): Boolean {
         if (target == keyboardSettings.layout) return true
         cancelTouches()
-        if (!TouchKeyboardSettingsStore.saveLayout(context, target)) return false
+        if (!tenKeyController.profile.direct && !TouchKeyboardSettingsStore.saveLayout(context, target)) return false
         keyboardSettings = keyboardSettings.copy(layout = target)
         onLayoutChanged?.invoke(target)
         hideGeometryAdjustment()
@@ -465,6 +465,7 @@ internal class TouchKeyboardView(
 
     fun updateMode(mode: InputMode?, enabled: Boolean = true) {
         tenKeyView?.setSkkEnabled(enabled)
+        tenKeyView?.updateMode(mode)
         inputMode = mode
         modeEnabled = enabled
         modeButton?.apply {
@@ -553,6 +554,7 @@ internal class TouchKeyboardView(
                 it.updatePrimaryAction(primaryLabel, primaryEnabled)
                 it.updateSpaceAction(spaceConverts)
                 it.setSkkEnabled(modeEnabled)
+                it.updateMode(inputMode)
                 it.updateReadingConversion(readingConversionEnabled)
                 it.updateShiftPending(touchShiftPending)
             }

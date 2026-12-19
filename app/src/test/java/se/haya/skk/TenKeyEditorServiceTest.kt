@@ -27,11 +27,14 @@ import org.robolectric.util.ReflectionHelpers
 import se.haya.skk.input.TouchKeyboardCommand
 import se.haya.skk.input.EditorSession
 import se.haya.skk.core.BasicSkkAction
+import se.haya.skk.core.InputMode
 import se.haya.skk.input.TenKeyKeyboardView
 import se.haya.skk.input.TouchKeyboardView
 import se.haya.skk.input.LayoutSwitchKey
 import se.haya.skk.settings.ScreenKeyboardLayout
 import se.haya.skk.settings.TouchKeyboardSettings
+import se.haya.skk.settings.TenKeyReadingModeStore
+import se.haya.skk.settings.TenKeyReadingModes
 import se.haya.skk.settings.TouchKeyboardSettingsStore
 import se.haya.skk.settings.CustomizationStore
 import kotlin.math.roundToInt
@@ -62,6 +65,92 @@ class TenKeyEditorServiceTest {
                 assertTrue(labels.containsAll(listOf("abc", "a/A", "123")))
                 assertTrue(labels.contains("全Ａ"))
             }
+        }
+    }
+
+    @Test fun `数値系の入力は通常のQWERTY設定から一時的な半角10キーへ切り替える`() = withService { service ->
+        assertTrue(TouchKeyboardSettingsStore.saveLayout(service, ScreenKeyboardLayout.QWERTY))
+        for (type in listOf(InputType.TYPE_CLASS_NUMBER, InputType.TYPE_CLASS_PHONE,
+            InputType.TYPE_CLASS_DATETIME, InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD)) {
+            val info = editorInfo(type)
+            val connection = Connection()
+            attach(service, connection, info)
+            service.onStartInput(info, false)
+            val host = service.onCreateInputView()
+            val session = ReflectionHelpers.getField<EditorSession>(service, "session")
+            assertEquals(InputMode.DIRECT, session.engine.state.mode)
+            key(host, "1").performClick()
+            key(host, "0").performClick()
+            assertEquals("10", connection.editable.toString())
+            assertFalse(session.hasComposition)
+            descendants(host).filterIsInstance<LayoutSwitchKey>().single().performClick()
+            assertNotNull(key(host, "q"))
+            service.onStartInput(info, true)
+            assertNotNull(key(service.onCreateInputView(), "q"))
+            assertEquals(ScreenKeyboardLayout.QWERTY, TouchKeyboardSettingsStore.read(service).layout)
+
+            val another = editorInfo(type).apply { fieldId = 123 }
+            attach(service, Connection(), another)
+            service.onStartInput(another, true)
+            assertNotNull(key(service.onCreateInputView(), "1"))
+        }
+        start(service, InputType.TYPE_CLASS_TEXT)
+        assertNotNull(key(service.onCreateInputView(), "q"))
+    }
+
+    @Test fun `ASCII欄は文字を直接入力し手動選択したモードを同じ欄の再開で保持する`() = withService { service ->
+        assertTrue(TouchKeyboardSettingsStore.saveLayout(service, ScreenKeyboardLayout.QWERTY))
+        for (info in listOf(
+            editorInfo(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS),
+            editorInfo(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI),
+            editorInfo(InputType.TYPE_CLASS_TEXT).apply { imeOptions = EditorInfo.IME_FLAG_FORCE_ASCII },
+        )) {
+            val connection = Connection()
+            attach(service, connection, info)
+            service.onStartInput(info, false)
+            val host = service.onCreateInputView()
+            key(host, "a").performClick()
+            assertEquals("a", connection.editable.toString())
+            val session = ReflectionHelpers.getField<EditorSession>(service, "session")
+            assertFalse(session.hasComposition)
+            assertTrue(session.handleTouchSetInputMode(InputMode.KATAKANA))
+            descendants(host).filterIsInstance<LayoutSwitchKey>().single().performClick()
+            assertEquals(ScreenKeyboardLayout.QWERTY, TouchKeyboardSettingsStore.read(service).layout)
+            service.onStartInput(info, true)
+            val restarted = ReflectionHelpers.getField<EditorSession>(service, "session")
+            assertEquals(InputMode.KATAKANA, restarted.engine.state.mode)
+            assertNotNull(key(service.onCreateInputView(), "abc"))
+        }
+    }
+
+    @Test fun `数値欄の自動読みは初期状態で抑止し長押しで欄内だけ有効化する`() = withService { service ->
+        for (auto in listOf(false, true)) {
+            assertTrue(TenKeyReadingModeStore.save(service, TenKeyReadingModes(number = auto)))
+            val info = editorInfo(InputType.TYPE_CLASS_NUMBER)
+            val connection = Connection()
+            attach(service, connection, info)
+            service.onStartInput(info, false)
+            val host = service.onCreateInputView()
+            val session = ReflectionHelpers.getField<EditorSession>(service, "session")
+            key(host, "1").performClick()
+            assertEquals("1", connection.editable.toString())
+            assertFalse(session.hasComposition)
+            assertFalse(key(host, "⇧").isSelected)
+            assertTrue(key(host, "⇧").performLongClick())
+            assertTrue(key(host, "⇧").isSelected)
+            key(host, "かな").performClick()
+            key(host, "ABC").performClick()
+            key(host, "123").performClick()
+            assertEquals(InputMode.DIRECT, session.engine.state.mode)
+            assertTrue(key(host, "⇧").isSelected)
+            key(host, "全１").performClick()
+            assertEquals(InputMode.FULLWIDTH, session.engine.state.mode)
+            assertTrue(key(host, "⇧").isSelected)
+            key(host, "2").performClick()
+            assertTrue(session.hasComposition)
+            key(host, "かな").performClick()
+            assertTrue(session.hasComposition)
+            assertEquals(auto, TenKeyReadingModeStore.read(service).number)
         }
     }
 

@@ -1175,6 +1175,31 @@ class EditorSessionTest {
         assertEquals("", connection.editable.toString())
     }
 
+    @Test fun `直接入力で新しいセッションを開始しても物理キーと画面キーで入力モードを変更できる`() {
+        val connection = Connection()
+        val session = EditorSession(1, connection, false, true, 0, 0, initialMode = InputMode.DIRECT)
+        assertEquals(InputMode.DIRECT, session.engine.state.mode)
+        session.type("Kana@")
+        assertTrue(session.handleTouchText("q"))
+        assertEquals("Kana@q", connection.editable.toString())
+        assertFalse(session.hasComposition)
+        assertNull(session.view.prediction)
+        assertTrue(session.handle(BasicSkkAction.Kana))
+        session.type("kana")
+        assertEquals("Kana@qかな", connection.editable.toString())
+    }
+
+    @Test fun `手動で選択した各入力モードを再開時に復元できる`() {
+        for ((mode, expected) in mapOf(InputMode.HIRAGANA to "かな", InputMode.KATAKANA to "カナ",
+            InputMode.HALFWIDTH to "ｶﾅ", InputMode.DIRECT to "kana", InputMode.FULLWIDTH to "ｋａｎａ")) {
+            val connection = Connection()
+            val session = EditorSession(1, connection, false, true, 0, 0, initialMode = mode)
+            assertEquals(mode, session.engine.state.mode)
+            session.type("kana")
+            assertEquals(expected, connection.editable.toString())
+        }
+    }
+
     @Test fun protectedEditorDoesNotReceiveAnyImeMutation() {
         val connection = Connection()
         val session = EditorSession(1, connection, true, false, 0, 0)
