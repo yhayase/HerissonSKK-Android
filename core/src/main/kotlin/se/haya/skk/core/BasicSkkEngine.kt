@@ -262,6 +262,7 @@ class BasicSkkEngine(
     private val touchCandidatePageCapacityProvider:
         ((List<DictionaryCandidate>, Int, Boolean, Boolean) -> TouchCandidatePageMeasurement)? = null,
     private val physicalPredictionPageCapacityProvider: ((List<DictionaryCandidate>, Int) -> Int?)? = null,
+    initialMode: InputMode = InputMode.HIRAGANA,
 ) {
     constructor(dictionary: BasicSkkDictionary) : this(dictionary, RegistrationPolicy())
 
@@ -271,7 +272,7 @@ class BasicSkkEngine(
         }
     }
 
-    private var mode = InputMode.HIRAGANA
+    private var mode = initialMode
     private var phase = InputPhase.IDLE
     private var buffer = EditableBuffer()
     private var readingStartMode = InputMode.HIRAGANA

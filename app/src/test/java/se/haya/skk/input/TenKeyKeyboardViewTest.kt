@@ -460,6 +460,50 @@ class TenKeyKeyboardViewTest {
         touch(key, MotionEvent.ACTION_UP, 30f, 0f)
         assertEquals(TouchKeyboardCommand.Skk(BasicSkkAction.TouchText("く", true)), commands.last())
     }
+    @Test fun `直接入力欄のホールドは読み開始後にだけ送り境界を指定する`() {
+        val controller = TenKeyController().apply {
+            startEditorSession(android.text.InputType.TYPE_CLASS_NUMBER)
+        }
+        val commands = mutableListOf<TouchKeyboardCommand>()
+        val (view, engine) = connectedView(TouchKeyboardSettings(holdMillis = 350, vibrateOnBoundary = true), controller, commands)
+        engine.dispatch(BasicSkkAction.SetInputMode(InputMode.DIRECT))
+        view.updateMode(InputMode.DIRECT)
+        val clock = Shadows.shadowOf(Looper.getMainLooper())
+
+        Shadows.shadowOf(view.context.getSystemService(android.content.Context.VIBRATOR_SERVICE) as android.os.Vibrator).setHasVibrator(true)
+        val digit = key(view, "1")
+        val marker = android.view.HapticFeedbackConstants.CONTEXT_CLICK
+        digit.performHapticFeedback(marker)
+        touch(digit, MotionEvent.ACTION_DOWN)
+        clock.idleFor(350, TimeUnit.MILLISECONDS)
+        assertNotNull(view.pendingGuide)
+        assertFalse(view.pendingGuide.orEmpty().contains("境界"))
+        assertEquals(marker, Shadows.shadowOf(digit).lastHapticFeedbackPerformed())
+        touch(digit, MotionEvent.ACTION_UP)
+        assertEquals(TouchKeyboardCommand.Skk(BasicSkkAction.TouchText("1")), commands.last())
+        assertEquals(InputPhase.IDLE, engine.state.phase)
+
+        key(view, "⇧").performClick()
+        view.updateReadingConversion(true)
+        key(view, "2").performClick()
+        assertEquals("2", engine.state.reading)
+        key(view, "かな").performClick()
+        assertEquals(InputMode.DIRECT, engine.state.mode)
+        assertEquals("2", engine.state.reading)
+        view.measure(View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY))
+        view.layout(0, 0, 600, 320)
+        val kana = key(view, "か")
+        touch(kana, MotionEvent.ACTION_DOWN)
+        clock.idleFor(350, TimeUnit.MILLISECONDS)
+        assertTrue(view.pendingGuide.orEmpty().contains("境界"))
+        assertEquals(android.view.HapticFeedbackConstants.LONG_PRESS, Shadows.shadowOf(kana).lastHapticFeedbackPerformed())
+        touch(kana, MotionEvent.ACTION_UP)
+        assertEquals(TouchKeyboardCommand.Skk(BasicSkkAction.TouchText("か", boundary = true)), commands.last())
+        assertEquals('k', engine.state.okuriConsonant)
+        assertEquals("か", engine.state.okuri)
+    }
+
     @Test fun `ホールド設定の両端で指定した時刻から境界を送る`() {
         val clock = Shadows.shadowOf(Looper.getMainLooper())
         for ((delay, durations) in listOf(100 to listOf(99L, 100L, 150L), 1000 to listOf(450L, 999L, 1000L, 1100L))) {

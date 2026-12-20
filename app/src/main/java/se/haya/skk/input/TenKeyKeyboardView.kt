@@ -29,6 +29,7 @@ import android.graphics.Rect
 import android.widget.PopupWindow
 import android.widget.TextView
 import se.haya.skk.core.BasicSkkAction
+import se.haya.skk.core.InputMode
 import se.haya.skk.settings.ScreenKeyboardLayout
 import se.haya.skk.settings.TouchKeyboardSettings
 import se.haya.skk.settings.TenKeyOperation
@@ -57,6 +58,22 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
         private set
     private var readingModes = TenKeyReadingModeStore.read(context)
     private var skkEnabled = true
+    private var inputMode: InputMode? = null
+    private val initiallyDirect get() = controller.profile.direct &&
+        inputMode in setOf(InputMode.DIRECT, InputMode.FULLWIDTH)
+    fun updateMode(mode: InputMode?) {
+        inputMode = mode
+        updateReadingIndicator()
+    }
+    private fun updateModeForFace() {
+        if (!controller.profile.direct || !skkEnabled || spaceConverts || readingConversionEnabled) return
+        val mode = when (controller.face) {
+            TenKeyController.Face.KANA -> controller.kanaMode
+            TenKeyController.Face.ALPHA -> if (controller.wideAlpha) InputMode.FULLWIDTH else InputMode.DIRECT
+            TenKeyController.Face.NUMBER -> if (controller.wideNumber) InputMode.FULLWIDTH else InputMode.DIRECT
+        }
+        if (mode != inputMode) action(BasicSkkAction.SetInputMode(mode))
+    }
     private var readingConversionEnabled = false
     fun updateReadingConversion(enabled: Boolean) {
         if (readingConversionEnabled != enabled) cancelTouches()
@@ -110,7 +127,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
         for (rowIndex in 0..3) {
             val row = LinearLayout(context).apply { orientation = HORIZONTAL; isMotionEventSplittingEnabled = false }
             row.addView(when (rowIndex) {
-                0 -> key(when(controller.face) { TenKeyController.Face.KANA -> "ABC"; TenKeyController.Face.ALPHA -> "123"; else -> "かな" }) { controller.cycleFace(); rebuild() }
+                0 -> key(when(controller.face) { TenKeyController.Face.KANA -> "ABC"; TenKeyController.Face.ALPHA -> "123"; else -> "かな" }) { controller.cycleFace(); updateModeForFace(); rebuild() }
                 1 -> kindKey()
                 2 -> key("記号") { showSymbols(it) }
                 else -> {
@@ -147,13 +164,25 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
             addView(row, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         }
     }
-    private fun autoReading(face: TenKeyController.Face): Boolean = when (face) {
-        TenKeyController.Face.KANA -> readingModes.kana
-        TenKeyController.Face.ALPHA -> readingModes.alpha
-        TenKeyController.Face.NUMBER -> readingModes.number
-    }
+    private fun autoReading(face: TenKeyController.Face): Boolean =
+        controller.autoReadingOverrides[face] ?: (!initiallyDirect && when (face) {
+            TenKeyController.Face.KANA -> readingModes.kana
+            TenKeyController.Face.ALPHA -> readingModes.alpha
+            TenKeyController.Face.NUMBER -> readingModes.number
+        })
+    private val boundaryEnabled get() = skkEnabled &&
+        (!initiallyDirect || readingConversionEnabled || autoReading(controller.face))
     private fun toggleReadingMode(): Boolean {
         if (!skkEnabled) return false
+        if (controller.profile.direct) {
+            val enabled = !autoReading(controller.face)
+            controller.autoReadingOverrides[controller.face] = enabled
+            if (enabled && initiallyDirect && !readingConversionEnabled && !spaceConverts) {
+                action(BasicSkkAction.SetInputMode(controller.kanaMode))
+            }
+            updateReadingIndicator()
+            return true
+        }
         val next = when (controller.face) {
             TenKeyController.Face.KANA -> readingModes.copy(kana = !readingModes.kana)
             TenKeyController.Face.ALPHA -> readingModes.copy(alpha = !readingModes.alpha)
@@ -260,7 +289,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
     private fun gestureKey(label: String, group: List<String>?, kind: Boolean): Button {
         val capturedGeneration = generation
         val button = key(label, function = kind) {
-            if (kind) { controller.toggleKind(); rebuild() }
+            if (kind) { controller.toggleKind(); updateModeForFace(); rebuild() }
             else group?.let { emit(it, TenKeyController.Direction.CENTER, null, false) }
         }
         var gesture: TenKeyGesture? = null
@@ -271,7 +300,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
         val secondCancelPulse = Runnable { if (capturedGeneration == generation && skkEnabled) vibrate(HapticFeedbackConstants.KEYBOARD_TAP) }
         val hold = Runnable {
             val active = gesture
-            if (capturedGeneration == generation && skkEnabled && !kind && active?.hold() == true) {
+            if (capturedGeneration == generation && boundaryEnabled && !kind && active?.hold() == true) {
                 vibrate(HapticFeedbackConstants.LONG_PRESS)
                 showGuide(button, group, direction, active)
             }
@@ -339,7 +368,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
     }
     private fun emit(group: List<String>, direction: TenKeyController.Direction, modifier: TenKeyController.Direction?, boundary: Boolean) {
         controller.output(group, direction, modifier)?.let {
-            action(BasicSkkAction.TouchText(it, skkEnabled && (boundary || controller.nextBoundary), controller.kanaMode,
+            action(BasicSkkAction.TouchText(it, skkEnabled && (boundaryEnabled && boundary || controller.nextBoundary), controller.kanaMode,
                 autoStartReading = autoReading(controller.face) && skkEnabled))
             controller.nextBoundary = false
         }

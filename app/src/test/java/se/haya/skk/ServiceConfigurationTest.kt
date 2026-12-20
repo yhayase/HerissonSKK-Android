@@ -33,20 +33,6 @@ class ServiceConfigurationTest {
         }))
     }
 
-    @Test fun passwordVariantsAreProtected() {
-        for (variation in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,
-            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) {
-            assertTrue(SkkInputMethodService.isPassword(InputType.TYPE_CLASS_TEXT or variation))
-        }
-        assertTrue(SkkInputMethodService.isPassword(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD))
-        assertFalse(SkkInputMethodService.isPassword(InputType.TYPE_CLASS_TEXT))
-        for (variation in listOf(InputType.TYPE_TEXT_VARIATION_URI,
-            InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT, InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS)) {
-            assertFalse(SkkInputMethodService.isPassword(InputType.TYPE_CLASS_TEXT or variation or
-                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS))
-        }
-    }
-
     @Test fun imeRequiresSystemBindingPermissionAndAppHasNetworkPermission() {
         val context = RuntimeEnvironment.getApplication()
         val service = context.packageManager.queryIntentServices(Intent("android.view.InputMethod").setPackage(context.packageName), 0).single().serviceInfo

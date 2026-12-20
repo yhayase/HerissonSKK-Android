@@ -235,12 +235,28 @@ class TenKeyInputTest {
         switchFace("ABC")
         tap("全Ａ")
         try {
-            inputType(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED)
-            key("かな")
-            key("全１")
-            tap("1")
-            awaitText(editor, "1")
-            composition(editor, false)
+            for (type in listOf(
+                InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED,
+                InputType.TYPE_CLASS_PHONE,
+                InputType.TYPE_CLASS_DATETIME,
+            )) {
+                inputType(type)
+                key("かな")
+                key("全１")
+                tap("1")
+                awaitText(editor, "1")
+                composition(editor, false)
+            }
+            for (variation in listOf(
+                InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+                InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+                InputType.TYPE_TEXT_VARIATION_URI,
+            )) {
+                inputType(InputType.TYPE_CLASS_TEXT or variation)
+                key("123")
+                key("abc")
+                key("全Ａ")
+            }
             for (variation in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,
                 InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) {
                 inputType(InputType.TYPE_CLASS_TEXT or variation)
@@ -264,6 +280,47 @@ class TenKeyInputTest {
             tap("A")
             switchFace("123")
             switchFace("かな")
+        }
+    }
+
+    @Test fun qwertyReturnsAfterNumericFieldsAndAsciiFieldsProduceLiteralText() = withEditor(qwerty = true) { editor, scenario ->
+        fun start(type: Int, options: Int = 0) {
+            scenario.onActivity { activity ->
+                editor.setText("")
+                editor.inputType = type
+                editor.imeOptions = options
+                val manager = activity.getSystemService(InputMethodManager::class.java)
+                manager.restartInput(editor)
+                manager.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+            }
+            awaitEditorReady(editor, UI_TIMEOUT_MS)
+        }
+        try {
+            start(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED or InputType.TYPE_NUMBER_FLAG_DECIMAL)
+            key("QWERTYへ切替")
+            key("全１")
+            tap("1")
+            awaitText(editor, "1")
+            composition(editor, false)
+            start(InputType.TYPE_CLASS_TEXT)
+            key("10キーへ切替")
+            for ((type, options) in listOf(
+                (InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS) to 0,
+                (InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS) to 0,
+                (InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI) to 0,
+                InputType.TYPE_CLASS_TEXT to android.view.inputmethod.EditorInfo.IME_FLAG_FORCE_ASCII,
+            )) {
+                start(type, options)
+                key("10キーへ切替")
+                tap("k")
+                tap("a")
+                awaitText(editor, "ka")
+                composition(editor, false)
+            }
+        } finally {
+            start(InputType.TYPE_CLASS_TEXT)
+            key("10キーへ切替")
+            tap("10キーへ切替")
         }
     }
 
