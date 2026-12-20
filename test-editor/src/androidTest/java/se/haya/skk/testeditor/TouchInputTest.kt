@@ -742,7 +742,7 @@ class TouchInputTest {
             val editor = scenario.editorStartingWith("送信")
             requestKeyboard(editor)
             val layoutSwitch = Rect().also(awaitKey("10キーへ切替")::getBoundsInScreen)
-            val distance = minOf(layoutSwitch.width(), layoutSwitch.height())
+            val distance = layoutSwitch.width()
             assertTrue("配列切替キーから地球儀へフリックできません", device.swipe(
                 layoutSwitch.centerX(), layoutSwitch.centerY(),
                 layoutSwitch.centerX() + distance, layoutSwitch.centerY(), 10,

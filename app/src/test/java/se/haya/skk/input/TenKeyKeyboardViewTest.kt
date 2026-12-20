@@ -880,6 +880,130 @@ class TenKeyKeyboardViewTest {
         Shadows.shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
         assertEquals(5, commands.size)
     }
+    @Test fun `横長キーで斜めに上のガイドへ移動しても表示したセルを確定する`() {
+        val controller = TenKeyController().apply { cycleFace(); cycleFace() }
+        val commands = mutableListOf<TouchKeyboardCommand>()
+        val (view, _) = connectedView(controller = controller, commands = commands)
+        view.measure(View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY))
+        view.layout(0, 0, 500, 100)
+        val source = key(view, "-")
+        assertEquals(100, source.width)
+        assertEquals(25, source.height)
+        touch(source, MotionEvent.ACTION_DOWN, 90f, 12f)
+        touch(source, MotionEvent.ACTION_MOVE, 10f, -12f)
+        assertTrue(view.pendingGuide!!.startsWith("+"))
+        val cells = view.guide!!.contentView as ViewGroup
+        val up = (0 until cells.childCount).map(cells::getChildAt).single { it.tag == TenKeyController.Direction.UP }
+        val center = (0 until cells.childCount).map(cells::getChildAt).single { it.tag == TenKeyController.Direction.CENTER }
+        fun color(cell: View) = (cell.background as android.graphics.drawable.GradientDrawable).color!!.defaultColor
+        assertEquals(color(center), color(up))
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(350, TimeUnit.MILLISECONDS)
+        assertTrue(view.pendingGuide!!.startsWith("境界 +"))
+        // 上のセル内で小さく動いただけならホールドを維持します。
+        touch(source, MotionEvent.ACTION_MOVE, 15f, -14f)
+        assertTrue(view.pendingGuide!!.startsWith("境界 +"))
+        touch(source, MotionEvent.ACTION_MOVE, 10f, 12f)
+        assertTrue(view.pendingGuide!!.startsWith("("))
+        touch(source, MotionEvent.ACTION_UP, 10f, -12f)
+        assertEquals(BasicSkkAction.TouchText("("), (commands.last() as TouchKeyboardCommand.Skk).action)
+
+        // 軸の比率が曖昧な斜め入力もガイド内なら方向を確定します。
+        view.measure(View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY))
+        view.layout(0, 0, 500, 100)
+        touch(source, MotionEvent.ACTION_DOWN, 45f, 12f)
+        touch(source, MotionEvent.ACTION_MOVE, 70f, -13f)
+        assertTrue("metrics=${FlickMetrics.fromContext(view.context)}, guide=${view.pendingGuide}, attached=${source.isAttachedToWindow}, size=${source.width}x${source.height}", view.pendingGuide.orEmpty().startsWith("+"))
+        touch(source, MotionEvent.ACTION_UP, 70f, -13f)
+        assertEquals(BasicSkkAction.TouchText("+"), (commands.last() as TouchKeyboardCommand.Skk).action)
+        assertEquals(2, commands.size)
+    }
+
+    @Test fun `数字面の上フリックは実際のセル間を往復して選択し離す位置で変えない`() {
+        val controller = TenKeyController().apply { cycleFace(); cycleFace() }
+        val commands = mutableListOf<TouchKeyboardCommand>()
+        val (view, _) = connectedView(controller = controller, commands = commands)
+        // 250dpを超える高さでも上の3セルまで選択できます。
+        view.measure(View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(560, View.MeasureSpec.EXACTLY))
+        view.layout(0, 0, 600, 560)
+        for ((label, expected) in listOf("-" to listOf("+", "/", "="), "." to listOf(",", ":", "%"))) {
+            val source = key(view, label)
+            val height = source.height.toFloat()
+            val x = source.width * .7f
+            val hysteresis = 2f * view.resources.displayMetrics.density
+            val positions = listOf(-height / 2, -height * 1.5f, -height * 2.5f)
+            for ((index, y) in positions.withIndex()) {
+                touch(source, MotionEvent.ACTION_DOWN, x, height * .8f)
+                touch(source, MotionEvent.ACTION_MOVE, x, y)
+                val bounds = view.guideBounds!!
+                val position = IntArray(2).also(source::getLocationOnScreen)
+                assertEquals(position[1] - 3 * source.height, bounds.top)
+                assertEquals(position[1] + source.height, bounds.bottom)
+                val cells = view.guide!!.contentView as ViewGroup
+                for (level in 2..3) {
+                    val cell = (0 until cells.childCount).map(cells::getChildAt).single { it.tag == level } as FlickGuideCell
+                    val params = cell.layoutParams as android.widget.FrameLayout.LayoutParams
+                    assertEquals(source.width, params.width)
+                    assertEquals(source.height, params.height)
+                    assertEquals(position[1] - level * source.height, bounds.top + params.topMargin)
+                    assertEquals(expected[level - 1], cell.text.toString())
+                }
+                // 離す位置が別のセルに移っても直前の選択を確定します。
+                touch(source, MotionEvent.ACTION_UP, x, if (index == 0) positions[1] else positions[0])
+                assertEquals(BasicSkkAction.TouchText(expected[index]), (commands.last() as TouchKeyboardCommand.Skk).action)
+                assertNull(view.guide)
+            }
+            touch(source, MotionEvent.ACTION_DOWN, x, height * .8f)
+            touch(source, MotionEvent.ACTION_MOVE, x, positions[2])
+            touch(source, MotionEvent.ACTION_MOVE, x, -2 * height + hysteresis / 2)
+            assertTrue(view.pendingGuide!!.startsWith(expected[2]))
+            touch(source, MotionEvent.ACTION_MOVE, x, -2 * height + hysteresis + 1)
+            assertTrue(view.pendingGuide!!.startsWith(expected[1]))
+            touch(source, MotionEvent.ACTION_MOVE, x, -height + hysteresis + 1)
+            assertTrue(view.pendingGuide!!.startsWith(expected[0]))
+            touch(source, MotionEvent.ACTION_UP, x, positions[0])
+            assertEquals(BasicSkkAction.TouchText(expected[0]), (commands.last() as TouchKeyboardCommand.Skk).action)
+            val count = commands.size
+            touch(source, MotionEvent.ACTION_DOWN, x, height * .8f)
+            touch(source, MotionEvent.ACTION_MOVE, x, positions[2])
+            touch(source, MotionEvent.ACTION_CANCEL, x, positions[2])
+            touch(source, MotionEvent.ACTION_UP, x, positions[2])
+            assertEquals(count, commands.size)
+            assertNull(view.guide)
+        }
+        assertEquals(8, commands.size)
+    }
+
+    @Test fun `数字0は中央だけの入力とホールドに対応し欠けたキーは操作できない`() {
+        val controller = TenKeyController().apply { cycleFace(); cycleFace() }
+        val commands = mutableListOf<TouchKeyboardCommand>()
+        val (view, _) = connectedView(controller = controller, commands = commands)
+        val zero = key(view, "0")
+        touch(zero, MotionEvent.ACTION_DOWN)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(350, TimeUnit.MILLISECONDS)
+        touch(zero, MotionEvent.ACTION_UP)
+        assertEquals(BasicSkkAction.TouchText("0", true), (commands.single() as TouchKeyboardCommand.Skk).action)
+        touch(zero, MotionEvent.ACTION_DOWN)
+        touch(zero, MotionEvent.ACTION_MOVE, 30f, -30f)
+        touch(zero, MotionEvent.ACTION_UP, 30f, -30f)
+        assertEquals(1, commands.size)
+
+        controller.startEditorSession(android.text.InputType.TYPE_CLASS_NUMBER)
+        val (numeric, _) = connectedView(controller = controller, commands = commands)
+        val row = numeric.getChildAt(3) as ViewGroup
+        for (column in listOf(1, 3)) {
+            val empty = row.getChildAt(column)
+            assertFalse(empty.isClickable)
+            assertFalse(empty.isFocusable)
+            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, empty.importantForAccessibility)
+            assertFalse(empty.performClick())
+        }
+        assertNotNull(key(numeric, "0"))
+        assertEquals(1, commands.size)
+    }
+
     @Test fun `切替先だけを示し全角出力でも英数字キーはASCIIを保つ`() {
         val commands = mutableListOf<TouchKeyboardCommand>()
         val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(), TouchKeyboardSettings()) { commands += it }

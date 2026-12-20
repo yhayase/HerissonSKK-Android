@@ -145,7 +145,7 @@ class TenKeyInputTest {
                 withEditor { editor, _ ->
                     if (qwerty) tap("QWERTYへ切替")
                     val label = if (qwerty) "10キーへ切替" else "QWERTYへ切替"
-                    gesture(label, listOf(3 to 0), hold = true,
+                    gesture(label, listOf(2 to 0), hold = true, useKeyWidth = true,
                         captureHeld = if (qwerty) "settings-flick-qwerty" else "settings-flick-ten-key")
                     assertTrue("HerissonSKKの設定画面が開きません", device.wait(
                         Until.hasObject(By.pkg("se.haya.skk").text("ローマ字の打ち方")), UI_TIMEOUT_MS,
@@ -207,7 +207,7 @@ class TenKeyInputTest {
         tap("確定")
         capture("layout-switch-roundtrip")
         try {
-            gesture("QWERTYへ切替", listOf(1 to 0))
+            gesture("QWERTYへ切替", listOf(1 to 0), useKeyWidth = true)
             awaitUi("IME切替ダイアログが開きません") {
                 device.hasObject(By.res("android", "alertTitle")) && device.hasObject(By.textContains("HerissonSKK"))
             }
@@ -218,6 +218,46 @@ class TenKeyInputTest {
         device.pressBack()
         key("QWERTYへ切替")
         awaitText(editor, "かき書くりよ")
+    }
+
+    @Test fun ordinaryNumberFaceSelectsSymbolsByUpwardDistance() = withEditor { editor, _ ->
+        switchFace("ABC")
+        switchFace("123")
+        gesture("-", listOf(0 to -2), useKeyHeight = true, hold = true, holdMillis = 60,
+            cancel = true, captureHeld = "number-up-second-level")
+        var expected = ""
+        for ((label, symbols) in listOf("-" to listOf("+", "/", "="), "." to listOf(",", ":", "%"))) {
+            symbols.forEachIndexed { index, symbol ->
+                gesture(label, listOf(0 to -(index + 1)), useKeyHeight = true)
+                expected += symbol
+                awaitText(editor, expected)
+            }
+        }
+        gesture("0", listOf(0 to -1), useKeyHeight = true)
+        assertEquals(expected, text(editor))
+        switchFace("かな")
+    }
+
+    @Test fun phoneFaceInputsMinusAndPlus() = withEditor { editor, scenario ->
+        try {
+            scenario.onActivity { activity ->
+                editor.setText("")
+                editor.inputType = InputType.TYPE_CLASS_PHONE
+                val manager = activity.getSystemService(InputMethodManager::class.java)
+                manager.restartInput(editor)
+                manager.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+            }
+            awaitEditorReady(editor, UI_TIMEOUT_MS)
+            tap("-")
+            awaitText(editor, "-")
+            tap("+")
+            awaitText(editor, "-+")
+        } finally {
+            scenario.onActivity { activity ->
+                editor.inputType = InputType.TYPE_CLASS_TEXT
+                activity.getSystemService(InputMethodManager::class.java).restartInput(editor)
+            }
+        }
     }
 
     @Test fun fieldTypesChooseHalfWidthFacesAndRestoreTheOrdinaryFace() = withEditor { editor, scenario ->
@@ -1046,12 +1086,12 @@ class TenKeyInputTest {
 
     private fun gesture(label: String, path: List<Pair<Int, Int>>, hold: Boolean = false, cancel: Boolean = false,
         stepMillis: Long = 0, holdMillis: Long = 450, captureHeld: String? = null,
-        settleMotion: Boolean = true) {
+        settleMotion: Boolean = true, useKeyWidth: Boolean = false, useKeyHeight: Boolean = false) {
         val box = touchBounds(label, AccessibilityWindowInfo.TYPE_INPUT_METHOD)
         val context = instrumentation.targetContext
         val density = context.resources.displayMetrics.density
         // 最小のキー高でもフリック開始距離を越えるようにします。
-        val distance = maxOf(box.height() * .7f, 32f * density,
+        val distance = if (useKeyWidth) box.width().toFloat() else if (useKeyHeight) box.height().toFloat() else maxOf(box.height() * .7f, 32f * density,
             ViewConfiguration.get(context).scaledTouchSlop + 8f * density)
         val down = SystemClock.uptimeMillis()
         var position = 0 to 0
