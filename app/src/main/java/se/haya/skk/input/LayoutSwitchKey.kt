@@ -14,7 +14,9 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.PopupWindow
 import se.haya.skk.R
 import se.haya.skk.settings.ScreenKeyboardLayout
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.hypot
 
 /** タップと方向フリックを離した時点で確定する配列切り替えキーです。 */
 internal class LayoutSwitchKey(
@@ -35,12 +37,12 @@ internal class LayoutSwitchKey(
     private var originX = 0f
     private var originY = 0f
     private var moved = false
-    private val gesture = FlickGesture(FlickMetrics.fromContext(context))
+    private val metrics = FlickMetrics.fromContext(context)
+    private var gesture = FlickGesture(metrics)
     private var selection = Selection.CENTER
     private var guide: PopupWindow? = null
-    private var shownGuideCell: Int? = null
-    internal val guideCellSize: Int
-        get() = shownGuideCell ?: minOf(width, height, (64 * resources.displayMetrics.density).toInt()).coerceAtLeast(1)
+    private var settingsBoundaryX = 0f
+    private val settingsHysteresis get() = 2 * resources.displayMetrics.density
     internal val isGuideShowing get() = guide?.isShowing == true
     internal var guideBounds: Rect? = null
         private set
@@ -75,11 +77,23 @@ internal class LayoutSwitchKey(
                 tracking = true
                 pointer = event.getPointerId(0)
                 originX = event.x; originY = event.y
-                gesture.start(event.x, event.y)
                 selection = Selection.CENTER
                 isPressed = true
                 parent?.requestDisallowInterceptTouchEvent(true)
                 showGuide()
+                val cellWidth = guideBounds?.width()?.div(3) ?: width.coerceAtLeast(1)
+                val settingsRightDistance = settingsBoundaryX + cellWidth - originX
+                val cancelPx = if (settingsRightDistance > metrics.cancelPx) {
+                    val verticalDistance = guideBounds?.let { bounds ->
+                        val location = IntArray(2).also { getLocationOnScreen(it) }
+                        val cellHeight = bounds.height() / if (onAdjustGeometry != null) 2 else 1
+                        val bottom = bounds.bottom - location[1] - originY
+                        max(abs(bottom), abs(bottom - cellHeight))
+                    } ?: max(originY, height - originY)
+                    hypot(settingsRightDistance, verticalDistance) + settingsHysteresis
+                } else metrics.cancelPx
+                gesture = FlickGesture(metrics.copy(cancelPx = max(metrics.cancelPx, cancelPx)))
+                gesture.start(event.x, event.y)
             }
             MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> cancelInteraction()
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
@@ -90,6 +104,7 @@ internal class LayoutSwitchKey(
                 for (sample in 0 until event.historySize) select(event.getHistoricalX(0, sample), event.getHistoricalY(0, sample))
                 if (event.actionMasked == MotionEvent.ACTION_MOVE) select(event.x, event.y)
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    cancelOutsideRight(event.x, event.y)
                     val finalRegion = gesture.finish(event.x, event.y)
                     val chosen = if (finalRegion == null) Selection.NONE else selection
                     val tap = !moved
@@ -107,17 +122,23 @@ internal class LayoutSwitchKey(
         return true
     }
 
-    private fun select(x: Float, y: Float) {
+    // 広いキーで歯車まで届くように右方向だけ取消距離を広げます。
+    private fun cancelOutsideRight(x: Float, y: Float) {
         val dx = x - originX
+        val dy = y - originY
+        if (dx < 1.2f * abs(dy) && dx * dx + dy * dy >= metrics.cancelPx * metrics.cancelPx)
+            gesture.cancel()
+    }
+
+    private fun select(x: Float, y: Float) {
+        cancelOutsideRight(x, y)
         val transitions = gesture.move(x, y)
         if (gesture.region != FlickGesture.Region.CENTER || transitions.any { it.to != FlickGesture.Region.CENTER }) moved = true
         selection = when (gesture.region) {
             FlickGesture.Region.CENTER -> if (moved) Selection.NONE else Selection.CENTER
             FlickGesture.Region.RIGHT -> {
-                val boundary = guideCellSize * 1.5f
-                val hysteresis = 2 * resources.displayMetrics.density
-                val settings = if (selection == Selection.SETTINGS) dx >= boundary - hysteresis
-                    else dx >= boundary + hysteresis
+                val settings = if (selection == Selection.SETTINGS) x >= settingsBoundaryX - settingsHysteresis
+                    else x >= settingsBoundaryX + settingsHysteresis
                 if (settings) Selection.SETTINGS else Selection.RIGHT
             }
             FlickGesture.Region.UP -> if (onAdjustGeometry != null) Selection.UP else Selection.NONE
@@ -134,7 +155,7 @@ internal class LayoutSwitchKey(
         isPressed = false
         guide?.dismiss(); guide = null
         guideBounds = null
-        shownGuideCell = null
+        settingsBoundaryX = 0f
         parent?.requestDisallowInterceptTouchEvent(false)
     }
 
@@ -170,19 +191,20 @@ internal class LayoutSwitchKey(
     }
 
     private fun showGuide() {
+        settingsBoundaryX = 2f * width.coerceAtLeast(1)
         if (!isAttachedToWindow || width == 0 || height == 0) return
         val frame = Rect().also { getWindowVisibleDisplayFrame(it) }
         val rows = if (onAdjustGeometry != null) 2 else 1
-        val cell = minOf(width, height, (64 * resources.displayMetrics.density).toInt(),
-            (frame.width() / 3).coerceAtLeast(1), (frame.height() / rows).coerceAtLeast(1)).coerceAtLeast(1)
+        val cellWidth = minOf(width, (frame.width() / 3).coerceAtLeast(1))
+        val cellHeight = minOf(height, (frame.height() / rows).coerceAtLeast(1))
         val location = IntArray(2).also { getLocationOnScreen(it) }
-        shownGuideCell = cell
-        val popupWidth = cell * 3
-        val popupHeight = cell * rows
-        val x = (location[0] + width / 2 - cell / 2).coerceIn(frame.left, max(frame.left, frame.right - popupWidth))
-        val y = (location[1] + height / 2 - popupHeight + cell / 2).coerceIn(frame.top, max(frame.top, frame.bottom - popupHeight))
+        val popupWidth = cellWidth * 3
+        val popupHeight = cellHeight * rows
+        val x = (location[0] + (width - cellWidth) / 2).coerceIn(frame.left, max(frame.left, frame.right - popupWidth))
+        val y = (location[1] + (height + cellHeight) / 2 - popupHeight).coerceIn(frame.top, max(frame.top, frame.bottom - popupHeight))
         guideBounds = Rect(x, y, x + popupWidth, y + popupHeight)
-        guide = PopupWindow(GuideView(context, cell), popupWidth, popupHeight, false).apply {
+        settingsBoundaryX = (x - location[0] + 2 * cellWidth).toFloat()
+        guide = PopupWindow(GuideView(context, cellWidth, cellHeight), popupWidth, popupHeight, false).apply {
             isTouchable = false
             isOutsideTouchable = false
             isClippingEnabled = false
@@ -196,7 +218,7 @@ internal class LayoutSwitchKey(
         }
     }
 
-    private inner class GuideView(context: Context, private val cell: Int) : View(context) {
+    private inner class GuideView(context: Context, private val cellWidth: Int, private val cellHeight: Int) : View(context) {
         private val colors = KeyboardColors.resolve(context)
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         override fun onDraw(canvas: Canvas) {
@@ -211,21 +233,21 @@ internal class LayoutSwitchKey(
                 paint.color = colors.text
                 paint.textSize = 28 * resources.displayMetrics.scaledDensity
                 paint.textAlign = Paint.Align.CENTER
-                canvas.drawText("×", cell / 2f, (row + .5f) * cell - (paint.ascent() + paint.descent()) / 2, paint)
+                canvas.drawText("×", cellWidth / 2f, (row + .5f) * cellHeight - (paint.ascent() + paint.descent()) / 2, paint)
             }
         }
         private fun drawCell(canvas: Canvas, column: Int, row: Int, iconResource: Int, value: Selection) {
-            val left = column * cell.toFloat(); val top = row * cell.toFloat()
+            val left = column * cellWidth.toFloat(); val top = row * cellHeight.toFloat()
             paint.style = Paint.Style.FILL
             paint.color = if (selection == value) colors.selectedBackground else colors.functionBackground
-            canvas.drawRect(left, top, left + cell, top + cell, paint)
+            canvas.drawRect(left, top, left + cellWidth, top + cellHeight, paint)
             paint.style = Paint.Style.STROKE; paint.strokeWidth = resources.displayMetrics.density
             paint.color = colors.border
-            canvas.drawRect(left, top, left + cell, top + cell, paint)
+            canvas.drawRect(left, top, left + cellWidth, top + cellHeight, paint)
             val icon = context.getDrawable(iconResource)!!.mutate()
             icon.setTint(currentTextColor)
-            val size = minOf((28 * resources.displayMetrics.density).toInt(), cell * 2 / 3)
-            val x = (left + (cell - size) / 2).toInt(); val y = (top + (cell - size) / 2).toInt()
+            val size = minOf((28 * resources.displayMetrics.density).toInt(), minOf(cellWidth, cellHeight) * 2 / 3)
+            val x = (left + (cellWidth - size) / 2).toInt(); val y = (top + (cellHeight - size) / 2).toInt()
             icon.setBounds(x, y, x + size, y + size); icon.draw(canvas)
         }
     }

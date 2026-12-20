@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [26])
 class LayoutSwitchKeyTest {
-    private class Fixture(adjust: Boolean = true) {
+    private class Fixture(adjust: Boolean = true, keyWidth: Int = 100, keyHeight: Int = 100) {
         val calls = mutableListOf<String>()
         var current = true
         val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
@@ -31,12 +31,17 @@ class LayoutSwitchKeyTest {
             if (adjust) ({ calls += "adjust" }) else null, { current }, { calls += "settings" })
         val root = FrameLayout(activity)
         init {
-            root.addView(key, FrameLayout.LayoutParams(100, 100))
+            root.addView(key, FrameLayout.LayoutParams(keyWidth, keyHeight))
             activity.setContentView(root)
             root.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY))
             root.layout(0, 0, 400, 400)
             assertTrue(key.isAttachedToWindow)
+        }
+        fun settingsBoundary(): Float {
+            val bounds = key.guideBounds!!
+            val location = IntArray(2).also { key.getLocationOnScreen(it) }
+            return (bounds.left - location[0] + bounds.width() / 3 * 2).toFloat()
         }
         fun touch(action: Int, x: Float = 50f, y: Float = 50f) {
             val now = SystemClock.uptimeMillis()
@@ -70,7 +75,7 @@ class LayoutSwitchKeyTest {
             val f = Fixture(adjust)
             val hysteresis = 2 * f.key.resources.displayMetrics.density
             f.touch(MotionEvent.ACTION_DOWN)
-            val boundary = 50f + f.key.guideCellSize * 1.5f
+            val boundary = f.settingsBoundary()
             f.touch(MotionEvent.ACTION_MOVE, boundary + hysteresis, 50f)
             assertTrue(f.calls.isEmpty())
             f.touch(MotionEvent.ACTION_UP, boundary - hysteresis, 50f)
@@ -109,7 +114,7 @@ class LayoutSwitchKeyTest {
         f.key.isEnabled = true
         f.touch(MotionEvent.ACTION_DOWN)
         val now = SystemClock.uptimeMillis()
-        val withinHysteresis = 50f + f.key.guideCellSize * 1.5f - f.key.resources.displayMetrics.density
+        val withinHysteresis = f.settingsBoundary() - f.key.resources.displayMetrics.density
         MotionEvent.obtain(now, now, MotionEvent.ACTION_MOVE, 220f, 50f, 0).also {
             it.addBatch(now + 1, withinHysteresis, 50f, 1f, 1f, 0)
             f.key.dispatchTouchEvent(it)
@@ -119,11 +124,10 @@ class LayoutSwitchKeyTest {
         assertEquals(listOf("settings"), f.calls)
     }
 
-    @Test fun `未接続ではキー寸法と上限から設定の距離を決める`() {
+    @Test fun `未接続でもキー幅で設定の距離を決める`() {
         val f = Fixture()
         f.root.removeView(f.key)
         f.key.layout(0, 0, 40, 100)
-        assertEquals(40, f.key.guideCellSize)
         f.touch(MotionEvent.ACTION_DOWN, 20f, 50f)
         f.touch(MotionEvent.ACTION_MOVE, 120f, 50f)
         f.touch(MotionEvent.ACTION_UP, 120f, 50f)
@@ -161,12 +165,72 @@ class LayoutSwitchKeyTest {
         f.touch(MotionEvent.ACTION_DOWN)
         val bounds = f.key.guideBounds!!
         val frame = android.graphics.Rect().also { f.key.getWindowVisibleDisplayFrame(it) }
-        assertEquals(bounds.width() / 3, f.key.guideCellSize)
         assertTrue(bounds.width() <= frame.width())
-        assertTrue(f.key.guideCellSize < minOf(f.key.width, f.key.height))
-        val distance = f.key.guideCellSize * 1.5f + 2 * f.key.resources.displayMetrics.density
-        f.touch(MotionEvent.ACTION_MOVE, 50f + distance, 50f)
-        f.touch(MotionEvent.ACTION_UP, 50f + distance, 50f)
+        assertTrue(bounds.width() / 3 < f.key.width)
+        val target = f.settingsBoundary() + 2 * f.key.resources.displayMetrics.density
+        // 狭い画面では押下位置も表示された中央セル内に置きます。
+        f.touch(MotionEvent.ACTION_CANCEL)
+        f.touch(MotionEvent.ACTION_DOWN, 10f, 50f)
+        f.touch(MotionEvent.ACTION_MOVE, target, 50f)
+        f.touch(MotionEvent.ACTION_UP, target, 50f)
+        assertEquals(listOf("settings"), f.calls)
+    }
+
+    @Test @Config(qualifiers = "w1000dp-h1000dp")
+    fun `縦長と横長のキーではガイドの横幅と高さを個別に使い押下位置に依存しない`() {
+        for ((width, height) in listOf(60 to 120, 120 to 60)) {
+            val f = Fixture(keyWidth = width, keyHeight = height)
+            f.key.layout(0, 200, width, 200 + height)
+            for (origin in listOf(5f, width - 5f)) {
+                f.calls.clear()
+                f.touch(MotionEvent.ACTION_DOWN, origin, height / 2f)
+                val bounds = f.key.guideBounds!!
+                assertEquals(width * 3, bounds.width())
+                assertEquals(height * 2, bounds.height())
+                assertEquals(2f * width, f.settingsBoundary())
+                val hysteresis = 2 * f.key.resources.displayMetrics.density
+                val imePoint = f.settingsBoundary() + hysteresis - 1f
+                f.touch(MotionEvent.ACTION_MOVE, imePoint, height / 2f)
+                f.touch(MotionEvent.ACTION_UP, imePoint, height / 2f)
+                assertEquals(listOf("ime"), f.calls)
+                f.calls.clear()
+                f.touch(MotionEvent.ACTION_DOWN, origin, height / 2f)
+                val settingsPoint = f.settingsBoundary() + hysteresis
+                f.touch(MotionEvent.ACTION_MOVE, settingsPoint, height / 2f)
+                f.touch(MotionEvent.ACTION_UP, settingsPoint, height / 2f)
+                assertEquals(listOf("settings"), f.calls)
+            }
+        }
+    }
+
+    @Test @Config(qualifiers = "w1000dp-h1000dp-mdpi")
+    fun `広いキーでも右二つ先に届き他方向と右の上限では取り消す`() {
+        val f = Fixture(keyWidth = 180, keyHeight = 60)
+        val origin = 90f
+        val y = 30f
+        val target = 450f
+        val cancel = FlickMetrics.fromContext(f.key.context).cancelPx
+        assertTrue(target - origin > cancel)
+        f.touch(MotionEvent.ACTION_DOWN, origin, y)
+        f.touch(MotionEvent.ACTION_MOVE, target, y)
+        f.touch(MotionEvent.ACTION_UP, target, y)
+        assertEquals(listOf("settings"), f.calls)
+        f.calls.clear()
+        for ((x, endY) in listOf(origin to y - cancel, origin - cancel to y, 600f to y)) {
+            f.touch(MotionEvent.ACTION_DOWN, origin, y)
+            f.touch(MotionEvent.ACTION_MOVE, x, endY)
+            f.touch(MotionEvent.ACTION_MOVE, target, y)
+            f.touch(MotionEvent.ACTION_UP, target, y)
+            assertTrue(f.calls.isEmpty())
+        }
+    }
+
+    @Test @Config(qualifiers = "w1000dp-h1000dp-mdpi")
+    fun `歯車の右端だけが通常の取消距離を超える場合でも選べる`() {
+        val f = Fixture(keyWidth = 120, keyHeight = 60)
+        f.touch(MotionEvent.ACTION_DOWN, 60f, 30f)
+        f.touch(MotionEvent.ACTION_MOVE, 355f, 55f)
+        f.touch(MotionEvent.ACTION_UP, 355f, 55f)
         assertEquals(listOf("settings"), f.calls)
     }
 
