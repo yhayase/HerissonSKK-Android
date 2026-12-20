@@ -1,5 +1,6 @@
 package se.haya.skk.input
 
+import android.text.InputType
 import se.haya.skk.core.InputMode
 import se.haya.skk.settings.TenKeyOperation
 
@@ -65,10 +66,26 @@ internal class TenKeyController {
         Face.ALPHA -> if (profile == EditorInputProfile.ASCII) ASCII else ALPHA
         Face.NUMBER -> when (profile) {
             EditorInputProfile.PHONE -> PHONE
-            EditorInputProfile.DATE_TIME -> DATE_TIME
+            EditorInputProfile.DATE_TIME -> when ((lastInputType ?: 0) and InputType.TYPE_MASK_VARIATION) {
+                InputType.TYPE_DATETIME_VARIATION_DATE -> numberRows(listOf("/"), listOf("-"))
+                InputType.TYPE_DATETIME_VARIATION_TIME -> numberRows(listOf(":"), listOf("."))
+                else -> DATE_TIME
+            }
+            EditorInputProfile.NUMBER -> {
+                val flags = lastInputType ?: 0
+                numberRows(
+                    if (flags and InputType.TYPE_NUMBER_FLAG_SIGNED != 0) listOf("-", "", "+") else emptyList(),
+                    if (flags and InputType.TYPE_NUMBER_FLAG_DECIMAL != 0) listOf(".") else emptyList(),
+                )
+            }
+            EditorInputProfile.PIN -> numberRows(emptyList(), emptyList())
             else -> NUMBER
         }
     }
+    /** 上方向の2段目以降の記号を返します。 */
+    fun extraUp(row: List<String>): List<String> =
+        if (face == Face.NUMBER) row.drop(Direction.entries.size) else emptyList()
+
     fun output(row: List<String>, direction: Direction, modifier: Direction?): String? {
         if (modifier == Direction.UP && face != Face.NUMBER) {
             val number = when (face) {
@@ -121,9 +138,13 @@ internal class TenKeyController {
             this[0] = listOf("@", ".", "_", "-", "+")
             this[11] = listOf("/", ",", ":", "?", "!")
         }
-        val NUMBER = (1..9).map { listOf(it.toString()) } + listOf(listOf("-", "+", "/", "*", "="), listOf("0", "(", ")", "%", ","), listOf(".", ",", ":", ";", "!"))
-        val PHONE = NUMBER.toMutableList().apply { this[9] = listOf("-", "+", "*", "#", "/") }
-        val DATE_TIME = NUMBER.toMutableList().apply { this[9] = listOf("-", "/", ":", "+", "*") }
+        private fun numberRows(left: List<String>, right: List<String>): List<List<String>> =
+            (1..9).map { listOf(it.toString()) } + listOf(left, listOf("0"), right)
+
+        // 下方向の位置を空にし、その後に上方向の2段目と3段目を置きます。
+        val NUMBER = numberRows(listOf("-", "(", "+", "*", "", "/", "="), listOf(".", ")", ",", "#", "", ":", "%"))
+        val PHONE = numberRows(listOf("-", "", "*"), listOf("+", "", "#"))
+        val DATE_TIME = numberRows(listOf("/", "", "-"), listOf(":"))
     }
 }
 
@@ -135,7 +156,52 @@ internal class TenKeyGesture(
     private val keyHeight: Float = metrics.activationPx,
     private val output: (TenKeyController.Direction, TenKeyController.Direction?) -> String? = { direction, modifier -> "$direction/$modifier" },
 ) {
-    private val recognition = FlickGesture(metrics)
+    private var recognition = FlickGesture(metrics)
+    private var extraUp = emptyList<String>()
+    private var upHysteresisPx = 0f
+    var upLevel = 1
+        private set
+
+    fun configureExtraUp(labels: List<String>, hysteresisPx: Float) {
+        extraUp = labels
+        upHysteresisPx = hysteresisPx
+        if (labels.isNotEmpty()) {
+            // 高いキーでも最上段までの移動を取り消さないようにします。
+            recognition = FlickGesture(metrics.copy(cancelPx = maxOf(metrics.cancelPx,
+                kotlin.math.hypot(keyWidth, keyHeight * (labels.size + 2)) + hysteresisPx)))
+        }
+    }
+
+    private var originX = 0f
+    private var originY = 0f
+    private var stackSelected = false
+    private var stackConfirmed = false
+    private fun insideUpStack(x: Float, y: Float): Boolean =
+        extraUp.isNotEmpty() && x in -upHysteresisPx..(keyWidth + upHysteresisPx) &&
+            y in (-keyHeight * (extraUp.size + 1) - upHysteresisPx)..0f
+
+    private fun updateStackSelection(x: Float, y: Float) {
+        if (extraUp.isEmpty()) return
+        val distance = kotlin.math.hypot(x - originX, y - originY)
+        stackSelected = insideUpStack(x, y) && distance > metrics.returnPx &&
+            (distance >= metrics.activationPx || stackSelected || direction != null &&
+                direction != TenKeyController.Direction.CENTER)
+        if (stackSelected) stackConfirmed = true
+    }
+
+    private fun exceedsCancelDistance(x: Float, y: Float): Boolean {
+        if (extraUp.isEmpty()) return false
+        if (insideUpStack(x, y)) return false
+        return kotlin.math.hypot(x - originX, y - originY) >= metrics.cancelPx
+    }
+    private fun updateUpLevel(y: Float) {
+        if (direction != TenKeyController.Direction.UP) {
+            upLevel = 1
+            return
+        }
+        while (upLevel <= extraUp.size && y <= -keyHeight * upLevel - upHysteresisPx) upLevel++
+        while (upLevel > 1 && y >= -keyHeight * (upLevel - 1) + upHysteresisPx) upLevel--
+    }
     private var pauseX = 0f
     private var pauseY = 0f
     private var lastX = 0f
@@ -145,16 +211,23 @@ internal class TenKeyGesture(
     private var heldOutput: String? = null
     var motionRevision = 0
         private set
-    val direction: TenKeyController.Direction? get() = recognition.region?.let { TenKeyController.Direction.valueOf(it.name) }
+    val direction: TenKeyController.Direction? get() = when {
+        recognition.cancelled -> null
+        stackSelected -> TenKeyController.Direction.UP
+        else -> recognition.region?.let { TenKeyController.Direction.valueOf(it.name) }
+    }
     val active: Boolean get() = recognition.active
     val cancelled: Boolean get() = recognition.cancelled
     var modifier: TenKeyController.Direction? = null
         private set
     var boundary = false
         private set
-    private fun selectedOutput() = direction?.let { output(it, modifier) }?.takeIf { it.isNotEmpty() }
+    fun selectedOutput() = if (direction == TenKeyController.Direction.UP && upLevel > 1)
+        extraUp.getOrNull(upLevel - 2) else direction?.let { output(it, modifier) }?.takeIf { it.isNotEmpty() }
     fun start(x: Float, y: Float) {
         recognition.start(x, y)
+        originX = x; originY = y; upLevel = 1
+        stackSelected = false; stackConfirmed = false
         pauseX = x; pauseY = y; lastX = x; lastY = y
         motionRevision = 0; modifier = null; boundary = false; heldOutput = null
     }
@@ -172,10 +245,13 @@ internal class TenKeyGesture(
     }
     fun move(x: Float, y: Float): TenKeyController.Direction? {
         if (!active) return direction
+        if (exceedsCancelDistance(x, y)) { cancel(); return null }
         val previousOutput = selectedOutput()
+        val wasStackSelected = stackSelected
         val transitions = recognition.move(x, y)
         if (cancelled) { boundary = false; motionRevision++; return null }
         val wasHeld = boundary
+        updateStackSelection(x, y)
         transitions.forEach { transition ->
             if (operation == TenKeyOperation.HOLD_AND_RETURN && transition.to != null &&
                 transition.from != null && transition.from != FlickGesture.Region.CENTER) {
@@ -186,8 +262,9 @@ internal class TenKeyGesture(
             val transitionOutput = transition.to?.let {
                 output(TenKeyController.Direction.valueOf(it.name), modifier)
             }?.takeIf { it.isNotEmpty() }
-            if (boundary && transitionOutput != heldOutput) boundary = false
+            if (boundary && !wasStackSelected && !stackSelected && transitionOutput != heldOutput) boundary = false
         }
+        updateUpLevel(y)
         val finalOutput = selectedOutput()
         if (boundary && (finalOutput != heldOutput || exceedsHoldDistance(x, y))) boundary = false
         if (wasHeld && !boundary) {
@@ -201,10 +278,12 @@ internal class TenKeyGesture(
     }
     /** 離す座標では修飾も選択も変えず、遠い移動による解除だけを扱います。 */
     fun finish(x: Float, y: Float): TenKeyController.Direction? {
-        val selected = recognition.finish(x, y)
+        if (!active) return null
+        if (exceedsCancelDistance(x, y)) { cancel(); return null }
+        recognition.finish(x, y, confirmedSelection = stackConfirmed)
         if (cancelled) boundary = false
         else if (boundary && exceedsHoldDistance(x, y)) { boundary = false; restartPause(x, y) }
-        return selected?.let { TenKeyController.Direction.valueOf(it.name) }
+        return direction
     }
     fun cancel() { recognition.cancel(); boundary = false; motionRevision++ }
 }

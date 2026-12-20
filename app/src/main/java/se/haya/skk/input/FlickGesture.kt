@@ -88,10 +88,10 @@ internal class FlickGesture(private val metrics: FlickMetrics) {
         return transitions
     }
     /** UP座標は取消だけに使用し、選択を変更しません。 */
-    fun finish(x: Float, y: Float): Region? {
+    fun finish(x: Float, y: Float, confirmedSelection: Boolean = false): Region? {
         if (!active) return null
         val dx = (x - originX).toDouble(); val dy = (y - originY).toDouble()
-        if (outside(dx, dy) || (!confirmedDirection && dx * dx + dy * dy >= metrics.activationPx.toDouble() * metrics.activationPx)) {
+        if (outside(dx, dy) || (!confirmedDirection && !confirmedSelection && dx * dx + dy * dy >= metrics.activationPx.toDouble() * metrics.activationPx)) {
             cancel(); return null
         }
         active = false

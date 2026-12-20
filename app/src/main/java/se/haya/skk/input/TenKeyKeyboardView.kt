@@ -149,6 +149,9 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
                 row.addView(when {
                     controller.face == TenKeyController.Face.KANA && index == 9 -> key("小゛゜") { action(BasicSkkAction.CycleTouchKana) }
                     controller.face == TenKeyController.Face.ALPHA && index == 9 -> key(if (controller.uppercase) "A/a" else "a/A") { controller.uppercase = !controller.uppercase; rebuild() }
+                    groups[index].isEmpty() -> View(context).apply {
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    }
                     else -> characterKey(groups[index])
                 }, params())
             }
@@ -288,6 +291,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     private fun gestureKey(label: String, group: List<String>?, kind: Boolean): Button {
         val capturedGeneration = generation
+        val extraUp = group?.let(controller::extraUp).orEmpty()
         val button = key(label, function = kind) {
             if (kind) { controller.toggleKind(); updateModeForFace(); rebuild() }
             else group?.let { emit(it, TenKeyController.Direction.CENTER, null, false) }
@@ -335,7 +339,10 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
                     if (!kind && settings.operation == TenKeyOperation.HOLD_AND_RETURN) button.requestUnbufferedDispatch(event)
                     clear()
                     gesture = TenKeyGesture(FlickMetrics.fromContext(context), if(kind) TenKeyOperation.FLICK else settings.operation, button.width.toFloat(), button.height.toFloat(),
-                        { selected, modifier -> group?.let { controller.output(it, selected, modifier) } }).also { it.start(event.x, event.y) }
+                        { selected, modifier -> group?.let { controller.output(it, selected, modifier) } }).also {
+                        it.configureExtraUp(extraUp, 2f * resources.displayMetrics.density)
+                        it.start(event.x, event.y)
+                    }
                     direction = TenKeyController.Direction.CENTER; button.isPressed = true
                     if (!kind) button.postDelayed(hold, settings.holdMillis.toLong())
                     button.postDelayed(delayedGuide, 200)
@@ -357,7 +364,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
                         direction == TenKeyController.Direction.CENTER -> button.performClick()
                         skkEnabled && readingConversionEnabled && controller.face == TenKeyController.Face.KANA && direction == TenKeyController.Direction.UP -> action(BasicSkkAction.ConvertTouchReading())
                         skkEnabled && readingConversionEnabled && controller.face == TenKeyController.Face.KANA && direction == TenKeyController.Direction.RIGHT -> action(BasicSkkAction.ConvertTouchReading(true))
-                    } else direction?.let { selected -> group?.let { row -> emit(row, selected, it.modifier, it.boundary) } }
+                    } else if (direction != null) it.selectedOutput()?.let { output -> emitText(output, it.boundary) }
                     clear(keepCancelPulse = true)
                 }
                 MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> clear()
@@ -368,16 +375,21 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
     }
     private fun emit(group: List<String>, direction: TenKeyController.Direction, modifier: TenKeyController.Direction?, boundary: Boolean) {
         controller.output(group, direction, modifier)?.let {
-            action(BasicSkkAction.TouchText(it, skkEnabled && (boundaryEnabled && boundary || controller.nextBoundary), controller.kanaMode,
-                autoStartReading = autoReading(controller.face) && skkEnabled))
-            controller.nextBoundary = false
+            emitText(it, boundary)
         }
+    }
+    private fun emitText(text: String, boundary: Boolean) {
+        action(BasicSkkAction.TouchText(text, skkEnabled && (boundaryEnabled && boundary || controller.nextBoundary), controller.kanaMode,
+            autoStartReading = autoReading(controller.face) && skkEnabled))
+        controller.nextBoundary = false
     }
     private fun showGuide(anchor: Button, group: List<String>?, direction: TenKeyController.Direction?, gesture: TenKeyGesture?) {
         val options = group?.let { controller.modifiedRow(it, gesture?.modifier) }
             ?: if (controller.face == TenKeyController.Face.KANA && skkEnabled && readingConversionEnabled) listOf(anchor.text.toString(), "", "カナ", "ｶﾅ", "")
             else listOf(anchor.text.toString(), "", "", "", "")
-        val chosen = if (direction == null || gesture?.cancelled == true) "×" else options.getOrNull(direction.ordinal).orEmpty()
+        val extraUp = group?.let(controller::extraUp).orEmpty()
+        val chosen = if (direction == null || gesture?.cancelled == true) "×"
+            else gesture?.selectedOutput() ?: options.getOrNull(direction.ordinal).orEmpty()
         fun modifierSymbol(candidate: TenKeyController.Direction?): String? {
             if (group == null || controller.modifierLabel(group, candidate) == null) return null
             return when (candidate) {
@@ -401,7 +413,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
         }
         pendingGuide = (if ((gesture?.boundary == true)) "境界 " else "") + labels.mapIndexed { index, value ->
             value + hints[index]?.let { "\n$it" }.orEmpty()
-        }.joinToString(" ")
+        }.joinToString(" ") + extraUp.joinToString("") { " $it" }
         if (!anchor.isAttachedToWindow) return
         val visible = Rect().also(anchor::getWindowVisibleDisplayFrame)
         if (visible.isEmpty) visible.set(0, 0, resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
@@ -410,7 +422,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
         val assigned = TenKeyController.Direction.entries.filter { it == TenKeyController.Direction.CENTER || options.getOrNull(it.ordinal).orEmpty().isNotEmpty() }
         val minColumn = assigned.minOf(::column)
         val maxColumn = assigned.maxOf(::column)
-        val minRow = assigned.minOf(::row)
+        val minRow = assigned.minOf(::row) - extraUp.size
         val maxRow = assigned.maxOf(::row)
         val position = IntArray(2).also(anchor::getLocationOnScreen)
         // 空の方向は領域を確保せず、元キーの中心を保ったまま画面内に収めます。
@@ -422,8 +434,8 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
             if (size > 1 && size % 2 != sourceSize % 2) size--
             return size
         }
-        val cellWidth = cellSize(anchor.width, position[0], visible.left, visible.right, minColumn, maxColumn)
-        val cellHeight = cellSize(anchor.height, position[1], visible.top, visible.bottom, minRow, maxRow)
+        val cellWidth = if (extraUp.isNotEmpty()) anchor.width else cellSize(anchor.width, position[0], visible.left, visible.right, minColumn, maxColumn)
+        val cellHeight = if (extraUp.isNotEmpty()) anchor.height else cellSize(anchor.height, position[1], visible.top, visible.bottom, minRow, maxRow)
         val popupWidth = cellWidth * (maxColumn - minColumn + 1)
         val popupHeight = cellHeight * (maxRow - minRow + 1)
         val popup = guide ?: PopupWindow(context).apply {
@@ -436,12 +448,21 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
                     tag = candidate
                 }
             }
+            guideCells += extraUp.mapIndexed { index, label ->
+                FlickGuideCell(context).apply {
+                    gravity = Gravity.CENTER; textSize = 18f
+                    setTextColor(keyboardColors.text); stateListAnimator = null
+                    text = label; contentDescription = label
+                    tag = index + 2
+                    content.addView(this, FrameLayout.LayoutParams(cellWidth, cellHeight))
+                }
+            }
             contentView = content; isFocusable = false; isTouchable = false; isOutsideTouchable = false
             isClippingEnabled = false; animationStyle = 0; enterTransition = null; exitTransition = null
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             guide = this
         }
-        guideCells.forEachIndexed { index, cell ->
+        guideCells.take(TenKeyController.Direction.entries.size).forEachIndexed { index, cell ->
             val candidate = TenKeyController.Direction.entries[index]
             cell.visibility = if (candidate in assigned) View.VISIBLE else View.INVISIBLE
             cell.layoutParams = FrameLayout.LayoutParams(cellWidth, cellHeight).apply { leftMargin = (column(candidate) - minColumn) * cellWidth; topMargin = (row(candidate) - minRow) * cellHeight }
@@ -463,12 +484,27 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
             }
             cell.contentDescription = (if (candidate == TenKeyController.Direction.CENTER && (gesture?.boundary == true)) "境界 " else "") + description
             cell.background = GradientDrawable().apply {
-                setColor(if (candidate == TenKeyController.Direction.CENTER) keyboardColors.selectedBackground else keyboardColors.panelBackground)
+                setColor(if (candidate == TenKeyController.Direction.CENTER ||
+                    extraUp.isNotEmpty() && candidate == TenKeyController.Direction.UP &&
+                    direction == candidate && gesture?.upLevel == 1) keyboardColors.selectedBackground
+                    else keyboardColors.panelBackground)
+                setStroke(dp(1), keyboardColors.border)
+            }
+        }
+        guideCells.drop(TenKeyController.Direction.entries.size).forEachIndexed { index, cell ->
+            cell.layoutParams = FrameLayout.LayoutParams(cellWidth, cellHeight).apply {
+                leftMargin = (1 - minColumn) * cellWidth
+                topMargin = (-index - 1 - minRow) * cellHeight
+            }
+            cell.background = GradientDrawable().apply {
+                setColor(if (direction == TenKeyController.Direction.UP && gesture?.upLevel == index + 2)
+                    keyboardColors.selectedBackground else keyboardColors.panelBackground)
                 setStroke(dp(1), keyboardColors.border)
             }
         }
         (popup.contentView as FlickGuideLayout).apply {
-            outlineCells = assigned.map { (column(it) - minColumn) to (row(it) - minRow) }.toSet()
+            outlineCells = (assigned.map { (column(it) - minColumn) to (row(it) - minRow) } +
+                extraUp.indices.map { (1 - minColumn) to (-it - 1 - minRow) }).toSet()
             outlineCellWidth = cellWidth.toFloat(); outlineCellHeight = cellHeight.toFloat()
             outlineColor = keyboardColors.text
             boundary = (gesture?.boundary == true)
