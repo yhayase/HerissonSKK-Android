@@ -142,7 +142,7 @@ internal class TenKeyController {
             (1..9).map { listOf(it.toString()) } + listOf(left, listOf("0"), right)
 
         // 下方向の位置を空にし、その後に上方向の2段目と3段目を置きます。
-        val NUMBER = numberRows(listOf("-", "(", "+", "*", "", "/", "="), listOf(".", ")", ",", "#", "", ":", "%"))
+        val NUMBER = numberRows(listOf("-", "(", "+", ")", "", "/", "="), listOf(".", "*", ",", "#", "", ":", "%"))
         val PHONE = numberRows(listOf("-", "", "*"), listOf("+", "", "#"))
         val DATE_TIME = numberRows(listOf("/", "", "-"), listOf(":"))
     }

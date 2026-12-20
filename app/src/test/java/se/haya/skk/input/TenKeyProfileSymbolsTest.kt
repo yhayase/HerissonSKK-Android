@@ -63,16 +63,16 @@ class TenKeyProfileSymbolsTest {
         controller.cycleFace()
         controller.cycleFace()
         checkNumericRows()
-        checkRow(9, listOf("-", "(", "+", "*", null), listOf("/", "="))
-        checkRow(11, listOf(".", ")", ",", "#", null), listOf(":", "%"))
+        checkRow(9, listOf("-", "(", "+", ")", null), listOf("/", "="))
+        checkRow(11, listOf(".", "*", ",", "#", null), listOf(":", "%"))
         controller.startEditorSession(InputType.TYPE_CLASS_PHONE)
         controller.startEditorSession(InputType.TYPE_CLASS_TEXT)
-        checkRow(9, listOf("-", "(", "+", "*", null), listOf("/", "="))
-        checkRow(11, listOf(".", ")", ",", "#", null), listOf(":", "%"))
+        checkRow(9, listOf("-", "(", "+", ")", null), listOf("/", "="))
+        checkRow(11, listOf(".", "*", ",", "#", null), listOf(":", "%"))
         controller.startEditorSession(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
         controller.cycleFace()
-        checkRow(9, listOf("-", "(", "+", "*", null), listOf("/", "="))
-        checkRow(11, listOf(".", ")", ",", "#", null), listOf(":", "%"))
+        checkRow(9, listOf("-", "(", "+", ")", null), listOf("/", "="))
+        checkRow(11, listOf(".", "*", ",", "#", null), listOf(":", "%"))
     }
 
     @Test fun `ASCII入力欄の記号と通常欄への復帰`() {
