@@ -220,6 +220,46 @@ class TenKeyInputTest {
         awaitText(editor, "かき書くりよ")
     }
 
+    @Test fun ordinaryNumberFaceSelectsSymbolsByUpwardDistance() = withEditor { editor, _ ->
+        switchFace("ABC")
+        switchFace("123")
+        gesture("-", listOf(0 to -2), useKeyHeight = true, hold = true, holdMillis = 60,
+            cancel = true, captureHeld = "number-up-second-level")
+        var expected = ""
+        for ((label, symbols) in listOf("-" to listOf("+", "/", "="), "." to listOf(",", ":", "%"))) {
+            symbols.forEachIndexed { index, symbol ->
+                gesture(label, listOf(0 to -(index + 1)), useKeyHeight = true)
+                expected += symbol
+                awaitText(editor, expected)
+            }
+        }
+        gesture("0", listOf(0 to -1), useKeyHeight = true)
+        assertEquals(expected, text(editor))
+        switchFace("かな")
+    }
+
+    @Test fun phoneFaceInputsMinusAndPlus() = withEditor { editor, scenario ->
+        try {
+            scenario.onActivity { activity ->
+                editor.setText("")
+                editor.inputType = InputType.TYPE_CLASS_PHONE
+                val manager = activity.getSystemService(InputMethodManager::class.java)
+                manager.restartInput(editor)
+                manager.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+            }
+            awaitEditorReady(editor, UI_TIMEOUT_MS)
+            tap("-")
+            awaitText(editor, "-")
+            tap("+")
+            awaitText(editor, "-+")
+        } finally {
+            scenario.onActivity { activity ->
+                editor.inputType = InputType.TYPE_CLASS_TEXT
+                activity.getSystemService(InputMethodManager::class.java).restartInput(editor)
+            }
+        }
+    }
+
     @Test fun fieldTypesChooseHalfWidthFacesAndRestoreTheOrdinaryFace() = withEditor { editor, scenario ->
         fun inputType(type: Int) {
             scenario.onActivity { activity ->
@@ -1046,12 +1086,12 @@ class TenKeyInputTest {
 
     private fun gesture(label: String, path: List<Pair<Int, Int>>, hold: Boolean = false, cancel: Boolean = false,
         stepMillis: Long = 0, holdMillis: Long = 450, captureHeld: String? = null,
-        settleMotion: Boolean = true, useKeyWidth: Boolean = false) {
+        settleMotion: Boolean = true, useKeyWidth: Boolean = false, useKeyHeight: Boolean = false) {
         val box = touchBounds(label, AccessibilityWindowInfo.TYPE_INPUT_METHOD)
         val context = instrumentation.targetContext
         val density = context.resources.displayMetrics.density
         // 最小のキー高でもフリック開始距離を越えるようにします。
-        val distance = if (useKeyWidth) box.width().toFloat() else maxOf(box.height() * .7f, 32f * density,
+        val distance = if (useKeyWidth) box.width().toFloat() else if (useKeyHeight) box.height().toFloat() else maxOf(box.height() * .7f, 32f * density,
             ViewConfiguration.get(context).scaledTouchSlop + 8f * density)
         val down = SystemClock.uptimeMillis()
         var position = 0 to 0
