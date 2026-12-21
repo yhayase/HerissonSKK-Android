@@ -169,7 +169,7 @@ def check_guest(adb, env, report, expected_fingerprint):
             raise RuntimeError(f"端末の {prop} が一致しません（期待値 {expected}、実測 {value}）")
 
 
-def run(sdk, report, port, manifest, suites=()):
+def run(sdk, report, port, manifest, suites=(), callback=None):
     pins = check_packages(sdk, report, manifest)
     emulator = sdk / "emulator/emulator"
     adb = sdk / "platform-tools/adb"
@@ -238,6 +238,8 @@ def run(sdk, report, port, manifest, suites=()):
               ("window_animation_scale", "transition_animation_scale", "animator_duration_scale")),
         ):
             subprocess.run([*device, "shell", *command], env=env, timeout=30, check=True)
+        if callback is not None:
+            return callback(device, env, report)
         command = [sys.executable, ROOT / "scripts/test-ci-emulator.py",
                    "--serial", serial, "--report-dir", report]
         for name in suites:
