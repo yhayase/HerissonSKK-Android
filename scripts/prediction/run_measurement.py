@@ -27,6 +27,13 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def apply_patch(source, patch):
+    patch_bytes = patch.read_bytes()
+    for extra in (["--check"], []):
+        subprocess.run(["git", "apply", *extra, "-"], cwd=source, input=patch_bytes, check=True)
+    return hashlib.sha256(patch_bytes).hexdigest()
+
+
 def enable_ime_with_hardware_keyboard(adb):
     adb("shell", "settings", "put", "secure", "show_ime_with_hard_keyboard", "1")
     wait_for_state("ハードウェアキーボード接続時の IME 表示", "1",
@@ -51,13 +58,12 @@ def execute(args):
         with tarfile.open(archive) as tar:
             tar.extractall(source, filter='data')
         archive.unlink()
-        for extra in (['--check'], []):
-            subprocess.run(['git', 'apply', *extra, str(patch)], cwd=source, check=True)
+        patch_sha256 = apply_patch(source, patch)
         env = dict(os.environ, ANDROID_HOME=str(args.build_sdk), ANDROID_SDK_ROOT=str(args.build_sdk))
         subprocess.run([str(source / 'gradlew'), ':app:assembleBenchmark', ':test-editor:assembleDebug', '--offline'], cwd=source, env=env, check=True)
         app = source / 'app/build/outputs/apk/benchmark/app-benchmark.apk'
         editor = source / 'test-editor/build/outputs/apk/debug/test-editor-debug.apk'
-        (report / 'provenance.json').write_text(json.dumps({'commit': commit, 'source_archive_sha256': source_sha256, 'patch_sha256': digest(patch), 'app_sha256': digest(app), 'editor_sha256': digest(editor)}, indent=2) + '\n')
+        (report / 'provenance.json').write_text(json.dumps({'commit': commit, 'source_archive_sha256': source_sha256, 'patch_sha256': patch_sha256, 'app_sha256': digest(app), 'editor_sha256': digest(editor)}, indent=2) + '\n')
         def measure(device, device_env, output):
             def adb(*command, timeout=60):
                 return subprocess.run([*map(str, device), *map(str, command)], env=device_env, check=True, capture_output=True, text=True, timeout=timeout).stdout

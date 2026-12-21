@@ -62,6 +62,12 @@ def parse(log, trial):
         raise ValueError('エディターの文字列が一致しません')
     if match[2] == 'extended' and begin['vocabulary_ready'] != str(match[3] == 'warm').lower():
         raise ValueError('語彙の準備状態が不正です')
+    if match[2] == 'extended' and match[3] == 'warm' and not any(
+        kind == 'VOCAB' and fields['completed'] == 'true'
+        and int(fields['start_ms']) < start and int(fields['time_ms']) <= start
+        for kind, fields in records
+    ):
+        raise ValueError('測定前の語彙初期化完了が記録されていません')
     result = {'trial': trial, 'keys': expected, 'duration_ms': finish-start,
               'main_cpu_ns': int(end['main_cpu_ns']), 'process_cpu_ms': int(end['process_cpu_ms']),
               'drain_main_cpu_ns': int(drain['main_cpu_ns']), 'drain_process_cpu_ms': int(drain['process_cpu_ms']),

@@ -1,5 +1,7 @@
 import unittest
 import importlib.util
+import hashlib
+from tempfile import TemporaryDirectory
 from contextlib import redirect_stdout
 from io import StringIO
 from unittest import mock
@@ -32,6 +34,13 @@ class ParseMeasurementTest(unittest.TestCase):
         self.assertEqual(result['keys'], 75)
         self.assertEqual(len(result['key_gaps_ms']), 74)
 
+    def test_warm_requires_completed_prelude_vocabulary(self):
+        trial, log = self.fixture()
+        for altered in (log.split('\n', 1)[1], log.replace('completed=true', 'completed=false'),
+                        log.replace('time_ms=9 start_ms=8', 'time_ms=11 start_ms=8')):
+            with self.assertRaisesRegex(ValueError, '語彙初期化完了'):
+                parse(altered, trial)
+
     def test_work_and_vocabulary_crossing_end_use_start_time(self):
         trial, log = self.fixture()
         events = (f'I/SKKP ( 123): WORK trial={trial} pid=42 time_ms=88 '
@@ -60,6 +69,19 @@ class ParseMeasurementTest(unittest.TestCase):
             parse(log.replace('vocabulary_ready=true', 'vocabulary_ready=false'), trial)
         with self.assertRaises(ValueError):
             parse(log + '\nI SKKP: CANDIDATES trial=' + trial + ' pid=42 time_ms=91 count=1', trial)
+
+class PatchSnapshotTest(unittest.TestCase):
+    def test_mutation_after_snapshot_does_not_change_application_or_hash(self):
+        with TemporaryDirectory() as directory:
+            patch = Path(directory) / 'probe.patch'
+            patch.write_bytes(b'original')
+            def apply(*args, **kwargs):
+                patch.write_bytes(b'changed')
+            with mock.patch.object(runner.subprocess, 'run', side_effect=apply) as run:
+                result = runner.apply_patch(Path(directory), patch)
+            self.assertEqual([call.kwargs['input'] for call in run.call_args_list], [b'original', b'original'])
+            self.assertEqual(result, hashlib.sha256(b'original').hexdigest())
+
 
 class MeasurementImeTest(unittest.TestCase):
     def test_late_registration(self):
