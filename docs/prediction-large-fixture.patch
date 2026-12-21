@@ -1,0 +1,102 @@
+--- /dev/null
++++ b/app/src/test/java/se/haya/skk/dictionary/LargePredictionMeasurementTest.kt
+@@ -0,0 +1,99 @@
++package se.haya.skk.dictionary
++
++import android.content.Context
++import java.util.UUID
++import java.util.concurrent.Executor
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.RuntimeEnvironment
++import org.robolectric.annotation.Config
++import org.robolectric.annotation.SQLiteMode
++import se.haya.skk.core.PredictionQuery
++import se.haya.skk.core.PredictionSearchResult
++import se.haya.skk.core.dictionary.SkkDictionaryCandidate
++import se.haya.skk.core.dictionary.SkkDictionaryDocument
++import se.haya.skk.core.dictionary.SkkDictionaryEncoding
++import se.haya.skk.core.dictionary.SkkDictionaryEntry
++
++@RunWith(RobolectricTestRunner::class)
++@Config(sdk = [30], shadows = [PredictionSelectCountingShadow::class])
++@SQLiteMode(SQLiteMode.Mode.NATIVE)
++class LargePredictionMeasurementTest {
++    private val context: Context = RuntimeEnvironment.getApplication()
++
++    @Test fun compareLargeReadingPrefix() {
++        for (historyCount in listOf(0, 32)) {
++            val name = "large-prediction-${UUID.randomUUID()}.db"
++            try {
++                SQLiteDictionaryRepository(context, name).use { repository ->
++                    val entries = List(6_000) { index ->
++                        SkkDictionaryEntry("か" + index.toString().padStart(5, '0'),
++                            listOf(SkkDictionaryCandidate("候補$index")))
++                    }
++                    repository.importSystem("synthetic", "合成予測辞書",
++                        SkkDictionaryDocument(entries, SkkDictionaryEncoding.UTF8))
++                    val learned = (entries.lastIndex downTo entries.size - historyCount).toList()
++                    if (learned.isNotEmpty()) {
++                        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { db ->
++                            learned.forEachIndexed { rank, index ->
++                                val entry = entries[index]
++                                val text = entry.candidates.single().text
++                                db.execSQL(
++                                    "INSERT INTO candidate_usage(entry_key,template_text,okuri_condition,committed_text,last_used_sequence,date_expression) VALUES (?,?, '',?,?,0)",
++                                    arrayOf(entry.key, text, text, historyCount.toLong() - rank),
++                                )
++                            }
++                        }
++                    }
++                    val direct = Executor { it.run() }
++                    DictionaryManager(repository, direct, direct).use { manager ->
++                        manager.loadAsync()
++                        assertTrue(manager.status is DictionaryManagerStatus.Ready)
++                        val query = PredictionQuery("か", limit = 64)
++                        val expected = (learned + entries.indices.filterNot { it in learned }).take(64)
++                            .map { index -> Triple(entries[index].key, 0, entries[index].candidates.single().text) }
++                        val clock = Class.forName("java.lang.management.ManagementFactory")
++                            .getMethod("getThreadMXBean").invoke(null)
++                        val cpuMethod = Class.forName("java.lang.management.ThreadMXBean")
++                            .getMethod("getCurrentThreadCpuTime")
++                        fun cpuTime() = cpuMethod.invoke(clock) as Long
++                        assertTrue(cpuTime() >= 0)
++                        var calls = 0
++                        fun predict(): PredictionSearchResult {
++                            calls++
++                            return manager.predict(query)
++                        }
++                        for (cache in listOf("cold", "warm")) {
++                            calls = 0
++                            val reads = repository.readStats.prefixReads
++                            val started = System.nanoTime()
++                            val cpuStarted = cpuTime()
++                            val (result, selects) = PredictionSelectCountingShadow.measure {
++                                if (cache == "cold") manager.readBlocking { predict() } else predict()
++                            }
++                            val cpu = cpuTime() - cpuStarted
++                            val elapsed = System.nanoTime() - started
++                            val ready = result as PredictionSearchResult.Ready
++                            val actual = ready.items.map { Triple(it.historyTarget.readingKey, it.candidateOrder, it.committedText) }
++                            assertEquals(expected, actual)
++                            assertTrue(ready.hasMore)
++                            ready.items.forEach { item ->
++                                assertEquals(listOf("synthetic"), item.candidate.selection!!.origins.map { it.dictionaryId })
++                            }
++                            if (cache == "warm") assertEquals(0, selects)
++                            println("PREDICTION_LARGE readings=6000 history=$historyCount cache=$cache " +
++                                "dictionary_calls=$calls repository_reads=${repository.readStats.prefixReads - reads} " +
++                                "select_requests=$selects cpu_ns=$cpu elapsed_ns=$elapsed " +
++                                "returned=${ready.items.size} has_more=${ready.hasMore} order=${actual.joinToString("|") { it.first }}")
++                        }
++                    }
++                }
++            } finally {
++                context.deleteDatabase(name)
++            }
++        }
++    }
++}
