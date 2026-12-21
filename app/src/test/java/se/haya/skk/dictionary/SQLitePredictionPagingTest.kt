@@ -45,6 +45,47 @@ class SQLitePredictionPagingTest {
         }
     }
 
+    @Test fun `先読みで巨大な本文を取得せず訪問した場合だけ文字数上限とする`() {
+        withRepository { repository, _ ->
+            repository.importSystem("s", "試験", document(
+                entry("あ1", "一"), entry("あ2", "二"),
+                SkkDictionaryEntry("あ3", listOf(SkkDictionaryCandidate("三", "注".repeat(800_000)))),
+                entry("あ4", "四"),
+            ))
+            val revision = repository.dictionaryRevision()
+            val first = repository.predict(PredictionQuery("あ", limit = 1, totalResultCharsLimit = 500), revision) as PredictionSearchResult.Ready
+            assertEquals(listOf("一"), first.items.map { it.committedText })
+            assertTrue(first.hasMore)
+            assertEquals(PredictionSearchResult.Indeterminate(PredictionSearchFailure.RESULT_LIMIT),
+                repository.predict(PredictionQuery("あ", limit = 2, totalResultCharsLimit = 500), revision))
+        }
+    }
+
+    @Test fun `先読みの行数を超える読みでも抑止と後続の読みをすべて解決する`() {
+        withRepository { repository, name ->
+            repository.importSystem("s", "試験", document(entry("あ1", "非表示"), entry("あ2", "二")))
+            context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { database ->
+                database.beginTransaction()
+                try {
+                    repeat(300) { index ->
+                        database.execSQL("INSERT INTO candidate_suppressions(source_id,entry_key,candidate_text,okuri_condition,date_expression) VALUES ('s','あ1',?,'',0)",
+                            arrayOf("抑止$index"))
+                    }
+                    database.execSQL("INSERT INTO candidate_suppressions(source_id,entry_key,candidate_text,okuri_condition,date_expression) VALUES ('s','あ1','非表示','',0)")
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
+            val revision = repository.dictionaryRevision()
+            val result = repository.predict(PredictionQuery("あ", limit = 1), revision) as PredictionSearchResult.Ready
+            assertEquals(listOf("二"), result.items.map { it.committedText })
+            assertFalse(result.hasMore)
+            assertEquals(PredictionSearchResult.Indeterminate(PredictionSearchFailure.WORK_LIMIT),
+                repository.predict(PredictionQuery("あ", limit = 1, workLimit = 260), revision))
+        }
+    }
+
     @Test fun `読み順の後方にある履歴を先に確定して未訪問の本文を読まない`() {
         withRepository { repository, name ->
             repository.importSystem("s", "試験", document(

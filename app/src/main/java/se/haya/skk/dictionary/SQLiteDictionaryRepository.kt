@@ -609,12 +609,7 @@ class SQLiteDictionaryRepository internal constructor(
             val upper = prefixUpperBound(query.prefix)
             val args = mutableListOf(query.prefix)
             val upperClause = if (upper == null) "" else " AND entry_key < ?".also { args += upper }
-            val allSources = querySources(database)
-            val sourceInfo = allSources.filter { it.enabled }
-            val storedIds = allSources.map { it.id }.toSet()
-            val fallbacks = if (readAllowFallback(database)) {
-                fallbackSystems.filter { it.enabled && it.id !in storedIds }
-            } else emptyList()
+            val (sourceInfo, fallbacks) = predictionSources(database, expectedRevision, fallbackSystems)
             val collector = PredictionCandidateCollector(query.limit, query.totalResultCharsLimit)
             val distinct = hashSetOf<String>()
             var work = 0
@@ -627,72 +622,46 @@ class SQLiteDictionaryRepository internal constructor(
                 collector.add(candidate)
                 if (distinct.size <= query.limit) distinct += candidate.committedText
             }
-            // 再訪する読みだけを小さな LRU に残し、作業領域を全前方一致件数へ拡大しません。
-            val readings = object : LinkedHashMap<String, List<PredictionCandidate>>(8, 0.75f, true) {}
+            // 読みの解決結果を再利用し、履歴順から読み順へ移る場合にも同じ読みを再取得しません。
+            val readings = object : LinkedHashMap<String, List<PredictionCandidate>>(64, 0.75f, true) {}
             var cachedChars = 0L
+            val bodies = PredictionReadingBodies(database, query.totalResultCharsLimit, sourceInfo.mapIndexed { index, source -> source.id to index }.toMap())
+            fun prefetch(keys: List<String>) = bodies.prefetch(keys.distinct().filterNot(readings::containsKey), query.workLimit - work)
             fun resolve(key: String): List<PredictionCandidate> {
                 PredictionCancellation.check()
                 readings[key]?.let { return it }
                 var scratchChars = 0L
-                fun chargeBody(chars: Long) {
-                    scratchChars += chars
+                fun chargeBody(row: PredictionBodyRow) {
+                    scratchChars += row.chars
                     charge(scratchChars)
                 }
                 // 空の辞書も残し、辞書順位と個人辞書世代を読みごとに変えません。
                 val builders = sourceInfo.associate { source ->
                     source.id to SnapshotBuilder(source.id, source.generation, source.kind == DictionarySourceKind.PERSONAL)
                 }
-                predictionRead(database,
-                    """SELECT c.$COLUMN_SOURCE_ID,c.$COLUMN_TEXT,c.$COLUMN_ANNOTATION,c.$COLUMN_OKURI,
-                              c.$COLUMN_SECTION,c.$COLUMN_ANNOTATION_IS_PERSONAL
-                         FROM $TABLE_CANDIDATES c JOIN $TABLE_SOURCES s ON c.$COLUMN_SOURCE_ID=s.$COLUMN_ID
-                        WHERE s.$COLUMN_ENABLED=1 AND c.$COLUMN_DATE_EXPRESSION=0 AND c.$COLUMN_ENTRY_KEY=?
-                        ORDER BY s.$COLUMN_KIND,s.$COLUMN_ORDER,c.$COLUMN_ORDINAL
-                        LIMIT ${query.workLimit - work + 1}""".trimIndent(), arrayOf(key),
-                ) { cursor ->
-                    while (cursor.moveToNext()) {
-                        PredictionCancellation.check()
-                        val id = cursor.getString(0)
-                        val text = cursor.getString(1)
-                        val annotation = cursor.nullableString(2)
-                        val okuri = cursor.nullableString(3)
-                        chargeBody(key.length.toLong() + id.length + text.length + (annotation?.length ?: 0) + (okuri?.length ?: 0))
-                        builders.getValue(id).sections.putIfAbsent(key, readSection(cursor.getString(4)))
-                        builders.getValue(id).entries.getOrPut(key) { mutableListOf() } +=
-                            SkkDictionaryCandidate(text, annotation, okuri, cursor.getInt(5) != 0)
-                    }
+                bodies.visit(PredictionBodyKind.CANDIDATE, key, query.workLimit - work + 1) { row ->
+                    chargeBody(row)
+                    val id = row.values[0]!!
+                    builders.getValue(id).sections.putIfAbsent(key, readSection(row.values[4]!!))
+                    builders.getValue(id).entries.getOrPut(key) { mutableListOf() } +=
+                        SkkDictionaryCandidate(row.values[1]!!, row.values[2], row.values[3], row.values[5] == "1")
                 }
                 val hidden = mutableListOf<SuppressedDictionaryCandidate>()
-                predictionRead(database,
-                    "SELECT $COLUMN_SOURCE_ID,$COLUMN_TEXT,$COLUMN_OKURI FROM $TABLE_SUPPRESSIONS WHERE $COLUMN_DATE_EXPRESSION=0 AND $COLUMN_ENTRY_KEY=? LIMIT ${query.workLimit - work + 1}", arrayOf(key),
-                ) { cursor ->
-                    while (cursor.moveToNext()) {
-                        PredictionCancellation.check()
-                        val id = cursor.getString(0)
-                        val text = cursor.getString(1)
-                        val okuri = cursor.getString(2).takeIf(String::isNotEmpty)
-                        chargeBody(key.length.toLong() + id.length + text.length + (okuri?.length ?: 0))
-                        hidden += SuppressedDictionaryCandidate(id, key, text, okuri)
-                    }
+                bodies.visit(PredictionBodyKind.SUPPRESSION, key, query.workLimit - work + 1) { row ->
+                    chargeBody(row)
+                    hidden += SuppressedDictionaryCandidate(row.values[0]!!, key, row.values[1]!!, row.values[2]?.takeIf(String::isNotEmpty))
                 }
                 val history = linkedMapOf<PredictionHistoryTarget, Long>()
-                predictionRead(database,
-                    "SELECT $COLUMN_TEMPLATE_TEXT,$COLUMN_OKURI,$COLUMN_COMMITTED_TEXT,$COLUMN_LAST_USED_SEQUENCE FROM $TABLE_USAGE WHERE $COLUMN_DATE_EXPRESSION=0 AND $COLUMN_ENTRY_KEY=? LIMIT ${query.workLimit - work + 1}", arrayOf(key),
-                ) { cursor ->
-                    while (cursor.moveToNext()) {
-                        PredictionCancellation.check()
-                        val text = cursor.getString(0)
-                        val okuri = cursor.getString(1).takeIf(String::isNotEmpty)
-                        val committed = cursor.getString(2)
-                        chargeBody(key.length.toLong() + text.length + (okuri?.length ?: 0) + committed.length)
-                        history[PredictionHistoryTarget(key, text, okuri, committed)] = cursor.getLong(3)
-                    }
+                bodies.visit(PredictionBodyKind.USAGE, key, query.workLimit - work + 1) { row ->
+                    chargeBody(row)
+                    history[PredictionHistoryTarget(key, row.values[0]!!, row.values[1]?.takeIf(String::isNotEmpty), row.values[2]!!)] = row.values[3]!!.toLong()
                 }
                 fallbacks.forEach { source ->
                     PredictionCancellation.check()
                     source.candidates(key).forEach { candidate ->
-                        chargeBody(key.length.toLong() + source.id.length + candidate.text.length +
-                            (candidate.annotation?.length ?: 0) + (candidate.okuriCondition?.length ?: 0))
+                        scratchChars += key.length.toLong() + source.id.length + candidate.text.length +
+                            (candidate.annotation?.length ?: 0) + (candidate.okuriCondition?.length ?: 0)
+                        charge(scratchChars)
                     }
                 }
                 val composite = CompositeSkkDictionary(
@@ -703,7 +672,7 @@ class SQLiteDictionaryRepository internal constructor(
                 val resolved = composite.predictionCandidatesForReading(key, query.abbrev)
                 val chars = resolved.sumOf(::predictionCandidateRetainedChars)
                 if (chars > query.totalResultCharsLimit) throw PredictionReadLimitException(PredictionSearchFailure.RESULT_LIMIT)
-                while (readings.isNotEmpty() && (readings.size >= 8 || cachedChars + chars > query.totalResultCharsLimit)) {
+                while (readings.isNotEmpty() && (readings.size >= PredictionQuery.MAX_RESULTS || cachedChars + chars > query.totalResultCharsLimit)) {
                     val iterator = readings.entries.iterator()
                     cachedChars -= iterator.next().value.sumOf(::predictionCandidateRetainedChars)
                     iterator.remove()
@@ -715,24 +684,46 @@ class SQLiteDictionaryRepository internal constructor(
             try {
                 // 使用済み候補の順位は索引の降順で確定します。同一連番の塊は最後まで解決します。
                 val historyComplete = predictionRead(database,
-                    """SELECT $COLUMN_ENTRY_KEY,$COLUMN_TEMPLATE_TEXT,$COLUMN_OKURI,$COLUMN_COMMITTED_TEXT,$COLUMN_LAST_USED_SEQUENCE
+                    """SELECT $COLUMN_ENTRY_KEY,
+                              CASE WHEN length(CAST($COLUMN_TEMPLATE_TEXT AS BLOB))<=${query.totalResultCharsLimit * 3L} THEN $COLUMN_TEMPLATE_TEXT END,
+                              CASE WHEN length(CAST($COLUMN_OKURI AS BLOB))<=${query.totalResultCharsLimit * 3L} THEN $COLUMN_OKURI END,
+                              CASE WHEN length(CAST($COLUMN_COMMITTED_TEXT AS BLOB))<=${query.totalResultCharsLimit * 3L} THEN $COLUMN_COMMITTED_TEXT END,
+                              $COLUMN_LAST_USED_SEQUENCE
                          FROM $TABLE_USAGE INDEXED BY prediction_usage_recency WHERE $COLUMN_DATE_EXPRESSION=0 AND $COLUMN_ENTRY_KEY>=?$upperClause
                          ORDER BY $COLUMN_LAST_USED_SEQUENCE DESC,$COLUMN_ENTRY_KEY COLLATE BINARY,$COLUMN_COMMITTED_TEXT
                          LIMIT ${query.workLimit + 1}""".trimIndent(), args.toTypedArray(),
                 ) { cursor ->
                     var previousSequence: Long? = null
-                    while (cursor.moveToNext()) {
-                        PredictionCancellation.check()
-                        val sequence = cursor.getLong(4)
-                        if (distinct.size > query.limit && previousSequence != sequence) return@predictionRead false
-                        previousSequence = sequence
-                        val key = cursor.getString(0)
-                        val text = cursor.getString(1)
-                        val okuri = cursor.getString(2).takeIf(String::isNotEmpty)
-                        val committed = cursor.getString(3)
-                        charge(key.length.toLong() + text.length + (okuri?.length ?: 0) + committed.length)
-                        val target = PredictionHistoryTarget(key, text, okuri, committed)
-                        resolve(key).firstOrNull { it.historyTarget == target }?.let(::add)
+                    var ready = cursor.moveToNext()
+                    while (ready) {
+                        if (distinct.size > query.limit && previousSequence != cursor.getLong(4)) return@predictionRead false
+                        val start = cursor.position
+                        val keys = mutableListOf<String>()
+                        do {
+                            PredictionCancellation.check()
+                            keys += cursor.getString(0)
+                            ready = cursor.moveToNext()
+                        } while (ready && keys.size < PREDICTION_READING_BATCH_SIZE)
+                        prefetch(keys)
+                        keys.indices.forEach { index ->
+                            PredictionCancellation.check()
+                            check(cursor.moveToPosition(start + index))
+                            val sequence = cursor.getLong(4)
+                            if (distinct.size > query.limit && previousSequence != sequence) return@predictionRead false
+                            previousSequence = sequence
+                            val key = keys[index]
+                            // 先読みだけで巨大な履歴本文を展開しないよう、実際の訪問時に上限を判定します。
+                            if (cursor.isNull(1) || cursor.isNull(2) || cursor.isNull(3)) {
+                                charge(query.totalResultCharsLimit.toLong() + 1)
+                            }
+                            val text = cursor.getString(1)
+                            val okuri = cursor.getString(2).takeIf(String::isNotEmpty)
+                            val committed = cursor.getString(3)
+                            charge(key.length.toLong() + text.length + (okuri?.length ?: 0) + committed.length)
+                            val target = PredictionHistoryTarget(key, text, okuri, committed)
+                            resolve(key).firstOrNull { it.historyTarget == target }?.let(::add)
+                        }
+                        if (ready) check(cursor.moveToPosition(start + keys.size))
                     }
                     true
                 }
@@ -749,23 +740,104 @@ class SQLiteDictionaryRepository internal constructor(
                 ) { cursor ->
                     var ready = cursor.moveToNext()
                     while (ready || fallbackKeys.any { it != null }) {
-                        PredictionCancellation.check()
-                        val key = (listOfNotNull(if (ready) cursor.getString(0) else null) + fallbackKeys.filterNotNull()).minWith(CODE_POINT_ORDER)
-                        charge(key.length.toLong())
-                        resolve(key).filter { it.lastUsedSequence == null }.forEach(::add)
-                        if (distinct.size > query.limit) break
-                        if (ready && cursor.getString(0) == key) ready = cursor.moveToNext()
-                        fallbackIterators.forEachIndexed { index, iterator ->
-                            if (fallbackKeys[index] == key) {
-                                PredictionCancellation.check()
-                                fallbackKeys[index] = if (iterator.hasNext()) iterator.next() else null
+                        val keys = mutableListOf<String>()
+                        while (keys.size < PREDICTION_READING_BATCH_SIZE && (ready || fallbackKeys.any { it != null })) {
+                            PredictionCancellation.check()
+                            val key = (listOfNotNull(if (ready) cursor.getString(0) else null) + fallbackKeys.filterNotNull()).minWith(CODE_POINT_ORDER)
+                            keys += key
+                            if (ready && cursor.getString(0) == key) ready = cursor.moveToNext()
+                            fallbackIterators.forEachIndexed { index, iterator ->
+                                if (fallbackKeys[index] == key) {
+                                    PredictionCancellation.check()
+                                    fallbackKeys[index] = if (iterator.hasNext()) iterator.next() else null
+                                }
                             }
+                        }
+                        prefetch(keys)
+                        keys.forEach { key ->
+                            charge(key.length.toLong())
+                            resolve(key).filter { it.lastUsedSequence == null }.forEach(::add)
+                            if (distinct.size > query.limit) return@predictionRead
                         }
                     }
                 }
                 collector.result()
             } catch (failure: PredictionReadLimitException) {
                 PredictionSearchResult.Indeterminate(failure.failure)
+            }
+        }
+    }
+
+    private data class PredictionSourcesKey(
+        val repository: SQLiteDictionaryRepository,
+        val revision: Long,
+        val fallbackSystems: List<SkkDictionarySource>,
+    )
+
+    // 同じ公開版であることを各読取トランザクションで確認した後、要求内の辞書構成を再利用します。
+    private fun predictionSources(
+        database: SQLiteDatabase,
+        expectedRevision: Long,
+        fallbackSystems: List<SkkDictionarySource>,
+    ): Pair<List<DictionarySourceInfo>, List<SkkDictionarySource>> {
+        val scope = se.haya.skk.core.dictionary.DictionaryReadScope.current
+        val key = PredictionSourcesKey(this, expectedRevision, fallbackSystems)
+        @Suppress("UNCHECKED_CAST")
+        (scope?.get(key) as? Pair<List<DictionarySourceInfo>, List<SkkDictionarySource>>)?.let { return it }
+        val allSources = querySources(database)
+        val storedIds = allSources.map { it.id }.toSet()
+        val fallbacks = if (readAllowFallback(database)) {
+            fallbackSystems.filter { it.enabled && it.id !in storedIds }
+        } else emptyList()
+        return (allSources.filter { it.enabled } to fallbacks).also { scope?.put(key, it) }
+    }
+
+    @Synchronized
+    internal fun confirmedEmptyPredictions(
+        queries: List<PredictionQuery>,
+        expectedRevision: Long,
+        fallbackSystems: List<SkkDictionarySource>,
+    ): Set<PredictionQuery> {
+        if (queries.size !in 2..PredictionQuery.MAX_PREFIXES) return emptySet()
+        check(!closed) { "辞書保管庫は閉じています" }
+        prefixReads++
+        val database = helper.readableDatabase
+        return database.inReadTransaction {
+            checkReadRevision(database, expectedRevision)
+            val (_, fallbacks) = predictionSources(database, expectedRevision, fallbackSystems)
+            val eligible = queries.filter { query ->
+                PredictionCancellation.check()
+                query.prefix.isNotEmpty() && query.prefix.length <= PredictionQuery.MAX_PREFIX_CHARS &&
+                    query.prefix.codePoints().noneMatch { it in 0xd800..0xdfff } &&
+                    query.limit in 1..PredictionQuery.MAX_RESULTS &&
+                    query.workLimit in 1..PredictionQuery.MAX_WORK_ITEMS &&
+                    query.totalResultCharsLimit in 1..PredictionQuery.MAX_TOTAL_RESULT_CHARS &&
+                    fallbacks.none { it.completionKeys(query.prefix).iterator().hasNext() }
+            }
+            if (eligible.isEmpty()) return@inReadTransaction emptySet()
+            // 使用履歴だけが残る読みも従来の検索で作業上限を消費するため除外しません。
+            // 各 EXISTS は読みの索引範囲だけを調べ、候補本文を取得しません。
+            val args = mutableListOf<String>()
+            val sql = eligible.mapIndexed { index, query ->
+                val upper = prefixUpperBound(query.prefix)
+                val upperClause = if (upper == null) "" else " AND entry_key < ?"
+                repeat(2) {
+                    args += query.prefix
+                    if (upper != null) args += upper
+                }
+                """SELECT $index,
+                    EXISTS(SELECT 1 FROM $TABLE_USAGE WHERE $COLUMN_DATE_EXPRESSION=0 AND $COLUMN_ENTRY_KEY>=?$upperClause),
+                    EXISTS(SELECT 1 FROM $TABLE_SOURCES s
+                    CROSS JOIN $TABLE_CANDIDATES c ON c.$COLUMN_SOURCE_ID=s.$COLUMN_ID
+                    WHERE s.$COLUMN_ENABLED=1 AND c.$COLUMN_DATE_EXPRESSION=0 AND c.$COLUMN_ENTRY_KEY>=?$upperClause)""".trimIndent()
+            }.joinToString(" UNION ALL ")
+            predictionRead(database, sql, args.toTypedArray()) { cursor ->
+                buildSet {
+                    while (cursor.moveToNext()) {
+                        PredictionCancellation.check()
+                        if (cursor.getInt(1) == 0 && cursor.getInt(2) == 0) add(eligible[cursor.getInt(0)])
+                    }
+                }
             }
         }
     }

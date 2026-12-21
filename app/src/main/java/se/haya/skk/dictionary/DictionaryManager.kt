@@ -143,6 +143,9 @@ class DictionaryManager(
     override fun predict(query: PredictionQuery): PredictionSearchResult =
         readForCaller { currentDictionary().predict(query) }
 
+    override fun confirmedEmptyPredictions(queries: List<PredictionQuery>): Set<PredictionQuery> =
+        readForCaller { currentDictionary().confirmedEmptyPredictions(queries) }
+
     override fun predictionUsage(target: PredictionHistoryTarget): Long? =
         readForCaller { currentDictionary().predictionUsage(target) }
 

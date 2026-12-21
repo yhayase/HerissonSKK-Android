@@ -97,6 +97,9 @@ fun interface BasicSkkDictionary {
     fun predict(query: PredictionQuery): PredictionSearchResult =
         PredictionSearchResult.Indeterminate(PredictionSearchFailure.UNSUPPORTED)
 
+    /** 複数の検索のうち、候補なしと確定できる条件だけを返します。 */
+    fun confirmedEmptyPredictions(queries: List<PredictionQuery>): Set<PredictionQuery> = emptySet()
+
     /** 数値・送り展開後の確定文字列に対応する使用順です。 */
     fun predictionUsage(target: PredictionHistoryTarget): Long? = null
 

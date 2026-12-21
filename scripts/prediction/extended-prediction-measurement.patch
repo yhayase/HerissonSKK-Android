@@ -250,7 +250,7 @@ diff --git a/app/src/main/java/se/haya/skk/SkkInputMethodService.kt b/app/src/ma
 diff --git a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt b/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt
 --- a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt
 +++ b/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt
-@@ -95,7 +95,7 @@
+@@ -96,7 +96,7 @@
          }
          if (startWorker) {
              try {
@@ -259,7 +259,7 @@ diff --git a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt b/
              } catch (_: RejectedExecutionException) {
                  synchronized(this) {
                      workerRunning = false
-@@ -136,10 +136,12 @@
+@@ -137,10 +137,12 @@
                  }
                  Work(latest, PredictionCancellation()).also { running = it }
              }
@@ -276,31 +276,47 @@ diff --git a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt b/
              }
              var notify: Demand? = null
              val continueRunning = synchronized(this) {
-@@ -245,6 +247,7 @@
+@@ -240,7 +242,10 @@
+         val skk = linkedMapOf<String, List<PredictionCandidate>>()
+         var budgetFailure: PredictionSearchResult.Indeterminate? = null
+         val empty = if (screen.direct && searches.size > 1) {
+-            reads.read { delegate.confirmedEmptyPredictions(searches.values.toList()) }
++            reads.read {
++                se.haya.skk.PredictionMeasurement.dictionaryCall()
++                delegate.confirmedEmptyPredictions(searches.values.toList())
++            }
+         } else emptySet()
+         for ((prefix, search) in searches) {
+             if (search in empty) continue
+@@ -269,14 +274,14 @@
  
-     private fun loadScreenHistory(screen: ScreenPredictionQuery, prefixes: List<String>): List<PredictionHistoryEntry> {
+     private fun loadScreenHistory(screen: ScreenPredictionQuery, prefixes: List<String>, reads: RequestReads): List<PredictionHistoryEntry> {
          if (!predictionHistoryAllowed || !screen.options.enabled || prefixes.isEmpty()) return emptyList()
-+        se.haya.skk.PredictionMeasurement.historyCall()
-         allPredictionHistory()?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
+-        reads.read { allPredictionHistory() }?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
++        reads.read { se.haya.skk.PredictionMeasurement.historyCall(); allPredictionHistory() }?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
  
          val previousWord = screen.context.previousWord.takeIf { screen.options.context }
-@@ -252,6 +255,7 @@
+         val entries = LinkedHashSet<PredictionHistoryEntry>()
          for (prefix in prefixes) {
              PredictionCancellation.check()
              if (prefix.isEmpty() && previousWord == null) continue
-+            se.haya.skk.PredictionMeasurement.historyCall()
-             val rows = predictionHistory(prefix, previousWord, exact = false)
+-            val rows = reads.read { predictionHistory(prefix, previousWord, exact = false) }
++            val rows = reads.read { se.haya.skk.PredictionMeasurement.historyCall(); predictionHistory(prefix, previousWord, exact = false) }
              for (entry in rows) {
                  PredictionCancellation.check()
-@@ -293,6 +297,7 @@
+                 entries.add(entry)
+@@ -317,7 +322,9 @@
          val perPrefixChars = (query.totalResultCharsLimit / prefixes.size.coerceAtLeast(1)).coerceAtLeast(1)
          for (prefix in prefixes) {
              PredictionCancellation.check()
-+            se.haya.skk.PredictionMeasurement.dictionaryCall()
-             when (val result = delegate.predict(query.copy(
+-            when (val result = reads.read { delegate.predict(query.copy(
++            when (val result = reads.read {
++                se.haya.skk.PredictionMeasurement.dictionaryCall()
++                delegate.predict(query.copy(
                  prefix = prefix,
                  alternativePrefixes = emptyList(),
-@@ -322,7 +327,7 @@
+                 workLimit = perPrefixWork,
+@@ -346,7 +353,7 @@
  
      private fun postReady(demand: Demand) {
          try {
@@ -309,7 +325,7 @@ diff --git a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt b/
                  val current = currentRevision()
                  val valid = synchronized(this) {
                      active && latestDemand == demand && current == demand.revision &&
-@@ -379,6 +384,8 @@
+@@ -403,6 +410,8 @@
          const val MAX_DEFERRED_RETRIES = 256
          const val MAX_ENTRIES = 8
          const val MAX_RETAINED_CHARS = 512L * 1024
@@ -376,7 +392,15 @@ diff --git a/app/src/main/java/se/haya/skk/dictionary/SQLiteDictionaryRepository
          prefixReads++
          val database = helper.readableDatabase
          return database.inReadTransaction {
-@@ -833,7 +834,7 @@
+@@ -792,6 +793,7 @@
+     ): Set<PredictionQuery> {
+         if (queries.size !in 2..PredictionQuery.MAX_PREFIXES) return emptySet()
+         check(!closed) { "辞書保管庫は閉じています" }
++        se.haya.skk.PredictionMeasurement.repositoryCall()
+         prefixReads++
+         val database = helper.readableDatabase
+         return database.inReadTransaction {
+@@ -897,7 +899,7 @@
      }
  
      private fun readPredictionUsage(database: SQLiteDatabase, target: PredictionHistoryTarget): Long? =
@@ -385,7 +409,7 @@ diff --git a/app/src/main/java/se/haya/skk/dictionary/SQLiteDictionaryRepository
              "$COLUMN_ENTRY_KEY=? AND $COLUMN_TEMPLATE_TEXT=? AND $COLUMN_OKURI=? AND $COLUMN_COMMITTED_TEXT=? AND $COLUMN_DATE_EXPRESSION=?",
              arrayOf(target.readingKey, target.templateText, target.okuriCondition ?: NO_OKURI, target.committedText, if (target.dateExpression) "1" else "0"),
              null, null, null, "1").use { if (it.moveToFirst()) it.getLong(0) else null }
-@@ -853,12 +854,12 @@
+@@ -917,12 +919,12 @@
      @Synchronized fun dictionaryRevision(): Long = readRevision(helper.readableDatabase)
  
      private fun readRevision(database: SQLiteDatabase): Long =
@@ -400,7 +424,7 @@ diff --git a/app/src/main/java/se/haya/skk/dictionary/SQLiteDictionaryRepository
              check(it.moveToFirst()); it.getInt(0) != 0
          }
  
-@@ -1351,7 +1352,7 @@
+@@ -1415,7 +1417,7 @@
      }
  
      private fun querySources(database: SQLiteDatabase): List<DictionarySourceInfo> = buildList {
