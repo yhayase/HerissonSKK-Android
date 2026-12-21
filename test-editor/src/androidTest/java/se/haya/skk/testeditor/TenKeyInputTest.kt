@@ -10,6 +10,8 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -540,9 +542,16 @@ class TenKeyInputTest {
         assertEquals(editorBefore, editorAfter)
         awaitText(editor, "てすと")
         composition(editor, true)
-        assertTrue(device.pressBack())
+        // 無関係なUIイベント待ちで失敗しないよう、Backの送信結果と注釈窓の閉鎖を直接確認します。
+        val backDown = SystemClock.uptimeMillis()
+        for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            val event = KeyEvent(backDown, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_BACK,
+                0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD)
+            assertTrue(automation.injectInputEvent(event, true))
+        }
         awaitAnnotationClosed()
         key("候補1")
+        awaitText(editor, "てすと")
         composition(editor, true)
         assertEquals(keyboardBefore, Rect().also(key("ABC")::getBoundsInScreen))
     }
