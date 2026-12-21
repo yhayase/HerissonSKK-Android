@@ -67,13 +67,14 @@ def execute(args):
         def measure(device, device_env, output):
             def adb(*command, timeout=60):
                 return subprocess.run([*map(str, device), *map(str, command)], env=device_env, check=True, capture_output=True, text=True, timeout=timeout).stdout
+            # IME の設定監視開始前に反映し、測定中の入力セッション再作成を防ぎます。
+            enable_ime_with_hardware_keyboard(adb)
             adb('install', '-r', app)
             adb('install', '-r', editor)
             adb('shell', 'setprop', 'debug.skk.trial', args.trial)
             adb('shell', 'am', 'force-stop', 'se.haya.skk.benchmark')
             adb('shell', 'am', 'force-stop', 'se.haya.skk.testeditor')
             select_test_ime(adb, 'se.haya.skk.benchmark/se.haya.skk.SkkInputMethodService')
-            enable_ime_with_hardware_keyboard(adb)
             adb('logcat', '-c')
             adb('shell', 'am', 'start', '-n', 'se.haya.skk.testeditor/.InputTestActivity', '--ez', 'prediction_measurement', 'true', '--ez', 'se.haya.skk.testeditor.SUPPRESS_LEARNING', 'true')
             deadline = time.monotonic() + 120

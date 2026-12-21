@@ -12,18 +12,23 @@ import se.haya.skk.core.PredictionCandidate
 import se.haya.skk.core.PredictionHistoryEntry
 import se.haya.skk.core.PredictionHistoryTarget
 import se.haya.skk.core.PredictionCancellation
+import se.haya.skk.core.PredictionCancelledException
 import se.haya.skk.core.PredictionOptions
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchFailure
 import se.haya.skk.core.PredictionSearchResult
 import se.haya.skk.core.ScreenPredictionContext
 import se.haya.skk.core.ScreenPredictionQuery
+import se.haya.skk.core.ScreenPredictionRanker
 import se.haya.skk.core.dictionary.DeferredDictionaryReadException
 import se.haya.skk.core.dictionary.CandidateSelection
 import se.haya.skk.core.dictionary.SelectedCandidateOrigin
 import se.haya.skk.core.predictionCandidateRetainedChars
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class AsyncPredictionDictionaryTest {
@@ -700,6 +705,124 @@ class AsyncPredictionDictionaryTest {
             assertEquals(0, dictionary.cacheStats.entries)
             assertEquals(0, callbacks.size)
         }
+    }
+
+    @Test fun `語彙の初回読込中に連続入力しても最新の読みだけを通知する`() {
+        val background = QueueExecutor()
+        val callbacks = QueueExecutor()
+        var revision = AsyncPredictionRevision(1, 1, 1)
+        val notified = mutableListOf<PredictionQuery>()
+        val searched = mutableListOf<String>()
+        var loads = 0
+        var historyReads = 0
+        lateinit var demandCancellation: PredictionCancellation
+        lateinit var dictionary: AsyncPredictionDictionary
+        fun query(reading: String) = PredictionQuery(reading,
+            screen = ScreenPredictionQuery(ScreenPredictionContext(), reading))
+        val ranker = lazy {
+            loads++
+            assertNotSame(demandCancellation, PredictionCancellation.current)
+            for (reading in listOf("かな", "かなう")) {
+                revision = revision.copy(input = revision.input + 1)
+                assertPending(dictionary.predict(query(reading)))
+                assertThrows(PredictionCancelledException::class.java) { demandCancellation.throwIfCancelled() }
+                PredictionCancellation.check()
+            }
+            ScreenPredictionRanker.load()
+        }
+        val delegate = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun predict(query: PredictionQuery): PredictionSearchResult {
+                searched += query.prefix
+                demandCancellation = checkNotNull(PredictionCancellation.current)
+                return ready(query.prefix)
+            }
+            override fun allPredictionHistory(): List<PredictionHistoryEntry> {
+                historyReads++
+                assertSame(demandCancellation, PredictionCancellation.current)
+                PredictionCancellation.check()
+                return emptyList()
+            }
+        }
+        dictionary = AsyncPredictionDictionary(delegate, background, callbacks, { revision }, screenRanker = ranker) { _, query ->
+            notified += query
+        }
+
+        assertPending(dictionary.predict(query("か")))
+        assertEquals(0, loads)
+        background.runAll()
+        callbacks.runAll()
+        assertEquals(1, loads)
+        assertEquals(listOf("か", "かなう"), searched)
+        assertEquals(1, historyReads)
+        assertEquals(listOf(query("かなう").copy(limit = PredictionQuery.MAX_RESULTS)), notified)
+        assertEquals(1, dictionary.cacheStats.entries)
+        assertTrue(dictionary.predict(query("かなう")) is PredictionSearchResult.Ready)
+        assertEquals(null, PredictionCancellation.current)
+    }
+
+    @Test fun `語彙の初回読込中に入力欄が終了しても次の入力欄で同じ語彙を使用する`() {
+        val background = QueueExecutor()
+        val callbacks = QueueExecutor()
+        val revision = AsyncPredictionRevision(1, 1, 1)
+        var loads = 0
+        lateinit var old: AsyncPredictionDictionary
+        lateinit var next: AsyncPredictionDictionary
+        fun query(reading: String) = PredictionQuery(reading,
+            screen = ScreenPredictionQuery(ScreenPredictionContext(), reading))
+        val ranker = lazy {
+            loads++
+            old.close()
+            assertPending(next.predict(query("あ")))
+            PredictionCancellation.check()
+            ScreenPredictionRanker.load()
+        }
+        val delegate = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun predict(query: PredictionQuery) = ready(query.prefix)
+        }
+        old = AsyncPredictionDictionary(delegate, background, callbacks, { revision }, screenRanker = ranker) { _, _ ->
+            error("終了した入力欄へ通知しません")
+        }
+        var notified = 0
+        next = AsyncPredictionDictionary(delegate, background, callbacks, { revision.copy(session = 2) }, screenRanker = ranker) { _, _ ->
+            notified++
+        }
+        assertPending(old.predict(query("か")))
+        background.runAll()
+        callbacks.runAll()
+        assertEquals(1, loads)
+        assertEquals(0, old.cacheStats.entries)
+        assertEquals(1, notified)
+        assertTrue(next.predict(query("あ")) is PredictionSearchResult.Ready)
+    }
+
+    @Test fun `語彙読込の失敗後も通常検索が使え次の読みで再試行できる`() {
+        val background = QueueExecutor()
+        val callbacks = QueueExecutor()
+        var loads = 0
+        val ranker = lazy {
+            if (++loads == 1) throw java.io.IOException("読込失敗")
+            ScreenPredictionRanker.load()
+        }
+        val delegate = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = listOf(DictionaryCandidate("通常"))
+            override fun predict(query: PredictionQuery) = ready(query.prefix)
+        }
+        val dictionary = AsyncPredictionDictionary(delegate, background, callbacks,
+            { AsyncPredictionRevision(1, 1, 1) }, screenRanker = ranker) { _, _ -> }
+        fun query(reading: String) = PredictionQuery(reading,
+            screen = ScreenPredictionQuery(ScreenPredictionContext(), reading))
+        assertPending(dictionary.predict(query("か")))
+        background.runAll()
+        assertEquals(PredictionSearchResult.Indeterminate(PredictionSearchFailure.UNAVAILABLE), dictionary.predict(query("か")))
+        assertEquals(null, PredictionCancellation.current)
+        assertEquals("通常", dictionary.lookup(DictionaryQuery("通常")).single().text)
+        assertPending(dictionary.predict(query("あ")))
+        background.runAll()
+        assertTrue(dictionary.predict(query("あ")) is PredictionSearchResult.Ready)
+        assertEquals(2, loads)
+        assertEquals(null, PredictionCancellation.current)
     }
 
     private fun ready(text: String): PredictionSearchResult.Ready {

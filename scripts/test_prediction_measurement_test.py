@@ -1,6 +1,9 @@
 import unittest
 import importlib.util
 import hashlib
+import argparse
+import subprocess
+import tarfile
 from tempfile import TemporaryDirectory
 from contextlib import redirect_stdout
 from io import StringIO
@@ -67,8 +70,9 @@ class ParseMeasurementTest(unittest.TestCase):
             parse(log.replace('text_ok=true', 'text_ok=false'), trial)
         with self.assertRaises(ValueError):
             parse(log.replace('vocabulary_ready=true', 'vocabulary_ready=false'), trial)
-        with self.assertRaises(ValueError):
-            parse(log + '\nI SKKP: CANDIDATES trial=' + trial + ' pid=42 time_ms=91 count=1', trial)
+        for count in (0, 1):
+            with self.assertRaises(ValueError):
+                parse(log + f'\nI SKKP: CANDIDATES trial={trial} pid=42 time_ms=91 count={count}', trial)
 
 class PatchSnapshotTest(unittest.TestCase):
     def test_mutation_after_snapshot_does_not_change_application_or_hash(self):
@@ -98,6 +102,55 @@ class MeasurementImeTest(unittest.TestCase):
             runner.enable_ime_with_hardware_keyboard(adb)
         self.assertEqual(adb.call_count, 3)
         adb.assert_any_call("shell", "settings", "put", "secure", "show_ime_with_hard_keyboard", "1")
+
+    def test_hardware_keyboard_is_confirmed_before_install_and_ime_selection(self):
+        ime = 'se.haya.skk.benchmark/se.haya.skk.SkkInputMethodService'
+        commands = []
+        setting_reads = iter(['0', '1'])
+        trial, log = ParseMeasurementTest().fixture()
+
+        def run(command, **kwargs):
+            if command[:2] == ['git', 'archive']:
+                with tarfile.open(fileobj=kwargs['stdout'], mode='w'):
+                    pass
+                return subprocess.CompletedProcess(command, 0)
+            if command[0] != 'adb':
+                return subprocess.CompletedProcess(command, 0)
+            args = command[1:]
+            commands.append(args)
+            output = ''
+            if args == ['shell', 'settings', 'get', 'secure', 'show_ime_with_hard_keyboard']:
+                output = next(setting_reads)
+            elif args[:3] == ['shell', 'ime', 'list'] or args == ['shell', 'settings', 'get', 'secure', 'default_input_method']:
+                output = ime
+            elif args[:2] == ['logcat', '-d']:
+                output = log
+            return subprocess.CompletedProcess(command, 0, stdout=output)
+
+        def emulator(sdk, report, port, manifest, *, callback):
+            return callback(['adb'], {}, report)
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = argparse.Namespace(trial=trial, report=root / 'report', sdk=root, build_sdk=root, port=5556)
+            with (mock.patch.object(runner.subprocess, 'check_output', return_value='commit'),
+                  mock.patch.object(runner.subprocess, 'run', side_effect=run),
+                  mock.patch.object(runner, 'apply_patch', return_value='patch'),
+                  mock.patch.object(runner, 'digest', return_value='digest'),
+                  mock.patch.object(runner.e2e, 'claim_report'),
+                  mock.patch.object(runner.e2e, 'run', side_effect=emulator),
+                  mock.patch.object(runner.time, 'sleep')):
+                self.assertEqual(runner.execute(args), 0)
+            self.assertTrue((args.report / 'measurement.json').exists())
+
+        put = ['shell', 'settings', 'put', 'secure', 'show_ime_with_hard_keyboard', '1']
+        get = ['shell', 'settings', 'get', 'secure', 'show_ime_with_hard_keyboard']
+        self.assertEqual(commands[:3], [put, get, get])
+        self.assertEqual(commands[3][:2], ['install', '-r'])
+        self.assertEqual(commands[4][:2], ['install', '-r'])
+        self.assertIn(['shell', 'ime', 'enable', ime], commands[5:])
+        self.assertIn(['shell', 'ime', 'set', ime], commands[5:])
+        self.assertEqual(commands.count(put), 1)
 
     def test_registration_timeout_does_not_select(self):
         adb = mock.Mock(return_value='other')

@@ -313,8 +313,8 @@ diff --git a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt b/
          const val MAX_DEFERRED_RETRIES = 256
          const val MAX_ENTRIES = 8
          const val MAX_RETAINED_CHARS = 512L * 1024
--        val screenRanker by lazy(ScreenPredictionRanker::load)
-+        val screenRanker by lazy {
+-        val sharedScreenRanker = lazy(ScreenPredictionRanker::load)
++        val sharedScreenRanker = lazy {
 +            se.haya.skk.PredictionMeasurement.vocabulary(ScreenPredictionRanker::load)
 +        }
      }
