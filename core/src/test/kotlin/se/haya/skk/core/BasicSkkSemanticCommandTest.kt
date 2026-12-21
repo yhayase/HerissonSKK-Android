@@ -67,7 +67,8 @@ class BasicSkkSemanticCommandTest {
     }
 
     @Test fun `rawバッチは再帰登録へ旧コマンド文字を漏れなく本文として渡す`() {
-        val engine = BasicSkkEngine(Dictionary(), RegistrationPolicy(enabled = true))
+        val rules = RomanRuleSet.compile(listOf(RomajiRule("mi", "み"), RomajiRule("chi", "ち")))
+        val engine = BasicSkkEngine(Dictionary(), RegistrationPolicy(enabled = true), romanRuleSet = rules)
         engine.dispatch(BasicSkkAction.Text("Michi "))
 
         val body = engine.dispatch(BasicSkkAction.Text("q l>", interpretCommands = false))

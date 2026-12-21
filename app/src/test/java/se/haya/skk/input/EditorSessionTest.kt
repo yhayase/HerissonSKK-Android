@@ -718,7 +718,7 @@ class EditorSessionTest {
         ), false)
     }
 
-    @Test fun `画面確定は予測があっても混在文字と未消化ローマ字を表示どおりに確定する`() {
+    @Test fun `画面確定は予測があっても混在文字を保持し終端規則を適用する`() {
         val inputs = listOf(
             listOf(BasicSkkAction.StartTouchReading(), BasicSkkAction.TouchText("か")),
             listOf(BasicSkkAction.StartTouchReading(), BasicSkkAction.TouchText("APIの設定１２ｶﾅ")),
@@ -738,7 +738,8 @@ class EditorSessionTest {
             assertEquals(if (BasicSkkAction.StartTouchReading(InputMode.KATAKANA) in actions) "書ク" else "書く",
                 current.view.prediction?.items?.first()?.committedText)
             assertTrue(current.handleTouchPrimary())
-            assertEquals(displayed, connection.editable.toString())
+            val expected = if (BasicSkkAction.Text("ten", interpretCommands = false) in actions) "てん" else displayed
+            assertEquals(expected, connection.editable.toString())
             assertEquals(InputPhase.IDLE, current.engine.state.phase)
             assertTrue(connection.editorActions.isEmpty())
         }

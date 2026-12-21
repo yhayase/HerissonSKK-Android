@@ -711,7 +711,7 @@ class EditorSessionEditingTest {
             assertEquals(0, f.connection.queries)
         }
         val f = Fixture()
-        assertTrue(f.session.handle(BasicSkkAction.Text("K")))
+        assertTrue(f.session.handle(BasicSkkAction.Text("Ka")))
         assertEquals(1, f.connection.queries)
         assertTrue(f.left())
         f.run()

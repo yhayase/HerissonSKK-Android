@@ -28,9 +28,9 @@ class Romanizer(private val ruleSet: RomanRuleSet = RomanRuleSet.standard) {
         }
     }
 
-    /** 終端規則を適用し、適用できない未消化文字はそのまま返します。 */
+    /** 終端規則を適用し、完成しない残余は破棄します。 */
     fun finish(): String = buildString {
-        append(resolve())
+        append(resolve(discardUnmatched = true))
         while (pending.isNotEmpty()) {
             val exact = ruleSet.exact(pending)
             when {
@@ -41,10 +41,9 @@ class Romanizer(private val ruleSet: RomanRuleSet = RomanRuleSet.standard) {
                 exact != null -> {
                     append(exact.output)
                     pending = exact.remaining
-                    append(resolve())
+                    append(resolve(discardUnmatched = true))
                 }
                 else -> {
-                    append(pending)
                     pending = ""
                 }
             }
@@ -66,7 +65,11 @@ class Romanizer(private val ruleSet: RomanRuleSet = RomanRuleSet.standard) {
     /** 現在の保留列を、未知文字をそのまま出さずに終端規則で確定できるかを返します。 */
     fun canFinishPending(): Boolean = pending.isNotEmpty() && ruleSet.exact(pending) != null
 
-    private fun resolve(retryCharacter: Char? = null): String = buildString {
+    /** 現在の未消化入力を終端処理すると、何らかの文字が出力されるかを返します。 */
+    fun hasPendingTerminalOutput(): Boolean = pending.isNotEmpty() &&
+        Romanizer(ruleSet).also { it.pending = pending }.finish().isNotEmpty()
+
+    private fun resolve(retryCharacter: Char? = null, discardUnmatched: Boolean = false): String = buildString {
         var rewrites = 0
         var canRetryCharacter = retryCharacter != null
         while (pending.isNotEmpty()) {
@@ -82,7 +85,7 @@ class Romanizer(private val ruleSet: RomanRuleSet = RomanRuleSet.standard) {
 
             val completedPrefix = ruleSet.longestCompletedPrefix(pending)
             if (completedPrefix != null) {
-                append(completedPrefix.output)
+                append(completedPrefix.terminalOutput ?: completedPrefix.output)
                 val unconsumed = pending.drop(completedPrefix.input.length)
                 pending = completedPrefix.remaining + unconsumed
                 if (unconsumed.isEmpty()) canRetryCharacter = false
@@ -94,7 +97,7 @@ class Romanizer(private val ruleSet: RomanRuleSet = RomanRuleSet.standard) {
                 canRetryCharacter = false
                 continue
             }
-            append(pending.first())
+            if (!discardUnmatched) append(pending.first())
             pending = pending.drop(1)
         }
     }

@@ -143,7 +143,7 @@ class RomanRuleSet private constructor(
     internal fun hasLongerPrefix(value: String): Boolean = value in longerPrefixes
     internal fun longestCompletedPrefix(value: String): RomajiRule? =
         (minOf(value.length - 1, MAX_INPUT_LENGTH) downTo 1).firstNotNullOfOrNull { length ->
-            byInput[value.substring(0, length)]?.takeIf { it.terminalOutput == null }
+            byInput[value.substring(0, length)]
         }
 
     companion object {

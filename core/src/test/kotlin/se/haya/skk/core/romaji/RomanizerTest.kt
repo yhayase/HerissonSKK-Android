@@ -30,13 +30,13 @@ class RomanizerTest {
     }
 
     @Test
-    fun `終端は n だけをんにし未知の k と ky を保存する`() {
+    fun `終端は n だけをんにし未完成の k と ky を破棄する`() {
         val romanizer = Romanizer()
 
         romanizer.feed("k")
-        assertEquals("k", romanizer.finish())
+        assertEquals("", romanizer.finish())
         romanizer.feed("ky")
-        assertEquals("ky", romanizer.finish())
+        assertEquals("", romanizer.finish())
     }
 
     @Test
