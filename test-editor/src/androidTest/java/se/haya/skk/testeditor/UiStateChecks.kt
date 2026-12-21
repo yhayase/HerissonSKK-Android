@@ -5,6 +5,9 @@ import android.app.UiAutomation
 import android.graphics.Rect
 import android.os.SystemClock
 import android.util.Log
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
@@ -59,6 +62,17 @@ internal fun UiDevice.awaitInitialImeKey(
         "表示要求=$showRequested、候補キー=$lastKeys、窓=${automation.windowObservation()}",
         started, INITIAL_TOUCH_IME_TIMEOUT_MS))
     return checkNotNull(key)
+}
+
+/** 注釈窓を閉じる Back の送信結果を確認します。閉鎖は呼び出し側で観測します。 */
+internal fun UiAutomation.injectAnnotationBack() {
+    // 注釈窓の閉鎖では UiDevice.pressBack() が待つ UI イベントが通知されないことがあります。
+    val backDown = SystemClock.uptimeMillis()
+    for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+        val event = KeyEvent(backDown, SystemClock.uptimeMillis(), action, KeyEvent.KEYCODE_BACK,
+            0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD)
+        assertTrue(injectInputEvent(event, true))
+    }
 }
 
 /** 画面要素一つでは表せない状態を UI Automator の期限付き待機で観測します。 */
