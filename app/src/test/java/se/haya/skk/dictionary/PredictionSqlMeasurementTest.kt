@@ -129,7 +129,7 @@ class PredictionSqlMeasurementTest {
                     }
                     fun dictionary(source: BasicSkkDictionary) = AsyncPredictionDictionary(source, direct, direct,
                         { AsyncPredictionRevision(1, 1, 1) }, predictionHistoryAllowed = false) { _, _ -> }
-                    dictionary(delegate).use { dictionary ->
+                    val coldResult = dictionary(delegate).use { dictionary ->
                         val before = repository.readStats.prefixReads
                         val (result, selects) = PredictionSelectCountingShadow.measure { dictionary.predict(query) }
                         assertEquals(PredictionSearchResult.ConfirmedEmpty, result)
@@ -141,6 +141,7 @@ class PredictionSqlMeasurementTest {
                             "preflight_calls=$probes repository_reads=${repository.readStats.prefixReads - before} select_requests=$selects")
                         assertEquals(result, dictionary.predict(query))
                         assertEquals(2, probes)
+                        result
                     }
                     // 別の入力セッションでも公開辞書の空キャッシュを再利用します。
                     calls = 0
@@ -156,12 +157,20 @@ class PredictionSqlMeasurementTest {
                         println("PREDICTION_SQL prefixes=${screen.prefixes.size} cache=warm dictionary_calls=$calls " +
                             "preflight_calls=$probes repository_reads=0 select_requests=$selects")
                     }
-                    // 空判定を使わない経路とも結果を比較します。
-                    val baseline = object : BasicSkkDictionary by manager {
-                        override fun confirmedEmptyPredictions(queries: List<PredictionQuery>) = emptySet<PredictionQuery>()
-                    }
-                    dictionary(baseline).use {
-                        assertEquals(PredictionSearchResult.ConfirmedEmpty, it.predict(query))
+                    // 空判定を使わず、独立した辞書キャッシュで全分岐を検索した結果とも比較します。
+                    SQLiteDictionaryRepository(context, name).use { baselineRepository ->
+                        DictionaryManager(baselineRepository, direct, direct).use { baselineManager ->
+                            baselineManager.loadAsync()
+                            assertTrue(baselineManager.status is DictionaryManagerStatus.Ready)
+                            val baseline = object : BasicSkkDictionary by baselineManager {
+                                override fun confirmedEmptyPredictions(queries: List<PredictionQuery>) = emptySet<PredictionQuery>()
+                            }
+                            dictionary(baseline).use {
+                                val before = baselineRepository.readStats.prefixReads
+                                assertEquals(coldResult, it.predict(query))
+                                assertEquals(50L, baselineRepository.readStats.prefixReads - before)
+                            }
+                        }
                     }
                 } finally {
                     manager.close()
