@@ -33,6 +33,20 @@ class ServiceConfigurationTest {
         }))
     }
 
+    @Test fun `右下ラベルは待機ローマ字の終端出力と読みの状態で変わる`() {
+        val service = SkkInputMethodService()
+        val info = android.view.inputmethod.EditorInfo().apply {
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+        }
+        for ((typed, expected) in listOf("k" to "検索", "ky" to "検索", "n" to "確定", "K" to "確定", "/ky" to "確定")) {
+            val connection = android.view.inputmethod.BaseInputConnection(android.view.View(RuntimeEnvironment.getApplication()), true)
+            android.text.Selection.setSelection(connection.editable, 0)
+            val current = se.haya.skk.input.EditorSession(1, connection, false, true, 0, 0)
+            current.handle(se.haya.skk.core.BasicSkkAction.Text(typed))
+            assertEquals(typed, expected, service.touchPrimaryActionLabel(current, info))
+        }
+    }
+
     @Test fun imeRequiresSystemBindingPermissionAndAppHasNetworkPermission() {
         val context = RuntimeEnvironment.getApplication()
         val service = context.packageManager.queryIntentServices(Intent("android.view.InputMethod").setPackage(context.packageName), 0).single().serviceInfo

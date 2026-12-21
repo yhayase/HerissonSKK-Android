@@ -1540,12 +1540,14 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             current.view.prediction?.phase == se.haya.skk.core.PredictionPhase.READING || current.view.candidate != null ||
                 current.view.registration?.innerCandidate != null || current.view.registration?.innerComposing != null ||
                 current.engine.state.phase != se.haya.skk.core.InputPhase.IDLE))
-        touchKeyboardView?.updatePrimaryAction(when {
-            current?.protectedInput != true && current?.view?.registration != null &&
-                current.view.registration?.innerCandidate == null && current.view.registration?.innerComposing == null -> "登録"
-            current?.protectedInput != true && current?.hasComposition == true -> "確定"
-            else -> primaryEditorActionLabel(currentInputEditorInfo)
-        }, enabled = touchPrimaryActionAvailable(current))
+        touchKeyboardView?.updatePrimaryAction(touchPrimaryActionLabel(current), enabled = touchPrimaryActionAvailable(current))
+    }
+
+    internal fun touchPrimaryActionLabel(current: EditorSession?, editorInfo: EditorInfo? = currentInputEditorInfo): String = when {
+        current?.protectedInput != true && current?.view?.registration != null &&
+            current.view.registration?.innerCandidate == null && current.view.registration?.innerComposing == null -> "登録"
+        current?.touchPrimaryConfirmsComposition == true -> "確定"
+        else -> primaryEditorActionLabel(editorInfo)
     }
 
     internal fun primaryEditorActionLabel(editorInfo: EditorInfo?): String {

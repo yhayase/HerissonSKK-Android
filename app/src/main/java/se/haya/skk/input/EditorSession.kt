@@ -722,7 +722,12 @@ class EditorSession(
         return changed
     }
 
-    /** 右下キーは未確定状態だけを確定し、その同じ押下を入力先アクションへ続けません。 */
+    /** 右下キーで確定する内容があるかを、表示と操作で共通に判定します。 */
+    val touchPrimaryConfirmsComposition: Boolean
+        get() = !protectedInput && (view.registration != null || view.deletion != null ||
+            engine.state.phase != InputPhase.IDLE || engine.currentPendingHasTerminalOutput)
+
+    /** 確定内容がない待機ローマ字は取り除いてから、同じ押下で入力先へ進みます。 */
     fun handleTouchPrimary(): Boolean {
         if (deferTouchSemantic(::handleTouchPrimary)) return true
         if (!active || failed) return false
@@ -735,7 +740,7 @@ class EditorSession(
                 engine.state.pendingRomaji.isNotEmpty() -> BasicSkkAction.Enter
             else -> return dispatchEditorEnter()
         }
-        return handleTouch(action, forwardConfirmedEnter = false)
+        return handleTouch(action, forwardConfirmedEnter = !touchPrimaryConfirmsComposition)
     }
 
     /** 画面の文字は通常変換中の候補ラベルとして解釈せず、ページ先頭確定後に一度だけ処理します。 */
@@ -898,8 +903,9 @@ class EditorSession(
 
     private fun shouldForwardConfirmedEnter(): Boolean =
         engine.state.registrationDepth == 0 && !engine.state.registrationSaving &&
-            view.deletion == null && !confirmOnlyEnter &&
-            (engine.state.phase != InputPhase.IDLE || engine.state.pendingRomaji.isNotEmpty())
+            view.deletion == null &&
+            if (engine.state.phase == InputPhase.IDLE) engine.state.pendingRomaji.isNotEmpty()
+            else !confirmOnlyEnter
 
     private fun handleReady(action: BasicSkkAction, afterAcknowledgment: ((() -> Unit) -> Unit)? = null,
         fromCandidateRow: Boolean = false): Boolean {

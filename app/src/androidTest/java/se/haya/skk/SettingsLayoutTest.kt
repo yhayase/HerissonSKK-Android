@@ -119,7 +119,7 @@ class SettingsLayoutTest {
         assertBasicPage(
             page = "確定と改行",
             label = "Enterで確定だけ行う",
-            summary = "オフの場合、確定後に改行します",
+            summary = "物理キーで変換の読み・候補を確定したとき、改行・送信・検索を行いません",
         )
         assertBasicPage(
             page = "画面キーボードとモード表示",

@@ -55,6 +55,12 @@ class ScreenPredictionIntegrationTest {
         var deletions = 0
         var composingWrites = 0
         var commits = 0
+        val editorActions = mutableListOf<Int>()
+
+        override fun performEditorAction(editorAction: Int): Boolean {
+            editorActions += editorAction
+            return true
+        }
 
         override fun getEditable(): android.text.Editable = checkNotNull(super.getEditable())
 
@@ -104,7 +110,8 @@ class ScreenPredictionIntegrationTest {
         pageSize: Int = 64, builtIn: Boolean = false, extraTerms: Map<String, String> = emptyMap(),
         romanRules: RomanRuleSet = RomanRuleSet.standard, dynamicCompletion: Boolean = false,
         registration: Boolean = false, physicalOptions: PredictionOptions = PredictionOptions.TRADITIONAL,
-        touchOptions: PredictionOptions = PredictionOptions.EXTENDED) {
+        touchOptions: PredictionOptions = PredictionOptions.EXTENDED,
+        editorAction: Int = android.view.inputmethod.EditorInfo.IME_ACTION_NONE, confirmOnlyEnter: Boolean = false) {
         val connection = Connection().also {
             it.editable.append(initial)
             Selection.setSelection(it.editable, initial.length)
@@ -162,6 +169,7 @@ class ScreenPredictionIntegrationTest {
             },
             candidatePageSizeProvider = { pageSize }, dictionaryExecutor = background, callbackExecutor = callbacks,
             touchPredictionOptions = touchOptions, physicalPredictionOptions = physicalOptions,
+            touchEditorAction = editorAction, confirmOnlyEnter = confirmOnlyEnter,
         ).also { it.setTouchCandidatePresentation(true) }
 
         val text: String get() = connection.editable.toString()
@@ -546,6 +554,24 @@ class ScreenPredictionIntegrationTest {
             f.session.handle(BasicSkkAction.CompleteForward)
             if (confirm == BasicSkkAction.Enter) f.session.handleHardwareEnter() else f.session.handle(confirm)
             assertEquals(if (confirm is BasicSkkAction.Text) "赤あ" else "赤", f.text)
+            assertEquals("赤", f.history.single().first.surface)
+        }
+    }
+
+    @Test fun `物理Enterは終端出力のない残余でも選択済み予測候補を優先する`() {
+        for (confirmOnly in listOf(false, true)) {
+            val f = Fixture(extraTerms = mapOf("あか" to "赤"), physicalOptions = PredictionOptions.EXTENDED,
+                editorAction = android.view.inputmethod.EditorInfo.IME_ACTION_SEND, confirmOnlyEnter = confirmOnly)
+            f.session.handle(BasicSkkAction.Text("ak"))
+            f.drain()
+            assertTrue(f.session.hasComposition)
+            assertFalse(f.session.touchPrimaryConfirmsComposition)
+            f.session.handle(BasicSkkAction.CompleteForward)
+            assertEquals(0, f.session.physicalPredictionSelectedIndex)
+            assertTrue(f.session.handleHardwareEnter())
+            assertEquals("赤", f.text)
+            assertTrue(f.connection.editorActions.isEmpty())
+            assertEquals(-1, BaseInputConnection.getComposingSpanStart(f.connection.editable))
             assertEquals("赤", f.history.single().first.surface)
         }
     }
