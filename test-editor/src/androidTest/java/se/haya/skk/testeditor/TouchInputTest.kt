@@ -655,6 +655,58 @@ class TouchInputTest {
         }
     }
 
+    @Test fun pendingRomajiConfirmDoesNotSendEditorAction() {
+        launch().use { scenario ->
+            val editor = scenario.editorStartingWith("送信")
+            val counter = scenario.actionCounter()
+            requestKeyboard(editor)
+            touchRomaji("ka")
+            awaitText(editor, "か")
+            touchRomaji("n")
+            awaitText(editor, "かn")
+            tap("確定")
+            awaitText(editor, "かん")
+            awaitNoComposition(editor)
+            awaitText(counter, "入力先への Enter／アクション: 0 回")
+        }
+    }
+
+    @Test fun pendingRomajiTouchBoundariesInMultilineEditor() {
+        launch().use { scenario ->
+            val editor = scenario.editorStartingWith("複数行 A")
+            requestKeyboard(editor)
+            tap("k")
+            tap("123")
+            tap("1")
+            awaitText(editor, "1")
+            awaitNoComposition(editor)
+            tap("ABC")
+            touchRomaji("k")
+            tap("⏎")
+            awaitText(editor, "1\n")
+            awaitNoComposition(editor)
+            touchRomaji("ky")
+            tap("⏎")
+            awaitText(editor, "1\n\n")
+            awaitNoComposition(editor)
+        }
+    }
+
+    @Test fun pendingConsonantTouchSendsEditorActionOnce() {
+        for (label in listOf("送信", "検索")) {
+            launch().use { scenario ->
+                val editor = scenario.editorStartingWith(label)
+                val counter = scenario.actionCounter()
+                requestKeyboard(editor)
+                tap("k")
+                tap(label)
+                awaitText(editor, "")
+                awaitNoComposition(editor)
+                awaitText(counter, "入力先への Enter／アクション: 1 回")
+            }
+        }
+    }
+
     @Test fun quickFlickTypesUppercaseAndFirstPageSymbolsWithoutGuideDelay() {
         launch().use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")

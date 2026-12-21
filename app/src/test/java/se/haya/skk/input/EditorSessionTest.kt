@@ -135,6 +135,22 @@ class EditorSessionTest {
         }
     }
 
+    @Test fun `物理Enterの確定のみ設定は読みと英数略語に適用する`() {
+        for (confirmOnly in listOf(false, true)) {
+            for ((typed, expected) in listOf("A" to "あ", "/API" to "API")) {
+                val connection = Connection()
+                val current = session(connection, editorAction = EditorInfo.IME_ACTION_SEND,
+                    confirmOnlyEnter = confirmOnly)
+                current.type(typed)
+                assertTrue(current.handleHardwareEnter())
+                assertEquals(expected, connection.editable.toString())
+                assertEquals(if (confirmOnly) emptyList<Int>() else listOf(EditorInfo.IME_ACTION_SEND),
+                    connection.editorActions)
+                assertEquals(-1, BaseInputConnection.getComposingSpanStart(connection.editable!!))
+            }
+        }
+    }
+
     @Test fun `インラインBackspaceは候補を確定してから末尾一書記素を削除する`() {
         for (suffix in listOf("👩‍👩‍👧‍👦", "😀", "a\u0301")) {
             val connection = Connection()
