@@ -1,8 +1,16 @@
 import unittest
+import importlib.util
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest import mock
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent / "prediction"))
 from parse_measurement import parse
+import emulator_state
+spec = importlib.util.spec_from_file_location("measurement_runner", Path(__file__).parent / "prediction/run_measurement.py")
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
 
 
 class ParseMeasurementTest(unittest.TestCase):
@@ -52,6 +60,29 @@ class ParseMeasurementTest(unittest.TestCase):
             parse(log.replace('vocabulary_ready=true', 'vocabulary_ready=false'), trial)
         with self.assertRaises(ValueError):
             parse(log + '\nI SKKP: CANDIDATES trial=' + trial + ' pid=42 time_ms=91 count=1', trial)
+
+class MeasurementImeTest(unittest.TestCase):
+    def test_late_registration(self):
+        ime = 'se.haya.skk.benchmark/se.haya.skk.SkkInputMethodService'
+        adb = mock.Mock(side_effect=['', ime, '', '', ime, '', 'old', ime, ime, ime])
+        with redirect_stdout(StringIO()), mock.patch.object(emulator_state.time, 'sleep'):
+            runner.select_test_ime(adb, ime)
+        self.assertEqual([call.args[2] for call in adb.call_args_list
+                          if call.args[1:3] in (('ime', 'enable'), ('ime', 'set'))], ['enable', 'set'])
+
+    def test_hardware_keyboard_setting_is_observed(self):
+        adb = mock.Mock(side_effect=["", "0", "1"])
+        with mock.patch.object(emulator_state.time, "sleep"):
+            runner.enable_ime_with_hardware_keyboard(adb)
+        self.assertEqual(adb.call_count, 3)
+        adb.assert_any_call("shell", "settings", "put", "secure", "show_ime_with_hard_keyboard", "1")
+
+    def test_registration_timeout_does_not_select(self):
+        adb = mock.Mock(return_value='other')
+        with mock.patch.object(emulator_state.time, 'monotonic', side_effect=[0, 0, 16, 16]):
+            with self.assertRaisesRegex(RuntimeError, 'IME の登録'):
+                runner.select_test_ime(adb, 'target')
+        adb.assert_called_once_with('shell', 'ime', 'list', '-a', '-s', timeout=15)
 
 if __name__ == '__main__':
     unittest.main()

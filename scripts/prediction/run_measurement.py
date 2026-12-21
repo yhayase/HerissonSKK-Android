@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import signal
+import sys
 from pathlib import Path
 import subprocess
 import tarfile
@@ -15,6 +16,8 @@ import time
 from parse_measurement import parse, TRIAL
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'scripts'))
+from emulator_state import select_test_ime, time_left, wait_for_state
 spec = importlib.util.spec_from_file_location('pinned_e2e', ROOT / 'scripts/run-pinned-android-e2e.py')
 e2e = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(e2e)
@@ -22,6 +25,14 @@ spec.loader.exec_module(e2e)
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def enable_ime_with_hardware_keyboard(adb):
+    adb("shell", "settings", "put", "secure", "show_ime_with_hard_keyboard", "1")
+    wait_for_state("ハードウェアキーボード接続時の IME 表示", "1",
+                   lambda end: adb("shell", "settings", "get", "secure",
+                                   "show_ime_with_hard_keyboard", timeout=time_left(end)).strip(),
+                   lambda value: value == "1")
 
 
 def execute(args):
@@ -48,18 +59,15 @@ def execute(args):
         editor = source / 'test-editor/build/outputs/apk/debug/test-editor-debug.apk'
         (report / 'provenance.json').write_text(json.dumps({'commit': commit, 'source_archive_sha256': source_sha256, 'patch_sha256': digest(patch), 'app_sha256': digest(app), 'editor_sha256': digest(editor)}, indent=2) + '\n')
         def measure(device, device_env, output):
-            def adb(*command):
-                return subprocess.run([*map(str, device), *map(str, command)], env=device_env, check=True, capture_output=True, text=True, timeout=60).stdout
+            def adb(*command, timeout=60):
+                return subprocess.run([*map(str, device), *map(str, command)], env=device_env, check=True, capture_output=True, text=True, timeout=timeout).stdout
             adb('install', '-r', app)
             adb('install', '-r', editor)
             adb('shell', 'setprop', 'debug.skk.trial', args.trial)
             adb('shell', 'am', 'force-stop', 'se.haya.skk.benchmark')
             adb('shell', 'am', 'force-stop', 'se.haya.skk.testeditor')
-            adb('shell', 'ime', 'enable', 'se.haya.skk.benchmark/se.haya.skk.SkkInputMethodService')
-            ime = 'se.haya.skk.benchmark/se.haya.skk.SkkInputMethodService'
-            adb('shell', 'ime', 'set', ime)
-            if adb('shell', 'settings', 'get', 'secure', 'default_input_method').strip() != ime:
-                raise RuntimeError('測定用 IME の選択に失敗しました')
+            select_test_ime(adb, 'se.haya.skk.benchmark/se.haya.skk.SkkInputMethodService')
+            enable_ime_with_hardware_keyboard(adb)
             adb('logcat', '-c')
             adb('shell', 'am', 'start', '-n', 'se.haya.skk.testeditor/.InputTestActivity', '--ez', 'prediction_measurement', 'true', '--ez', 'se.haya.skk.testeditor.SUPPRESS_LEARNING', 'true')
             deadline = time.monotonic() + 120
