@@ -48,6 +48,7 @@ internal class AsyncPredictionDictionary(
     private val callbackExecutor: Executor,
     private val currentRevision: () -> AsyncPredictionRevision,
     private val predictionHistoryAllowed: Boolean = true,
+    private val screenRanker: Lazy<ScreenPredictionRanker> = sharedScreenRanker,
     private val onReady: (AsyncPredictionRevision, PredictionQuery) -> Unit,
 ) : BasicSkkDictionary by delegate, Closeable {
     override fun predictionHistory(prefix: String, previousWord: String?, exact: Boolean) =
@@ -214,7 +215,7 @@ internal class AsyncPredictionDictionary(
         val screen = checkNotNull(query.screen)
         if (screen.typed.isEmpty()) {
             if (!screen.options.continuation) return PredictionSearchResult.ConfirmedEmpty
-            val ranked = screenRanker.rank(screen, history = loadScreenHistory(screen, listOf("")))
+            val ranked = loadScreenRanker().rank(screen, history = loadScreenHistory(screen, listOf("")))
             val kind = ranked.zeroKind
             val show = kind == ScreenPredictionZeroKind.CONTEXT || kind == ScreenPredictionZeroKind.SENTENCE_OPENING
             return if (show) ranked.asSearchResult() else PredictionSearchResult.ConfirmedEmpty
@@ -239,8 +240,17 @@ internal class AsyncPredictionDictionary(
             }
         }
         PredictionCancellation.check()
-        val ranked = screenRanker.rank(screen, skk, loadScreenHistory(screen, prefixes)).asSearchResult()
+        val ranked = loadScreenRanker().rank(screen, skk, loadScreenHistory(screen, prefixes)).asSearchResult()
         return if (ranked == PredictionSearchResult.ConfirmedEmpty) budgetFailure ?: ranked else ranked
+    }
+
+    private fun loadScreenRanker(): ScreenPredictionRanker {
+        PredictionCancellation.check()
+        // 共通語彙は入力版に依存しないため、初回読込だけ独立した中止スコープで完了させます。
+        val ranker = if (screenRanker.isInitialized()) screenRanker.value
+            else PredictionCancellation().run { screenRanker.value }
+        PredictionCancellation.check()
+        return ranker
     }
 
     private fun loadScreenHistory(screen: ScreenPredictionQuery, prefixes: List<String>): List<PredictionHistoryEntry> {
@@ -379,6 +389,6 @@ internal class AsyncPredictionDictionary(
         const val MAX_DEFERRED_RETRIES = 256
         const val MAX_ENTRIES = 8
         const val MAX_RETAINED_CHARS = 512L * 1024
-        val screenRanker by lazy(ScreenPredictionRanker::load)
+        val sharedScreenRanker = lazy(ScreenPredictionRanker::load)
     }
 }
