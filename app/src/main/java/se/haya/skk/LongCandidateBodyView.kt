@@ -9,6 +9,7 @@ import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.ListView
 import android.widget.TextView
+import se.haya.skk.input.KeyboardColors
 
 /** 極端な長文だけは有限サイズの行を再利用し、全文を一度にレイアウトしません。 */
 internal class LongCandidateBodyView(
@@ -29,13 +30,13 @@ internal class LongCandidateBodyView(
             override fun getView(position: Int, recycled: View?, parent: ViewGroup): View =
                 ((recycled as? TextView) ?: TextView(context).apply {
                     textSize = CandidateStatusView.CANDIDATE_TEXT_SP
-                    setTextColor(0xff202124.toInt())
                     isFocusable = false
                     maxLines = Int.MAX_VALUE
                     ellipsize = null
                     breakStrategy = LineBreaker.BREAK_STRATEGY_SIMPLE
                     hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
                 }).apply {
+                    setTextColor(KeyboardColors.resolve(context).text)
                     text = getItem(position)
                     if (underline) paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
                     else paintFlags = paintFlags and Paint.UNDERLINE_TEXT_FLAG.inv()

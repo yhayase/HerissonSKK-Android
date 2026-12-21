@@ -20,10 +20,12 @@ internal class PrimaryActionButton(context: Context) : Button(context) {
     private val path = Path()
 
     internal fun setActionLabel(label: String) {
+        val visibleLabel = if (label == "送信" || label == "検索") "" else label
+        val changed = actionLabel != label
         actionLabel = label
-        contentDescription = label
-        text = if (label == "送信" || label == "検索") "" else label
-        invalidate()
+        if (contentDescription != label) contentDescription = label
+        if (text.toString() != visibleLabel) text = visibleLabel
+        if (changed) invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {

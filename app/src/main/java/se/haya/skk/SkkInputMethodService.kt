@@ -1676,7 +1676,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     private fun applyPresentationMode(touch: Boolean) {
         if (touch && physicalHostNeedsVisibilityRequest() && physicalHostRequested) setPhysicalHostShown(false)
         val keyboard = touchKeyboardView
-        if (keyboard != null && (keyboard.visibility == View.VISIBLE) != touch) {
+        val visibilityChanged = keyboard != null && (keyboard.visibility == View.VISIBLE) != touch
+        if (visibilityChanged) {
             session?.clearTouchComposition()
         }
         session?.setTouchCandidatePresentation(touch)
@@ -1688,7 +1689,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             dismissTouchRegistrationModal()
         } else physicalPopup?.dismiss()
         if (annotationConnection != null && cursorMonitorTouch != touch) clearInlineAnnotation()
-        inputHost?.requestLayout()
+        if (visibilityChanged) inputHost?.requestLayout()
     }
 
     private fun isImeSwitchGesture(event: KeyEvent): Boolean =

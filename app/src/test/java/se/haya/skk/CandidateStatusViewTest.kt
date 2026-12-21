@@ -424,6 +424,67 @@ class CandidateStatusViewTest {
             laidOut(registrationCapacity, withRows).canScrollVertically(1))
     }
 
+    @Test @Config(sdk = [26, 30, 35], qualifiers = "night")
+    fun `夜間の長文候補は新規行と再利用行の両方で文字色を保つ`() {
+        val context = RuntimeEnvironment.getApplication()
+        val view = CandidateStatusView(context)
+        view.show(CandidateStatusPresentation(""))
+        val longText = "長".repeat(LongCandidateBodyView.CHUNK_SIZE + 1)
+        val presentation = CandidateStatusPresentation("", menuItems = listOf(CandidateMenuItem(' ', longText)))
+        view.show(presentation)
+        val body = descendants(view).filterIsInstance<LongCandidateBodyView>().single()
+        val color = se.haya.skk.input.KeyboardColors.resolve(context).text
+        assertEquals(0xffeeeeee.toInt(), color)
+        val row = body.adapter.getView(0, null, body) as TextView
+        assertEquals(color, row.currentTextColor)
+        row.setTextColor(android.graphics.Color.BLACK)
+        val recycled = body.adapter.getView(1, row, body) as TextView
+        assertSame(row, recycled)
+        assertEquals(color, recycled.currentTextColor)
+        assertEquals("長", recycled.text.toString())
+    }
+
+    @Test @Config(sdk = [26, 30, 35], qualifiers = "notnight")
+    fun `同じ表示では色や候補を再設定せず色の設定変更と新しい候補を反映する`() {
+        val context = RuntimeEnvironment.getApplication()
+        val view = CandidateStatusView(context)
+        val presentation = CandidateStatusPresentation("", menuItems = listOf(CandidateMenuItem(' ', "候補")),
+            showPageControls = true, canPreviousPage = true)
+        fun tile(label: String) = descendants(view).single { it.contentDescription == label }
+        view.show(presentation)
+        val previous = descendants(view).filterIsInstance<Button>()
+            .single { it.contentDescription == "前の候補ページ" }
+        val background = previous.background
+        val candidate = tile("候補")
+        view.show(presentation)
+        assertSame(background, previous.background)
+        assertSame(candidate, tile("候補"))
+
+        val changed = presentation.copy(menuItems = listOf(CandidateMenuItem(' ', "新候補")))
+        view.show(changed)
+        val newCandidate = tile("新候補") as android.view.ViewGroup
+        assertTrue(candidate !== newCandidate)
+        assertEquals(android.graphics.Color.BLACK, (newCandidate.getChildAt(0) as TextView).currentTextColor)
+        assertSame(background, previous.background)
+
+        val originalQualifiers = RuntimeEnvironment.getQualifiers()
+        try {
+            RuntimeEnvironment.setQualifiers("+night")
+            view.show(changed)
+            assertTrue(background !== previous.background)
+            assertEquals(0xffeeeeee.toInt(), previous.currentTextColor)
+            assertEquals(0xffeeeeee.toInt(), (tile("新候補") as android.view.ViewGroup)
+                .let { (it.getChildAt(0) as TextView).currentTextColor })
+            val nightBackground = previous.background
+            view.show(changed.copy(menuItems = listOf(CandidateMenuItem(' ', "夜間候補"))))
+            assertEquals(0xffeeeeee.toInt(), ((tile("夜間候補") as android.view.ViewGroup)
+                .getChildAt(0) as TextView).currentTextColor)
+            assertSame(nightBackground, previous.background)
+        } finally {
+            RuntimeEnvironment.setQualifiers(originalQualifiers)
+        }
+    }
+
     @Test fun `無効なページ三角は文字自体をグレー表示する`() {
         val view = CandidateStatusView(RuntimeEnvironment.getApplication())
         val disabled = CandidateStatusPresentation("", menuItems = listOf(CandidateMenuItem('a', "候補")),
