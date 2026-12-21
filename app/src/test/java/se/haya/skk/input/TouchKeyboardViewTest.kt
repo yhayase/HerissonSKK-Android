@@ -73,6 +73,56 @@ class TouchKeyboardViewTest {
         }
     }
 
+    @Test fun `同じ描画状態ではキーの文字を書き換えず再構築後も状態を保つ`() {
+        for (layout in ScreenKeyboardLayout.entries) {
+            val view = view().apply { configure(TouchKeyboardSettings(layout = layout)) }
+            // 分割QWERTYも空白・変換キーの更新を通します。
+            measureWideQwerty(view)
+            fun update() {
+                view.updateMode(InputMode.HIRAGANA, enabled = false)
+                view.updateReadingConversion(true)
+                view.updateShiftPending(true)
+                view.updateSpaceAction(true)
+                view.updatePrimaryAction("検索", enabled = false)
+            }
+            update()
+            val primary = buttons(view).filterIsInstance<PrimaryActionButton>().single()
+            val reading = buttons(view).filterIsInstance<ReadingModeButton>().singleOrNull()
+            var textChanges = 0
+            buttons(view).forEach { it.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { textChanges++ }
+                override fun afterTextChanged(s: android.text.Editable?) {}
+            }) }
+            repeat(3) { update() }
+            assertEquals(0, textChanges)
+            assertFalse(primary.isEnabled)
+            assertEquals("検索", primary.contentDescription)
+            if (layout == ScreenKeyboardLayout.TEN_KEY) {
+                assertNotNull(reading)
+                assertFalse(reading!!.isEnabled)
+                assertFalse(reading.showShift)
+            }
+            view.resetForEditorSession()
+            val rebuilt = buttons(view).filterIsInstance<PrimaryActionButton>().single()
+            assertNotSame(primary, rebuilt)
+            assertFalse(rebuilt.isEnabled)
+            assertEquals("検索", rebuilt.contentDescription)
+            assertEquals("", rebuilt.text.toString())
+            view.updateMode(InputMode.DIRECT, enabled = true)
+            view.updatePrimaryAction("⏎", enabled = true)
+            view.updateShiftPending(true)
+            view.updateSpaceAction(false)
+            assertTrue(rebuilt.isEnabled)
+            assertEquals("⏎", rebuilt.text.toString())
+            assertEquals("⏎", rebuilt.contentDescription)
+            buttons(view).filterIsInstance<ReadingModeButton>().forEach {
+                assertTrue(it.isEnabled)
+                assertTrue(it.showShift)
+            }
+        }
+    }
+
     @Test fun `両配列の設定操作は設定コマンドを一度送り入力文字を送らない`() {
         for (layout in ScreenKeyboardLayout.entries) {
             val commands = mutableListOf<TouchKeyboardCommand>()

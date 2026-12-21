@@ -91,7 +91,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
         readingButton?.isEnabled = enabled
         updateReadingIndicator()
     }
-    private var primary: Button? = null
+    private var primary: PrimaryActionButton? = null
     private var primaryLabel = "⏎"
     private var primaryEnabled = true
     init { orientation = VERTICAL; isMotionEventSplittingEnabled = false; rebuild() }
@@ -100,13 +100,20 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
     fun updatePrimaryAction(label: String, enabled: Boolean) {
         primaryLabel = label; primaryEnabled = enabled
         primary?.apply {
-            (this as? PrimaryActionButton)?.setActionLabel(label) ?: run { text = label; contentDescription = label }
-            updateSymbolWeight(); setTextColor(keyboardColors.text); isEnabled = enabled
+            setActionLabel(label)
+            updateSymbolWeight()
+            isEnabled = enabled
         }
     }
     fun updateSpaceAction(convert: Boolean) {
         spaceConverts = convert
-        spaceButton?.apply { text = if (convert) "変換" else "␣"; updateSymbolWeight(); contentDescription = if (convert) "変換" else "空白" }
+        spaceButton?.apply {
+            val label = if (convert) "変換" else "␣"
+            val description = if (convert) "変換" else "空白"
+            if (text.toString() != label) text = label
+            updateSymbolWeight()
+            if (contentDescription != description) contentDescription = description
+        }
     }
     override fun onDetachedFromWindow() { cancelTouches(); super.onDetachedFromWindow() }
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -160,8 +167,9 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
                 1 -> key(if (spaceConverts) "変換" else "␣") { send(TouchKeyboardCommand.SpaceOrConvert(controller.face == TenKeyController.Face.ALPHA && controller.wideAlpha)) }.also { spaceButton = it; it.contentDescription = if (spaceConverts) "変換" else "空白" }
                 2 -> readingKey()
                 else -> key(primaryLabel, supplied = PrimaryActionButton(context)) { action(BasicSkkAction.Enter) }.also {
-                    (it as PrimaryActionButton).setActionLabel(primaryLabel)
-                    primary = it; it.isEnabled = primaryEnabled
+                    val button = it as PrimaryActionButton
+                    button.setActionLabel(primaryLabel)
+                    primary = button; button.isEnabled = primaryEnabled
                 }
             }, params())
             addView(row, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
@@ -207,7 +215,8 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
             TenKeyController.Face.ALPHA -> "英字面"
             TenKeyController.Face.NUMBER -> "数字面"
         }
-        ViewCompat.setStateDescription(button, if (skkEnabled) "$face、自動読み開始${if (enabled) "オン" else "オフ"}、シフト${if (shiftPending) "オン" else "オフ"}、タップで読み開始・送り境界、長押しで自動読み開始切替" else "$face、読み操作無効")
+        val description = if (skkEnabled) "$face、自動読み開始${if (enabled) "オン" else "オフ"}、シフト${if (shiftPending) "オン" else "オフ"}、タップで読み開始・送り境界、長押しで自動読み開始切替" else "$face、読み操作無効"
+        if (ViewCompat.getStateDescription(button) != description) ViewCompat.setStateDescription(button, description)
     }
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     private fun readingKey(): Button {
@@ -558,8 +567,11 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
     }
     private fun Button.updateSymbolWeight() {
         // 記号のフォールバックフォントも、他のキートップに近い線幅へ揃えます。
-        paint.isFakeBoldText = text.toString() in setOf("⌫", "␣", "⇧", "⏎")
-        invalidate()
+        val bold = text.toString() in setOf("⌫", "␣", "⇧", "⏎")
+        if (paint.isFakeBoldText != bold) {
+            paint.isFakeBoldText = bold
+            invalidate()
+        }
     }
     private fun params() = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
@@ -683,9 +695,9 @@ internal class FlickGuideLayout(context: Context) : FrameLayout(context) {
 @android.annotation.SuppressLint("AppCompatCustomView")
 internal class ReadingModeButton(context: Context) : Button(context) {
     internal var showAuto = false
-        set(value) { field = value; invalidate() }
+        set(value) { if (field != value) { field = value; invalidate() } }
     internal var showShift = false
-        set(value) { field = value; invalidate() }
+        set(value) { if (field != value) { field = value; invalidate() } }
     private val symbolPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeJoin = Paint.Join.ROUND }
     private val arrowPath = Path()
     internal fun arrowBounds(): android.graphics.RectF {

@@ -382,7 +382,7 @@ internal class TouchKeyboardView(
     private val refreshGuides = mutableListOf<() -> Unit>()
     private val shiftButtons = mutableListOf<Button>()
     private var modeButton: Button? = null
-    private var primaryButton: Button? = null
+    private var primaryButton: PrimaryActionButton? = null
     private var inputMode: InputMode? = null
     private var modeEnabled = true
     private var primaryLabel = "⏎"
@@ -444,7 +444,8 @@ internal class TouchKeyboardView(
     private fun applyBottomInset() {
         val extra = if (keyboardSettings.layout == ScreenKeyboardLayout.TEN_KEY) keyboardSettings.tenKeyBottomPaddingDp
             else keyboardSettings.qwertyBottomPaddingDp
-        setPadding(0, 0, 0, if (charactersVisible) maxOf(dp(48), bottomInset) + dp(extra) else 0)
+        val bottom = if (charactersVisible) maxOf(dp(48), bottomInset) + dp(extra) else 0
+        if (paddingBottom != bottom) setPadding(0, 0, 0, bottom)
     }
 
     fun configurationChanged(settings: TouchKeyboardSettings = keyboardSettings,
@@ -469,8 +470,10 @@ internal class TouchKeyboardView(
         inputMode = mode
         modeEnabled = enabled
         modeButton?.apply {
-            text = modeLabel(mode)
-            contentDescription = "入力モード ${modeLabel(mode)}"
+            val label = modeLabel(mode)
+            if (text.toString() != label) text = label
+            val description = "入力モード $label"
+            if (contentDescription != description) contentDescription = description
             isEnabled = enabled
         }
         if (!enabled) { modeMenu?.dismiss(); modeMenu = null }
@@ -497,7 +500,7 @@ internal class TouchKeyboardView(
         primaryLabel = label
         primaryEnabled = enabled
         primaryButton?.apply {
-            (this as? PrimaryActionButton)?.setActionLabel(label) ?: run { text = label; contentDescription = label }
+            setActionLabel(label)
             isEnabled = enabled
         }
     }
@@ -723,8 +726,10 @@ internal class TouchKeyboardView(
 
         fun updateSpaceAction(convert: Boolean) {
             listOf(leftSpace, rightSpace).forEach { space ->
-                space.text = if (convert) "変換" else "␣"
-                space.contentDescription = if (convert) "変換" else "空白"
+                val label = if (convert) "変換" else "␣"
+                val description = if (convert) "変換" else "空白"
+                if (space.text.toString() != label) space.text = label
+                if (space.contentDescription != description) space.contentDescription = description
             }
         }
 

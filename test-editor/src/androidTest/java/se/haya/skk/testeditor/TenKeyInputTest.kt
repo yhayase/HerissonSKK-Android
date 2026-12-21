@@ -540,9 +540,10 @@ class TenKeyInputTest {
         assertEquals(editorBefore, editorAfter)
         awaitText(editor, "てすと")
         composition(editor, true)
-        assertTrue(device.pressBack())
+        automation.injectAnnotationBack()
         awaitAnnotationClosed()
         key("候補1")
+        awaitText(editor, "てすと")
         composition(editor, true)
         assertEquals(keyboardBefore, Rect().also(key("ABC")::getBoundsInScreen))
     }

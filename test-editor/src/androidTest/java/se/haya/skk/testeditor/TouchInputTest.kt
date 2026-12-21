@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.InputDevice
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.InputMethodManager
 import android.view.View
 import android.view.ViewGroup
@@ -490,15 +491,18 @@ class TouchInputTest {
                 // IME から入力先への変更通知も監視し、指離し直後の古い本文だけで通過しないようにします。
                 assertFalse("長押しの指離しで候補を確定しました", awaitEditorState(editor, 500) {
                     editor.text.toString() != "にほん" ||
-                        android.view.inputmethod.BaseInputConnection.getComposingSpanStart(editor.text) < 0
+                        BaseInputConnection.getComposingSpanStart(editor.text) < 0
                 })
                 assertTrue("指離しで注釈が閉じています", annotationVisible())
             } finally {
                 if (fingerDown) runCatching { injectCandidateTouch(MotionEvent.ACTION_CANCEL) }
             }
-            assertTrue(device.pressBack())
+            automation.injectAnnotationBack()
             device.awaitUiStep(UI_TIMEOUT_MS, "注釈が開いている状態で戻る", "注釈「$annotation」が消える",
                 observe = ::annotationVisible) { !it }
+            expectEditorState(editor, UI_TIMEOUT_MS, "注釈を閉じた後の読み入力", "本文=「にほん」、未確定範囲あり") {
+                editor.text.toString() == "にほん" && BaseInputConnection.getComposingSpanStart(editor.text) >= 0
+            }
             tap("確定")
             awaitText(editor, "日本")
             awaitNoComposition(editor)

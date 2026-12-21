@@ -562,8 +562,11 @@ internal class CandidateStatusView @JvmOverloads constructor(
         return maxOf(registrationHeight + wrappedTextHeight(presentation.text.toString(), 18f, textWidth), dp(48))
     }
 
+    private var appliedColors: KeyboardColors? = null
+
     fun refreshColors() {
         val colors = KeyboardColors.resolve(context)
+        appliedColors = colors
         setBackgroundColor(colors.panelBackground)
         registrationEditor.refreshColors()
         updateMenuDividers()
@@ -588,12 +591,15 @@ internal class CandidateStatusView @JvmOverloads constructor(
     }
 
     fun show(presentation: CandidateStatusPresentation) {
-        refreshColors()
+        if (appliedColors != KeyboardColors.resolve(context)) refreshColors()
         expandedStatus = presentation.expandedStatus || presentation.registration != null
         presentation.registration?.let(registrationEditor::show)
         registrationEditor.visibility = if (presentation.registration == null) View.GONE else View.VISIBLE
         registrationEditor.controlsView.visibility = registrationEditor.visibility
-        statusTextView.text = presentation.text
+        if (presentation.text !is String || statusTextView.text is android.text.Spanned ||
+            statusTextView.text.toString() != presentation.text) {
+            statusTextView.text = presentation.text
+        }
         header.visibility = if (presentation.text.isNotEmpty()) View.VISIBLE else View.GONE
         pagePrevious.visibility = if (!physicalPresentation && presentation.showPageControls) View.VISIBLE else View.GONE
         pageNext.visibility = pagePrevious.visibility
