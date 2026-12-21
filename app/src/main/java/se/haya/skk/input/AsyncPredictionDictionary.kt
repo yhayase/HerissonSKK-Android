@@ -161,23 +161,33 @@ internal class AsyncPredictionDictionary(
         }
     }
 
-    private fun load(query: PredictionQuery): PredictionSearchResult {
-        val scope = DictionaryReadScope()
-        return try {
-            repeat(MAX_DEFERRED_RETRIES) {
+    private class RequestReads {
+        private var retries = 0
+
+        // 一つの辞書操作だけを再試行し、解決済みの別の読みを再検索しません。
+        fun <T> read(block: () -> T): T {
+            while (true) {
                 PredictionCancellation.check()
                 try {
-                    val result = scope.run {
-                        if (query.screen == null) loadAllPrefixes(query) else loadBoundedScreenPrediction(query)
-                    }
-                    return if (result == pending()) unavailable() else result
+                    return block()
                 } catch (pending: DeferredDictionaryReadException) {
+                    if (++retries >= MAX_DEFERRED_RETRIES) throw IllegalStateException("辞書読込の再試行上限")
                     PredictionCancellation.check()
                     pending.load()
                     PredictionCancellation.check()
                 }
             }
-            unavailable()
+        }
+    }
+
+    private fun load(query: PredictionQuery): PredictionSearchResult {
+        val scope = DictionaryReadScope()
+        val reads = RequestReads()
+        return try {
+            val result = scope.run {
+                if (query.screen == null) loadAllPrefixes(query, reads) else loadBoundedScreenPrediction(query, reads)
+            }
+            if (result == pending()) unavailable() else result
         } catch (cancelled: PredictionCancelledException) {
             throw cancelled
         } catch (_: RuntimeException) {
@@ -191,8 +201,8 @@ internal class AsyncPredictionDictionary(
         }
     }
 
-    private fun loadBoundedScreenPrediction(query: PredictionQuery): PredictionSearchResult {
-        val widened = loadScreenPrediction(query)
+    private fun loadBoundedScreenPrediction(query: PredictionQuery, reads: RequestReads): PredictionSearchResult {
+        val widened = loadScreenPrediction(query, reads)
         if (query.limit <= INITIAL_SCREEN_LIMIT || widened !is PredictionSearchResult.Indeterminate ||
             !widened.isBudgetLimit()) return widened
 
@@ -200,7 +210,7 @@ internal class AsyncPredictionDictionary(
         // 直接入力の未消化ローマ字では、再試行でも上限に達した分岐を除いて候補を集めます。
         val screen = checkNotNull(query.screen)
         val initial = loadScreenPrediction(
-            query.copy(limit = INITIAL_SCREEN_LIMIT),
+            query.copy(limit = INITIAL_SCREEN_LIMIT), reads,
             allowPartial = screen.direct && screen.alternativePrefixes.isNotEmpty(),
         )
         return if (initial is PredictionSearchResult.Ready) {
@@ -211,11 +221,11 @@ internal class AsyncPredictionDictionary(
     private fun PredictionSearchResult.Indeterminate.isBudgetLimit() =
         failure == PredictionSearchFailure.RESULT_LIMIT || failure == PredictionSearchFailure.WORK_LIMIT
 
-    private fun loadScreenPrediction(query: PredictionQuery, allowPartial: Boolean = false): PredictionSearchResult {
+    private fun loadScreenPrediction(query: PredictionQuery, reads: RequestReads, allowPartial: Boolean = false): PredictionSearchResult {
         val screen = checkNotNull(query.screen)
         if (screen.typed.isEmpty()) {
             if (!screen.options.continuation) return PredictionSearchResult.ConfirmedEmpty
-            val ranked = loadScreenRanker().rank(screen, history = loadScreenHistory(screen, listOf("")))
+            val ranked = loadScreenRanker().rank(screen, history = loadScreenHistory(screen, listOf(""), reads))
             val kind = ranked.zeroKind
             val show = kind == ScreenPredictionZeroKind.CONTEXT || kind == ScreenPredictionZeroKind.SENTENCE_OPENING
             return if (show) ranked.asSearchResult() else PredictionSearchResult.ConfirmedEmpty
@@ -229,8 +239,12 @@ internal class AsyncPredictionDictionary(
         } else if (prefixes.isNotEmpty()) mapOf(prefixes.first() to skkQuery) else emptyMap()
         val skk = linkedMapOf<String, List<PredictionCandidate>>()
         var budgetFailure: PredictionSearchResult.Indeterminate? = null
+        val empty = if (screen.direct && searches.size > 1) {
+            reads.read { delegate.confirmedEmptyPredictions(searches.values.toList()) }
+        } else emptySet()
         for ((prefix, search) in searches) {
-            when (val result = loadAllPrefixes(search)) {
+            if (search in empty) continue
+            when (val result = loadAllPrefixes(search, reads)) {
                 is PredictionSearchResult.Ready -> skk[prefix] = result.items
                 PredictionSearchResult.ConfirmedEmpty -> Unit
                 is PredictionSearchResult.Indeterminate -> {
@@ -240,7 +254,7 @@ internal class AsyncPredictionDictionary(
             }
         }
         PredictionCancellation.check()
-        val ranked = loadScreenRanker().rank(screen, skk, loadScreenHistory(screen, prefixes)).asSearchResult()
+        val ranked = loadScreenRanker().rank(screen, skk, loadScreenHistory(screen, prefixes, reads)).asSearchResult()
         return if (ranked == PredictionSearchResult.ConfirmedEmpty) budgetFailure ?: ranked else ranked
     }
 
@@ -253,16 +267,16 @@ internal class AsyncPredictionDictionary(
         return ranker
     }
 
-    private fun loadScreenHistory(screen: ScreenPredictionQuery, prefixes: List<String>): List<PredictionHistoryEntry> {
+    private fun loadScreenHistory(screen: ScreenPredictionQuery, prefixes: List<String>, reads: RequestReads): List<PredictionHistoryEntry> {
         if (!predictionHistoryAllowed || !screen.options.enabled || prefixes.isEmpty()) return emptyList()
-        allPredictionHistory()?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
+        reads.read { allPredictionHistory() }?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
 
         val previousWord = screen.context.previousWord.takeIf { screen.options.context }
         val entries = LinkedHashSet<PredictionHistoryEntry>()
         for (prefix in prefixes) {
             PredictionCancellation.check()
             if (prefix.isEmpty() && previousWord == null) continue
-            val rows = predictionHistory(prefix, previousWord, exact = false)
+            val rows = reads.read { predictionHistory(prefix, previousWord, exact = false) }
             for (entry in rows) {
                 PredictionCancellation.check()
                 entries.add(entry)
@@ -284,7 +298,7 @@ internal class AsyncPredictionDictionary(
             else PredictionSearchResult.Ready(items, hasMore)
     }
 
-    private fun loadAllPrefixes(query: PredictionQuery): PredictionSearchResult {
+    private fun loadAllPrefixes(query: PredictionQuery, reads: RequestReads): PredictionSearchResult {
         PredictionCancellation.check()
         val distinctPrefixes = query.prefixes.distinct()
         if (distinctPrefixes.size > PredictionQuery.MAX_PREFIXES) {
@@ -303,12 +317,12 @@ internal class AsyncPredictionDictionary(
         val perPrefixChars = (query.totalResultCharsLimit / prefixes.size.coerceAtLeast(1)).coerceAtLeast(1)
         for (prefix in prefixes) {
             PredictionCancellation.check()
-            when (val result = delegate.predict(query.copy(
+            when (val result = reads.read { delegate.predict(query.copy(
                 prefix = prefix,
                 alternativePrefixes = emptyList(),
                 workLimit = perPrefixWork,
                 totalResultCharsLimit = perPrefixChars,
-            ))) {
+            )) }) {
                 is PredictionSearchResult.Ready -> {
                     result.items.forEach { item ->
                         retainedChars += predictionCandidateRetainedChars(item)

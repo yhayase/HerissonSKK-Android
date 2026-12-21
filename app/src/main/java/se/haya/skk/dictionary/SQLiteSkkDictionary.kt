@@ -94,6 +94,46 @@ internal class SQLiteSkkDictionary(
         })
     } as PredictionSearchResult
 
+    private data class EmptyPredictionsKey(val owner: Any, val queries: List<PredictionQuery>)
+
+    override fun confirmedEmptyPredictions(queries: List<PredictionQuery>): Set<PredictionQuery> {
+        PredictionCancellation.check()
+        val scope = DictionaryReadScope.current ?: return emptySet()
+        if (queries.size !in 2..PredictionQuery.MAX_PREFIXES) return emptySet()
+        val key = EmptyPredictionsKey(scopeOwner, queries)
+        @Suppress("UNCHECKED_CAST")
+        (scope.get(key) as? Set<PredictionQuery>)?.let { return it }
+        val knownEmpty = mutableSetOf<PredictionQuery>()
+        val uncached = queries.filter { query ->
+            PredictionCancellation.check()
+            val predictionKey = Key(prediction = query)
+            val scopedKey = ScopedKey(scopeOwner, predictionKey)
+            val existing = (scope.get(scopedKey) as? Cached)
+                ?: synchronized(this) { cache[predictionKey] }?.also { scope.put(scopedKey, it) }
+            if (existing?.value == PredictionSearchResult.ConfirmedEmpty) knownEmpty += query
+            existing == null
+        }
+        if (uncached.size < 2) return knownEmpty
+        throw DeferredDictionaryReadException {
+            val empty = try {
+                repository.confirmedEmptyPredictions(uncached, metadata.revision, fallbackSystems)
+            } catch (cancelled: PredictionCancelledException) {
+                throw cancelled
+            } catch (_: RuntimeException) {
+                // 空判定に失敗した場合は各読みの通常検索に委ねます。
+                emptySet()
+            }
+            PredictionCancellation.check()
+            for (query in empty) {
+                PredictionCancellation.check()
+                val predictionKey = Key(prediction = query)
+                remember(predictionKey, scope, ScopedKey(scopeOwner, predictionKey),
+                    Cached(PredictionSearchResult.ConfirmedEmpty, 0, keyChars(predictionKey)))
+            }
+            scope.put(key, knownEmpty + empty)
+        }
+    }
+
     override fun predictionUsage(target: PredictionHistoryTarget): Long? = get(Key(usage = target)) {
         Cached(UsageValue(repository.predictionUsage(target, metadata.revision)), 1,
             (target.readingKey.length + target.templateText.length + target.committedText.length).toLong())
@@ -151,23 +191,27 @@ internal class SQLiteSkkDictionary(
             PredictionCancellation.check()
             // 再実行中の #4 などは同じ操作の読込結果を固定します。操作終了時に必ず解放します。
             // 大きな一見出しも検索できますが、長寿命の LRU へは入れません。
-            scope?.put(scopedKey, loaded)
-            synchronized(this) {
-                if (loaded.records > DictionaryCacheStats.MAX_CANDIDATE_RECORDS ||
-                    loaded.chars > DictionaryCacheStats.MAX_RETAINED_CHARS) return@synchronized
-                cache.remove(key)?.let { records -= it.records; chars -= it.chars }
-                while (cache.isNotEmpty() && (cache.size >= DictionaryCacheStats.MAX_ENTRIES ||
-                    records + loaded.records > DictionaryCacheStats.MAX_CANDIDATE_RECORDS ||
-                    chars + loaded.chars > DictionaryCacheStats.MAX_RETAINED_CHARS)) {
-                    val oldest = cache.entries.iterator().next()
-                    records -= oldest.value.records
-                    chars -= oldest.value.chars
-                    cache.remove(oldest.key)
-                }
-                cache[key] = loaded
-                records += loaded.records
-                chars += loaded.chars
+            remember(key, scope, scopedKey, loaded)
+        }
+    }
+
+    private fun remember(key: Key, scope: DictionaryReadScope?, scopedKey: ScopedKey, loaded: Cached) {
+        scope?.put(scopedKey, loaded)
+        synchronized(this) {
+            if (loaded.records > DictionaryCacheStats.MAX_CANDIDATE_RECORDS ||
+                loaded.chars > DictionaryCacheStats.MAX_RETAINED_CHARS) return@synchronized
+            cache.remove(key)?.let { records -= it.records; chars -= it.chars }
+            while (cache.isNotEmpty() && (cache.size >= DictionaryCacheStats.MAX_ENTRIES ||
+                records + loaded.records > DictionaryCacheStats.MAX_CANDIDATE_RECORDS ||
+                chars + loaded.chars > DictionaryCacheStats.MAX_RETAINED_CHARS)) {
+                val oldest = cache.entries.iterator().next()
+                records -= oldest.value.records
+                chars -= oldest.value.chars
+                cache.remove(oldest.key)
             }
+            cache[key] = loaded
+            records += loaded.records
+            chars += loaded.chars
         }
     }
 

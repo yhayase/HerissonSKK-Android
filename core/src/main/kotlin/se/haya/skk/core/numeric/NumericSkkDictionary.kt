@@ -32,6 +32,13 @@ class NumericSkkDictionary(
 
     override fun predictionUsage(target: PredictionHistoryTarget): Long? = raw.predictionUsage(target)
 
+    override fun confirmedEmptyPredictions(queries: List<PredictionQuery>): Set<PredictionQuery> =
+        raw.confirmedEmptyPredictions(queries.filter { query ->
+            PredictionCancellation.check()
+            val extraction = NumericConversion.extract(query.prefix)
+            !extraction.isUsable || !extraction.hasNumericSpans
+        })
+
     override fun predict(query: PredictionQuery): PredictionSearchResult {
         PredictionCancellation.check()
         val extraction = try { NumericConversion.extract(query.prefix) } catch (cancelled: PredictionCancelledException) {

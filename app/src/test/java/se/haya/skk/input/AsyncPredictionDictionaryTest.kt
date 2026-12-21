@@ -182,9 +182,11 @@ class AsyncPredictionDictionaryTest {
         val background = QueueExecutor()
         val callbacks = QueueExecutor()
         val reads = linkedMapOf<String, PredictionQuery>()
+        val calls = mutableListOf<String>()
         val delegate = object : BasicSkkDictionary {
             override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
             override fun predict(query: PredictionQuery): PredictionSearchResult {
+                calls += query.prefix
                 if (query.prefix !in reads) throw DeferredDictionaryReadException { reads[query.prefix] = query }
                 return if (query.prefix == "あく") ready("あくまで") else PredictionSearchResult.ConfirmedEmpty
             }
@@ -210,6 +212,7 @@ class AsyncPredictionDictionaryTest {
         assertEquals("あくまで", candidate.committedText)
         assertEquals(1, candidate.replaceLength)
         assertEquals(50, reads.size)
+        assertEquals(screen.prefixes.flatMap { listOf(it, it) }, calls)
         assertEquals(screen.prefixes, reads.keys.toList())
         assertTrue(reads.values.all { it.workLimit > 0 && it.totalResultCharsLimit > 0 })
         assertTrue(reads.values.sumOf { it.workLimit } <= query.workLimit)
