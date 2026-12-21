@@ -588,6 +588,28 @@ class ScreenPredictionIntegrationTest {
         }
     }
 
+    @Test fun `従来のSKKの画面直接入力は連続打鍵しても拡張予測を検索しない`() {
+        for (roman in listOf(true, false)) {
+            val f = Fixture(touchOptions = PredictionOptions.TRADITIONAL)
+            if (roman) {
+                listOf("k", "a", "r", "e", "k", "a", "k", "i").forEach { key ->
+                    f.session.handleTouchText(key)
+                    f.drain()
+                }
+            } else {
+                listOf("か", "れ", "か", "き").forEach { key ->
+                    f.touch(key)
+                    f.drain()
+                }
+            }
+            assertEquals("かれかき", f.text)
+            assertTrue(f.searched.isEmpty())
+            assertTrue(f.historyReads.isEmpty())
+            assertTrue(f.history.isEmpty())
+            assertNull(f.session.view.prediction)
+        }
+    }
+
     @Test fun `古い予測と入力先の位置や文字が変わった予測を受け付けない`() {
         val f = Fixture(initial = "元")
         f.touch("か")

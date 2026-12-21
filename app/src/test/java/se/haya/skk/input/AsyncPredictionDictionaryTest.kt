@@ -68,6 +68,37 @@ class AsyncPredictionDictionaryTest {
         assertTrue(dictionary.predict(PredictionQuery("かなう")) is PredictionSearchResult.Ready)
     }
 
+    @Test fun `候補ありと確定空のキャッシュは入力版が変わっても読み直さない`() {
+        val background = QueueExecutor()
+        val callbacks = QueueExecutor()
+        var revision = AsyncPredictionRevision(1, 1, 1)
+        val searched = mutableListOf<PredictionQuery>()
+        val delegate = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun predict(query: PredictionQuery): PredictionSearchResult {
+                searched += query
+                return if (query.prefix == "なし") PredictionSearchResult.ConfirmedEmpty else ready(query.prefix)
+            }
+        }
+        val dictionary = AsyncPredictionDictionary(delegate, background, callbacks, { revision }) { _, _ -> }
+        try {
+            for (query in listOf(PredictionQuery("あり"), PredictionQuery("なし"))) {
+                assertPending(dictionary.predict(query))
+                background.runAll()
+                callbacks.runAll()
+                val result = dictionary.predict(query)
+                val reads = searched.size
+                revision = revision.copy(input = revision.input + 1)
+                assertEquals(result, dictionary.predict(query))
+                assertEquals(0, background.size)
+                assertEquals(0, callbacks.size)
+                assertEquals(reads, searched.size)
+            }
+        } finally {
+            dictionary.close()
+        }
+    }
+
     @Test fun `完了空は遅延読込の完了後だけ公開する`() {
         val background = QueueExecutor()
         val callbacks = QueueExecutor()
