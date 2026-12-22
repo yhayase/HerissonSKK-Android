@@ -10,6 +10,7 @@ import android.os.Looper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -696,6 +697,49 @@ class CandidateStatusViewTest {
         assertSame(tiles()[1].parent, tiles()[3].parent)
         assertEquals(tiles()[0].left, tiles()[1].left)
         assertEquals(tiles()[2].left, tiles()[3].left)
+    }
+
+    @Test
+    fun `同じ候補本文と表示幅なら新しい確定対象でも列幅と文字計測を再利用する`() {
+        val view = CandidateStatusView(RuntimeEnvironment.getApplication()).apply { reserveTouchViewport = true }
+        val text = "候".repeat(LongCandidateBodyView.CHUNK_SIZE + 1)
+        val firstTarget = CandidateTapTarget(1, 1, 0, text, 0, CandidateTargetKind.PREDICTION)
+        val secondTarget = CandidateTapTarget(1, 2, 0, text, 0, CandidateTargetKind.PREDICTION)
+        val first = CandidateStatusPresentation("", menuItems = listOf(
+            CandidateMenuItem(' ', text, target = firstTarget)), showPageControls = true)
+        val second = first.copy(menuItems = listOf(CandidateMenuItem(' ', text, target = secondTarget)),
+            selectedMenuIndex = 0)
+        // 計測結果の参照を調べ、同じ値の再計算でも検出します。
+        fun packing() = CandidateStatusView::class.java.getDeclaredField("renderedMenuPacking")
+            .apply { isAccessible = true }.get(view)
+        fun metrics() = CandidateStatusView::class.java.getDeclaredField("touchMetrics")
+            .apply { isAccessible = true }.get(view)
+        layout(view, 390)
+        view.show(first)
+        val firstPacking = packing()
+        val firstMetrics = metrics()
+        view.requestLayout()
+        layout(view, 390)
+        view.show(second)
+        assertSame(firstPacking, packing())
+        assertSame(firstMetrics, metrics())
+        assertTrue(candidateTile(view).isSelected)
+        var tapped: CandidateTapTarget? = null
+        view.setOnCandidateTapListener { tapped = it }
+        candidateTile(view).performClick()
+        assertSame(secondTarget, tapped)
+
+        // ページ操作欄と表示幅が変われば長い候補の列幅も変わります。
+        view.show(second.copy(showPageControls = false))
+        val withoutControls = packing()
+        assertNotSame(firstPacking, withoutControls)
+        layout(view, 760)
+        assertNotSame(withoutControls, packing())
+        view.dispatchConfigurationChanged(android.content.res.Configuration(view.resources.configuration))
+        view.show(second)
+        assertNotSame(firstMetrics, metrics())
+        view.show(CandidateStatusPresentation(""))
+        assertTrue((packing() as List<*>).isEmpty())
     }
 
     @Test @Config(sdk = [35])

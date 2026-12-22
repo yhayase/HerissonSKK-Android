@@ -339,6 +339,8 @@ internal class CandidateStatusView @JvmOverloads constructor(
     private var expandedStatus = false
     private var renderedMenuItems: List<CandidateMenuItem> = emptyList()
     private var renderedMenuPacking: List<TouchColumn> = emptyList()
+    private var renderedTouchPackingKey: TouchPackingKey? = null
+    private var touchMetrics: TouchMetrics? = null
     private var renderedMenuRows = 2
     private var renderedMenuTextSize = 0f
     private var menuPresentation = CandidateStatusPresentation("")
@@ -428,6 +430,8 @@ internal class CandidateStatusView @JvmOverloads constructor(
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         closeDetail()
+        renderedTouchPackingKey = null
+        touchMetrics = null
         super.onConfigurationChanged(newConfig)
         requestLayout()
     }
@@ -460,9 +464,17 @@ internal class CandidateStatusView @JvmOverloads constructor(
     )
     private data class TouchViewport(val availableWidth: Int, val textSize: Float, val rows: Int)
 
+    private data class TouchPackingKey(
+        val contentWidth: Int,
+        val viewport: TouchViewport,
+        val density: Float,
+        val pageControls: Boolean,
+        val limitToPage: Boolean,
+    )
+
     /** ページ操作欄を除いた幅と候補の文字サイズで段数を決めます。 */
     private fun touchViewport(contentWidth: Int = touchContentWidth()): TouchViewport {
-        val textSize = candidatePaint().textSize
+        val textSize = candidateTextSize()
         val available = contentWidth - dp(PAGE_CONTROL_WIDTH_DP) * 2
         val oneRow = reserveTouchViewport && !physicalPresentation && !modalPresentation &&
             available >= SINGLE_ROW_CONTENT_WIDTH_DP * maxOf(resources.displayMetrics.density,
@@ -475,7 +487,7 @@ internal class CandidateStatusView @JvmOverloads constructor(
         texts: List<String>, start: Int, pageControls: Boolean, rows: Int, limitToPage: Boolean,
     ): TouchPacking {
         val paint = candidatePaint()
-        val padding = touchCandidatePadding(paint) * 2
+        val padding = touchMetrics().padding * 2
         val available = (touchContentWidth() -
             if (pageControls) dp(PAGE_CONTROL_WIDTH_DP) * 2 else 0).coerceAtLeast(1)
         fun candidateWidth(text: String): Int =
@@ -635,9 +647,19 @@ internal class CandidateStatusView @JvmOverloads constructor(
     }
 
     private fun renderMenu(presentation: CandidateStatusPresentation, viewport: TouchViewport) {
-        val packing = if (physicalPresentation) emptyList() else
-            touchColumns(presentation.menuItems.map { it.text }, 0, presentation.showPageControls,
-                viewport.rows, limitToPage = reserveTouchViewport && !modalPresentation).columns
+        val packingKey = if (physicalPresentation || presentation.menuItems.isEmpty()) null else
+            TouchPackingKey(touchContentWidth(), viewport, resources.displayMetrics.density,
+                presentation.showPageControls, reserveTouchViewport && !modalPresentation)
+        val sameTexts = renderedMenuItems.size == presentation.menuItems.size &&
+            renderedMenuItems.indices.all { renderedMenuItems[it].text == presentation.menuItems[it].text }
+        val reusedPacking = packingKey != null && packingKey == renderedTouchPackingKey && sameTexts
+        val packing = when {
+            packingKey == null -> emptyList()
+            reusedPacking -> renderedMenuPacking
+            else -> touchColumns(presentation.menuItems.map { it.text }, 0, packingKey.pageControls,
+                viewport.rows, limitToPage = packingKey.limitToPage).columns
+        }
+        renderedTouchPackingKey = packingKey
         if (renderedMenuItems != presentation.menuItems || renderedMenuPacking != packing ||
             renderedMenuRows != viewport.rows || renderedMenuTextSize != viewport.textSize) {
             renderedMenuItems = presentation.menuItems.toList()
@@ -654,6 +676,8 @@ internal class CandidateStatusView @JvmOverloads constructor(
                     visibleItems.filterIndexed { index, _ -> index % viewport.rows == row }
                 }
             }
+            val horizontalPadding = if (physicalPresentation) dp(4) else touchMetrics().padding
+            val rowHeight = if (physicalPresentation) 0 else touchRowHeight(viewport.rows)
             rows.forEachIndexed { rowIndex, items ->
                 val row = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -668,12 +692,11 @@ internal class CandidateStatusView @JvmOverloads constructor(
                     val tile = LinearLayout(context).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.START or if (physicalPresentation) Gravity.TOP else Gravity.CENTER_VERTICAL
-                        val horizontal = if (physicalPresentation) dp(4) else touchCandidatePadding()
-                        setPadding(horizontal, if (physicalPresentation) dp(2) else 0,
-                            horizontal, if (physicalPresentation) dp(2) else 0)
+                        setPadding(horizontalPadding, if (physicalPresentation) dp(2) else 0,
+                            horizontalPadding, if (physicalPresentation) dp(2) else 0)
                         isFocusable = false
                         if (!physicalPresentation) {
-                            minimumHeight = touchRowHeight(viewport.rows)
+                            minimumHeight = rowHeight
                         }
                         if (!physicalPresentation || item.target?.kind == CandidateTargetKind.PREDICTION) {
                             background = touchCandidateBackground()
@@ -1016,15 +1039,26 @@ internal class CandidateStatusView @JvmOverloads constructor(
         intArrayOf(KeyboardColors.resolve(context).text, 0xff9aa0a6.toInt()),
     )
 
+    private fun candidateTextSize() =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, CANDIDATE_TEXT_SP, resources.displayMetrics)
+
     private fun candidatePaint() = android.text.TextPaint().apply {
-        textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, CANDIDATE_TEXT_SP, resources.displayMetrics)
+        textSize = candidateTextSize()
     }
 
-    /** 全角一文字の四分の一を左右それぞれに確保します。 */
-    private fun touchCandidatePadding(paint: Paint = candidatePaint()) = ceil(paint.measureText("あ") / 4f).toInt()
+    private data class TouchMetrics(val textSize: Float, val padding: Int, val fontSpacing: Int)
+
+    private fun touchMetrics(): TouchMetrics {
+        val textSize = candidateTextSize()
+        touchMetrics?.takeIf { it.textSize == textSize }?.let { return it }
+        val paint = candidatePaint()
+        // 全角一文字の四分の一を左右それぞれに確保します。
+        return TouchMetrics(textSize, ceil(paint.measureText("あ") / 4f).toInt(),
+            ceil(paint.fontSpacing).toInt()).also { touchMetrics = it }
+    }
 
     private fun touchRowHeight(rows: Int = 2) =
-        maxOf(dp(if (rows == 1) 48 else 36), ceil(candidatePaint().fontSpacing).toInt() + dp(8))
+        maxOf(dp(if (rows == 1) 48 else 36), touchMetrics().fontSpacing + dp(8))
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 

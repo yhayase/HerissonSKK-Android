@@ -562,9 +562,9 @@ diff --git a/app/src/main/java/se/haya/skk/CandidateStatusView.kt b/app/src/main
 +    }
 +
 +    private fun renderMenuMeasured(presentation: CandidateStatusPresentation, viewport: TouchViewport) {
-         val packing = if (physicalPresentation) emptyList() else
-             touchColumns(presentation.menuItems.map { it.text }, 0, presentation.showPageControls,
-                 viewport.rows, limitToPage = reserveTouchViewport && !modalPresentation).columns
+         val packingKey = if (physicalPresentation || presentation.menuItems.isEmpty()) null else
+             TouchPackingKey(touchContentWidth(), viewport, resources.displayMetrics.density,
+                 presentation.showPageControls, reserveTouchViewport && !modalPresentation)
 @@ -804,6 +812,10 @@
      }
 
