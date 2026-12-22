@@ -606,7 +606,7 @@ class EditorSessionEditingTest {
         assertTrue(primary.session.handleTouchPrimary())
         assertTrue(primary.connection.committedAt.isEmpty())
         primary.run()
-        assertEquals(listOf("ん"), primary.connection.committedAt.map { it.second })
+        assertEquals(listOf("ん", "\n"), primary.connection.committedAt.map { it.second })
         assertTrue(primary.connection.editorActions.isEmpty())
     }
 

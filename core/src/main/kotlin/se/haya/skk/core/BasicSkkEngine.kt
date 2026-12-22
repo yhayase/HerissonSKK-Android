@@ -133,7 +133,7 @@ sealed interface BasicSkkAction {
     data class StartTouchReading(val kanaMode: InputMode = InputMode.HIRAGANA) : BasicSkkAction
     /** 読み本文を残したまま、次の文字への送り境界指定を解除します。 */
     data object CancelTouchShift : BasicSkkAction
-    /** 表示中の読みを、未消化ローマ字も含めて文字どおり確定します。 */
+    /** 読みを終端規則で処理して確定し、略語は文字どおり確定します。 */
     data object CommitTouchReading : BasicSkkAction
     data class ConvertTouchReading(val halfwidth: Boolean = false) : BasicSkkAction
     data object CycleTouchKana : BasicSkkAction
@@ -358,9 +358,6 @@ class BasicSkkEngine(
                 touchShiftPending = pendingTouchBoundary,
             )
         }
-
-    /** 未消化ローマ字を確定したときに文字が出力されるかを返します。 */
-    val currentPendingHasTerminalOutput: Boolean get() = romanizer.hasPendingTerminalOutput()
 
     /** キー処理を発生させずに現在の表示全体を取得します。 */
     val currentView: BasicSkkView get() = view()

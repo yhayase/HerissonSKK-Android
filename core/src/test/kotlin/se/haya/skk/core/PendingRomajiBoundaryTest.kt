@@ -1,7 +1,6 @@
 package se.haya.skk.core
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -51,7 +50,7 @@ class PendingRomajiBoundaryTest {
         }
     }
 
-    @Test fun `終端表示判定は現在の規則と残余を使い入力状態を変更しない`() {
+    @Test fun `終端処理は現在の規則と残余を使う`() {
         val rules = RomanRuleSet.compile(listOf(
             RomajiRule("n", "", terminalOutput = ""),
             RomajiRule("j", "", "a"), RomajiRule("ja", "じ"),
@@ -61,13 +60,10 @@ class PendingRomajiBoundaryTest {
         for ((input, output) in listOf("n" to null, "j" to "あ", "p" to null, "k" to null)) {
             val engine = BasicSkkEngine(BasicSkkDictionary { emptyList() }, RegistrationPolicy(), romanRuleSet = rules)
             engine.dispatch(BasicSkkAction.Text(input))
-            val before = engine.state
-            assertEquals(input, output != null, engine.currentPendingHasTerminalOutput)
-            assertEquals(before, engine.state)
             val result = engine.dispatch(BasicSkkAction.Enter)
             assertTrue(result.handled)
             assertEquals(output, result.commit)
-            assertFalse(engine.currentPendingHasTerminalOutput)
+            assertEquals("", engine.state.pendingRomaji)
         }
     }
 

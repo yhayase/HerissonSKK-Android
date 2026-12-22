@@ -725,22 +725,24 @@ class EditorSession(
     /** 右下キーで確定する内容があるかを、表示と操作で共通に判定します。 */
     val touchPrimaryConfirmsComposition: Boolean
         get() = !protectedInput && (view.registration != null || view.deletion != null ||
-            engine.state.phase != InputPhase.IDLE || engine.currentPendingHasTerminalOutput)
+            engine.state.phase != InputPhase.IDLE)
 
-    /** 確定内容がない待機ローマ字は取り除いてから、同じ押下で入力先へ進みます。 */
-    fun handleTouchPrimary(): Boolean {
-        if (deferTouchSemantic(::handleTouchPrimary)) return true
+    /** 通常入力の待機ローマ字を終端処理してから、同じ押下で入力先へ進みます。 */
+    fun handleTouchPrimary(allowEditorEnter: Boolean = !touchPrimaryConfirmsComposition): Boolean {
+        // 確定・登録として受け付けた押下は、待機中に入力段階が変わっても入力先へ送りません。
+        if (deferTouchSemantic { handleTouchPrimary(allowEditorEnter) }) return true
         if (!active || failed) return false
-        if (protectedInput) return dispatchEditorEnter()
+        val forwardEditorEnter = allowEditorEnter && !touchPrimaryConfirmsComposition
+        if (protectedInput) return !forwardEditorEnter || dispatchEditorEnter()
         val action = when {
             view.registration?.innerCandidate != null || view.candidate != null -> touchPageHeadAction()
             engine.state.phase == InputPhase.READING || engine.state.phase == InputPhase.ABBREV ->
                 BasicSkkAction.CommitTouchReading
             view.registration != null || engine.state.phase != InputPhase.IDLE ||
                 engine.state.pendingRomaji.isNotEmpty() -> BasicSkkAction.Enter
-            else -> return dispatchEditorEnter()
+            else -> return !forwardEditorEnter || dispatchEditorEnter()
         }
-        return handleTouch(action, forwardConfirmedEnter = !touchPrimaryConfirmsComposition)
+        return handleTouch(action, forwardConfirmedEnter = forwardEditorEnter)
     }
 
     /** 画面の文字は通常変換中の候補ラベルとして解釈せず、ページ先頭確定後に一度だけ処理します。 */
@@ -865,7 +867,7 @@ class EditorSession(
             submitExternal(external)
             return true
         }
-        if (action == BasicSkkAction.Enter) return dispatchEditorEnter()
+        if (action == BasicSkkAction.Enter && forwardConfirmedEnter) return dispatchEditorEnter()
         return false
     }
 

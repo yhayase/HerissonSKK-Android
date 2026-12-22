@@ -104,6 +104,20 @@ class DeferredDictionarySessionTest {
         assertFalse(f.session.dictionaryReadPending)
     }
 
+    @Test fun `検索待ちの確定キーは先行操作が候補を確定しても改行しない`() {
+        val f = Fixture()
+        f.session.setTouchCandidatePresentation(true)
+        f.cold()
+        assertTrue(f.session.touchPrimaryConfirmsComposition)
+        assertTrue(f.session.handleTouchPrimary())
+        assertTrue(f.session.handleTouchPrimary())
+        f.complete()
+        assertEquals("日本", f.connection.editable.toString())
+        assertFalse(f.session.touchPrimaryConfirmsComposition)
+        assertTrue(f.session.handleTouchPrimary())
+        assertEquals("日本\n", f.connection.editable.toString())
+    }
+
     @Test fun `検索待ちの画面操作は候補到着後のページとモード確定規則で再評価する`() {
         val paging = Fixture(candidateCount = 5)
         paging.session.setTouchCandidatePresentation(true)

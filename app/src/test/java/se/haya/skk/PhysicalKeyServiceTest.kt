@@ -434,6 +434,49 @@ class PhysicalKeyServiceTest {
             assertEquals(-1, BaseInputConnection.getComposingSpanStart(text))
         }
 
+    @Test fun `辞書待ちで期限超過後に受け付けた画面確定は改行しない`() {
+        val tasks = ArrayDeque<Runnable>()
+        var loaded = false
+        withEditor(createSession = { connection ->
+            EditorSession(0, connection, false, false, 0, 0,
+                dictionary = BasicSkkDictionary {
+                    if (!loaded) throw DeferredDictionaryReadException { loaded = true }
+                    listOf(DictionaryCandidate("日本"))
+                }, callbackExecutor = Executor { it.run() },
+                dictionaryExecutor = Executor { tasks.addLast(it) })
+        }) { service, connection ->
+            val current = ReflectionHelpers.getField<EditorSession>(service, "session")
+            assertTrue(current.handle(BasicSkkAction.Text("Nihon")))
+            val space = key(KeyEvent.KEYCODE_SPACE, physical = true)
+            assertTrue(service.onKeyDown(space.keyCode, space))
+            assertTrue(current.dictionaryReadPending)
+
+            // 行末で期限超過した右矢印は入力先の本文と選択を変えません。
+            val right = key(KeyEvent.KEYCODE_DPAD_RIGHT, physical = true)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(2_500))
+            assertFalse(service.onKeyDown(right.keyCode, right))
+            assertTrue(current.expiredPhysicalKeyAwaitingDictionary)
+            assertEquals("確定", service.touchPrimaryActionLabel(current))
+
+            val primary = TouchKeyboardCommand.Skk(BasicSkkAction.Enter)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onTouchCommand",
+                ReflectionHelpers.ClassParameter.from(TouchKeyboardCommand::class.java, primary))
+            assertTrue(current.dictionaryReadPending)
+            assertEquals("にほn", connection.editable.toString())
+
+            tasks.removeFirst().run()
+            assertFalse(current.dictionaryReadPending)
+            assertFalse(current.expiredPhysicalKeyAwaitingDictionary)
+            assertFalse(current.hasComposition)
+            assertEquals("日本", connection.editable.toString())
+            assertEquals(-1, BaseInputConnection.getComposingSpanStart(requireNotNull(connection.editable)))
+
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onTouchCommand",
+                ReflectionHelpers.ClassParameter.from(TouchKeyboardCommand::class.java, primary))
+            assertEquals("日本\n", connection.editable.toString())
+        }
+    }
+
     @Test fun `期限超過後に別の物理機器から入力してもカーソルの期待位置を保つ`() =
         withEditor { service, connection ->
             val text = passExpiredI(service, connection)

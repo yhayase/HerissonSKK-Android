@@ -65,10 +65,6 @@ class Romanizer(private val ruleSet: RomanRuleSet = RomanRuleSet.standard) {
     /** 現在の保留列を、未知文字をそのまま出さずに終端規則で確定できるかを返します。 */
     fun canFinishPending(): Boolean = pending.isNotEmpty() && ruleSet.exact(pending) != null
 
-    /** 現在の未消化入力を終端処理すると、何らかの文字が出力されるかを返します。 */
-    fun hasPendingTerminalOutput(): Boolean = pending.isNotEmpty() &&
-        Romanizer(ruleSet).also { it.pending = pending }.finish().isNotEmpty()
-
     private fun resolve(retryCharacter: Char? = null, discardUnmatched: Boolean = false): String = buildString {
         var rewrites = 0
         var canRetryCharacter = retryCharacter != null
