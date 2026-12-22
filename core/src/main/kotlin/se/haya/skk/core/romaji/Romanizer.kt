@@ -74,7 +74,9 @@ class Romanizer(private val ruleSet: RomanRuleSet = RomanRuleSet.standard) {
                 append(exact.output)
                 pending = exact.remaining
                 canRetryCharacter = false
-                check(++rewrites <= ruleSet.maxRewrites) { "ローマ字規則の残余処理が上限を超えました" }
+                if (exact.remaining.isNotEmpty()) {
+                    check(++rewrites <= ruleSet.maxRewrites) { "ローマ字規則の残余処理が上限を超えました" }
+                }
                 continue
             }
             if (ruleSet.hasPrefix(pending)) return@buildString
@@ -85,7 +87,10 @@ class Romanizer(private val ruleSet: RomanRuleSet = RomanRuleSet.standard) {
                 val unconsumed = pending.drop(completedPrefix.input.length)
                 pending = completedPrefix.remaining + unconsumed
                 if (unconsumed.isEmpty()) canRetryCharacter = false
-                check(++rewrites <= ruleSet.maxRewrites) { "ローマ字規則の残余処理が上限を超えました" }
+                // 残余を生成しない規則は未消化列を必ず短くするため、書換え回数には含めません。
+                if (completedPrefix.remaining.isNotEmpty()) {
+                    check(++rewrites <= ruleSet.maxRewrites) { "ローマ字規則の残余処理が上限を超えました" }
+                }
                 continue
             }
             if (canRetryCharacter && retryCharacter != null && pending.length > 1) {
