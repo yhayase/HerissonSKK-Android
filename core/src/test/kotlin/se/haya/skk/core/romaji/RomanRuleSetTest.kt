@@ -53,7 +53,7 @@ class RomanRuleSetTest {
         val incomplete = Romanizer(RomanRuleSet.compile(listOf(RomajiRule("ka", "か"))))
         incomplete.feed("k")
         assertFalse(incomplete.canFinishPending())
-        assertEquals("k", incomplete.finish())
+        assertEquals("", incomplete.finish())
     }
 
     @Test fun `規則数上限の長い残余鎖を再帰なしで検証し実行する`() {
@@ -103,6 +103,16 @@ class RomanRuleSetTest {
             assertEquals(expected, Romanizer(rules).feed("ba"))
             assertEquals(RomanPredictionExpansion.Complete(listOf(expected)), rules.possibleDirectOutputs("b", 64))
         }
+    }
+
+    @Test fun `直接予測は残余の終端規則を入力時と同じように解決する`() {
+        val rules = RomanRuleSet.compile(listOf(
+            RomajiRule("ba", "あ", "nx"),
+            RomajiRule("n", "", terminalOutput = "ん"),
+            RomajiRule("x", "さ"),
+        ))
+        assertEquals("あんさ", Romanizer(rules).feed("ba"))
+        assertEquals(RomanPredictionExpansion.Complete(listOf("あんさ")), rules.possibleDirectOutputs("b", 64))
     }
 
     @Test fun `予測は空出力の長い残余鎖を反復処理し未検証循環と件数超過を未判定にする`() {

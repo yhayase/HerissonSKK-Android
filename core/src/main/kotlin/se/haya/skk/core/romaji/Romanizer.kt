@@ -28,9 +28,9 @@ class Romanizer(private val ruleSet: RomanRuleSet = RomanRuleSet.standard) {
         }
     }
 
-    /** 終端規則を適用し、適用できない未消化文字はそのまま返します。 */
+    /** 終端規則を適用し、完成しない残余は破棄します。 */
     fun finish(): String = buildString {
-        append(resolve())
+        append(resolve(discardUnmatched = true))
         while (pending.isNotEmpty()) {
             val exact = ruleSet.exact(pending)
             when {
@@ -41,10 +41,9 @@ class Romanizer(private val ruleSet: RomanRuleSet = RomanRuleSet.standard) {
                 exact != null -> {
                     append(exact.output)
                     pending = exact.remaining
-                    append(resolve())
+                    append(resolve(discardUnmatched = true))
                 }
                 else -> {
-                    append(pending)
                     pending = ""
                 }
             }
@@ -66,7 +65,7 @@ class Romanizer(private val ruleSet: RomanRuleSet = RomanRuleSet.standard) {
     /** 現在の保留列を、未知文字をそのまま出さずに終端規則で確定できるかを返します。 */
     fun canFinishPending(): Boolean = pending.isNotEmpty() && ruleSet.exact(pending) != null
 
-    private fun resolve(retryCharacter: Char? = null): String = buildString {
+    private fun resolve(retryCharacter: Char? = null, discardUnmatched: Boolean = false): String = buildString {
         var rewrites = 0
         var canRetryCharacter = retryCharacter != null
         while (pending.isNotEmpty()) {
@@ -75,18 +74,23 @@ class Romanizer(private val ruleSet: RomanRuleSet = RomanRuleSet.standard) {
                 append(exact.output)
                 pending = exact.remaining
                 canRetryCharacter = false
-                check(++rewrites <= ruleSet.maxRewrites) { "ローマ字規則の残余処理が上限を超えました" }
+                if (exact.remaining.isNotEmpty()) {
+                    check(++rewrites <= ruleSet.maxRewrites) { "ローマ字規則の残余処理が上限を超えました" }
+                }
                 continue
             }
             if (ruleSet.hasPrefix(pending)) return@buildString
 
             val completedPrefix = ruleSet.longestCompletedPrefix(pending)
             if (completedPrefix != null) {
-                append(completedPrefix.output)
+                append(completedPrefix.terminalOutput ?: completedPrefix.output)
                 val unconsumed = pending.drop(completedPrefix.input.length)
                 pending = completedPrefix.remaining + unconsumed
                 if (unconsumed.isEmpty()) canRetryCharacter = false
-                check(++rewrites <= ruleSet.maxRewrites) { "ローマ字規則の残余処理が上限を超えました" }
+                // 残余を生成しない規則は未消化列を必ず短くするため、書換え回数には含めません。
+                if (completedPrefix.remaining.isNotEmpty()) {
+                    check(++rewrites <= ruleSet.maxRewrites) { "ローマ字規則の残余処理が上限を超えました" }
+                }
                 continue
             }
             if (canRetryCharacter && retryCharacter != null && pending.length > 1) {
@@ -94,7 +98,7 @@ class Romanizer(private val ruleSet: RomanRuleSet = RomanRuleSet.standard) {
                 canRetryCharacter = false
                 continue
             }
-            append(pending.first())
+            if (!discardUnmatched) append(pending.first())
             pending = pending.drop(1)
         }
     }

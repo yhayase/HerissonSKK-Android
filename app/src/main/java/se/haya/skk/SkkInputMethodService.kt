@@ -1540,12 +1540,14 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             current.view.prediction?.phase == se.haya.skk.core.PredictionPhase.READING || current.view.candidate != null ||
                 current.view.registration?.innerCandidate != null || current.view.registration?.innerComposing != null ||
                 current.engine.state.phase != se.haya.skk.core.InputPhase.IDLE))
-        touchKeyboardView?.updatePrimaryAction(when {
-            current?.protectedInput != true && current?.view?.registration != null &&
-                current.view.registration?.innerCandidate == null && current.view.registration?.innerComposing == null -> "登録"
-            current?.protectedInput != true && current?.hasComposition == true -> "確定"
-            else -> primaryEditorActionLabel(currentInputEditorInfo)
-        }, enabled = touchPrimaryActionAvailable(current))
+        touchKeyboardView?.updatePrimaryAction(touchPrimaryActionLabel(current), enabled = touchPrimaryActionAvailable(current))
+    }
+
+    internal fun touchPrimaryActionLabel(current: EditorSession?, editorInfo: EditorInfo? = currentInputEditorInfo): String = when {
+        current?.protectedInput != true && current?.view?.registration != null &&
+            current.view.registration?.innerCandidate == null && current.view.registration?.innerComposing == null -> "登録"
+        current?.touchPrimaryConfirmsComposition == true -> "確定"
+        else -> primaryEditorActionLabel(editorInfo)
     }
 
     internal fun primaryEditorActionLabel(editorInfo: EditorInfo?): String {
@@ -1627,6 +1629,12 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
     }
 
     private fun onTouchCommand(command: TouchKeyboardCommand) {
+        val allowEditorEnter = command is TouchKeyboardCommand.Skk && command.action == BasicSkkAction.Enter &&
+            session?.touchPrimaryConfirmsComposition != true
+        dispatchTouchCommand(command, allowEditorEnter)
+    }
+
+    private fun dispatchTouchCommand(command: TouchKeyboardCommand, allowEditorEnter: Boolean) {
         finishPhysicalKeyUpdate()
         configurationRestart = null
         if (command == TouchKeyboardCommand.SwitchIme) {
@@ -1640,7 +1648,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         val current = session ?: return
         if (!current.active || current.failed) return
         if (current.expiredPhysicalKeyAwaitingDictionary && current.deferKey {
-            if (session === current) onTouchCommand(command)
+            if (session === current) dispatchTouchCommand(command, allowEditorEnter)
             true
         }) return
         if (current.finishCompositionAfterExpiredPhysicalKey()) {
@@ -1653,7 +1661,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         when (command) {
             is TouchKeyboardCommand.Skk -> when (val action = command.action) {
                 is BasicSkkAction.Text -> current.handleTouchText(action.text)
-                BasicSkkAction.Enter -> current.handleTouchPrimary()
+                BasicSkkAction.Enter -> current.handleTouchPrimary(allowEditorEnter)
                 BasicSkkAction.Backspace -> current.handleTouchBackspace()
                 is BasicSkkAction.SetInputMode -> current.handleTouchSetInputMode(action.mode)
                 else -> current.handleTouch(action)

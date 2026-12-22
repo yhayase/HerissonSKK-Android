@@ -120,7 +120,7 @@ class BasicSettingsFragment : PreferenceFragmentCompat() {
         preferenceScreen = preferenceManager.createPreferenceScreen(requireContext())
         activity.keys.forEach { key ->
             val labels = when (key) {
-                BasicSetting.CONFIRM_ONLY_ENTER -> "Enterで確定だけ行う" to "オフの場合、確定後に改行します"
+                BasicSetting.CONFIRM_ONLY_ENTER -> "Enterで確定だけ行う" to "変換の読み・略語・候補を物理Enterで確定したとき、改行・送信・検索を行いません"
                 BasicSetting.SAVE_PERSONAL_DATA -> getString(R.string.save_personal_data) to
                     getString(R.string.save_personal_data_explanation)
                 BasicSetting.RECORD_PREDICTION_STATS -> "予測用の個人統計を記録する" to

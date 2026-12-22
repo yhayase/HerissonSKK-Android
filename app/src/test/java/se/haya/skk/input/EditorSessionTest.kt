@@ -47,6 +47,7 @@ class EditorSessionTest {
         val deletionKeys = mutableListOf<Int>()
         val navigationEvents = mutableListOf<KeyEvent>()
         val editorActions = mutableListOf<Int>()
+        val editorActionSnapshots = mutableListOf<Pair<String, Int>>()
         init { Selection.setSelection(editable, 0) }
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
             commits++
@@ -112,6 +113,7 @@ class EditorSessionTest {
         }
         override fun performEditorAction(editorAction: Int): Boolean {
             editorActions += editorAction
+            editorActionSnapshots += editable.toString() to BaseInputConnection.getComposingSpanStart(editable!!)
             return true
         }
     }
@@ -129,6 +131,22 @@ class EditorSessionTest {
                 assertEquals(if (confirmOnly) emptyList<Int>() else listOf(EditorInfo.IME_ACTION_GO),
                     connection.editorActions)
                 assertEquals(InputPhase.IDLE, current.engine.state.phase)
+            }
+        }
+    }
+
+    @Test fun `物理Enterの確定のみ設定は読みと英数略語に適用する`() {
+        for (confirmOnly in listOf(false, true)) {
+            for ((typed, expected) in listOf("A" to "あ", "/API" to "API")) {
+                val connection = Connection()
+                val current = session(connection, editorAction = EditorInfo.IME_ACTION_SEND,
+                    confirmOnlyEnter = confirmOnly)
+                current.type(typed)
+                assertTrue(current.handleHardwareEnter())
+                assertEquals(expected, connection.editable.toString())
+                assertEquals(if (confirmOnly) emptyList<Int>() else listOf(EditorInfo.IME_ACTION_SEND),
+                    connection.editorActions)
+                assertEquals(-1, BaseInputConnection.getComposingSpanStart(connection.editable!!))
             }
         }
     }
@@ -360,7 +378,7 @@ class EditorSessionTest {
         assertEquals(listOf(EditorInfo.IME_ACTION_SEND), connection.editorActions)
     }
 
-    @Test fun `画面右下キーは待機中のnだけを確定し次の押下で入力欄アクションを実行する`() {
+    @Test fun `画面右下キーは待機中のnを確定し同じ押下で入力欄アクションを実行する`() {
         val connection = Connection()
         val current = session(connection, editorAction = EditorInfo.IME_ACTION_SEND)
         current.setTouchCandidatePresentation(true)
@@ -368,9 +386,52 @@ class EditorSessionTest {
 
         assertTrue(current.handleTouchPrimary())
         assertEquals("ん", connection.editable.toString())
-        assertTrue(connection.editorActions.isEmpty())
-        assertTrue(current.handleTouchPrimary())
         assertEquals(listOf(EditorInfo.IME_ACTION_SEND), connection.editorActions)
+    }
+
+    @Test fun `待機ローマ字と入力欄アクションを一度だけ処理し合成範囲を解除する`() {
+        for (touch in listOf(false, true)) for (confirmOnly in listOf(false, true)) {
+            for ((typed, committed) in listOf("k" to "", "ky" to "", "n" to "ん")) {
+                for (action in listOf(EditorInfo.IME_ACTION_NONE, EditorInfo.IME_ACTION_SEND, EditorInfo.IME_ACTION_SEARCH)) {
+                    val connection = Connection()
+                    val current = session(connection, editorAction = action, confirmOnlyEnter = confirmOnly)
+                    current.type(typed)
+                    assertTrue(current.hasComposition)
+                    assertEquals(typed, connection.editable.toString())
+                    assertEquals(0, BaseInputConnection.getComposingSpanStart(connection.editable!!))
+                    assertTrue(if (touch) current.handleTouchPrimary() else current.handleHardwareEnter())
+                    assertEquals(committed + if (action == EditorInfo.IME_ACTION_NONE) "\n" else "",
+                        connection.editable.toString())
+                    assertEquals(if (action != EditorInfo.IME_ACTION_NONE) listOf(action) else emptyList<Int>(),
+                        connection.editorActions)
+                    assertEquals(if (action != EditorInfo.IME_ACTION_NONE) listOf(committed to -1) else emptyList<Pair<String, Int>>(),
+                        connection.editorActionSnapshots)
+                    assertEquals(-1, BaseInputConnection.getComposingSpanStart(connection.editable!!))
+                    assertFalse(current.hasComposition)
+                }
+            }
+        }
+    }
+
+    @Test fun `独自ローマ字規則の終端処理の後も入力欄アクションを一度だけ実行する`() {
+        val rules = se.haya.skk.core.romaji.RomanRuleSet.compile(listOf(
+            se.haya.skk.core.romaji.RomajiRule("n", "", terminalOutput = ""),
+            se.haya.skk.core.romaji.RomajiRule("j", "", "a"),
+            se.haya.skk.core.romaji.RomajiRule("ja", "じ"),
+            se.haya.skk.core.romaji.RomajiRule("a", "あ"),
+        ))
+        for ((typed, expected) in listOf("n" to "", "j" to "あ")) {
+            val connection = Connection()
+            val current = EditorSession(1, connection, false, true, 0, 0,
+                romanRuleSet = rules, touchEditorAction = EditorInfo.IME_ACTION_SEND)
+            current.type(typed)
+            assertFalse(current.touchPrimaryConfirmsComposition)
+            assertTrue(current.handleTouchPrimary())
+            assertEquals(expected, connection.editable.toString())
+            assertEquals(listOf(EditorInfo.IME_ACTION_SEND), connection.editorActions)
+            assertEquals(listOf(expected to -1), connection.editorActionSnapshots)
+            assertEquals(-1, BaseInputConnection.getComposingSpanStart(connection.editable!!))
+        }
     }
 
     @Test fun `予測結果が未判定の読みも画面右下キーで文字を変えず確定する`() {
@@ -718,7 +779,7 @@ class EditorSessionTest {
         ), false)
     }
 
-    @Test fun `画面確定は予測があっても混在文字と未消化ローマ字を表示どおりに確定する`() {
+    @Test fun `画面確定は予測があっても混在文字を保持し終端規則を適用する`() {
         val inputs = listOf(
             listOf(BasicSkkAction.StartTouchReading(), BasicSkkAction.TouchText("か")),
             listOf(BasicSkkAction.StartTouchReading(), BasicSkkAction.TouchText("APIの設定１２ｶﾅ")),
@@ -738,7 +799,8 @@ class EditorSessionTest {
             assertEquals(if (BasicSkkAction.StartTouchReading(InputMode.KATAKANA) in actions) "書ク" else "書く",
                 current.view.prediction?.items?.first()?.committedText)
             assertTrue(current.handleTouchPrimary())
-            assertEquals(displayed, connection.editable.toString())
+            val expected = if (BasicSkkAction.Text("ten", interpretCommands = false) in actions) "てん" else displayed
+            assertEquals(expected, connection.editable.toString())
             assertEquals(InputPhase.IDLE, current.engine.state.phase)
             assertTrue(connection.editorActions.isEmpty())
         }
@@ -923,6 +985,63 @@ class EditorSessionTest {
             assertTrue(current.handleHardwareEnter())
             assertEquals(expected, connection.editable.toString())
         }
+    }
+
+    @Test fun `改行の遅延通知で次の待機ローマ字を確定しない`() {
+        for (touch in listOf(false, true)) for (first in listOf("k", "n")) {
+            val connection = HandoffConnection()
+            val current = EditorSession(1, connection, false, true, 0, 0)
+            fun enter() = if (touch) current.handleTouchPrimary() else current.handleHardwareEnter()
+            current.type("1")
+            current.onSelection(1, 1, -1, -1)
+            current.type(first)
+            current.onSelection(2, 2, 1, 2)
+            assertTrue(enter())
+            val committed = if (first == "n") "1ん" else "1"
+            val newlineEnd = committed.length + 1
+            current.onSelection(committed.length, committed.length, -1, -1, 2, 2)
+            assertEquals(committed + "\n", connection.editable.toString())
+            current.type("ky")
+            assertEquals(committed + "\nky", connection.editable.toString())
+            assertFalse(current.onSelection(newlineEnd, newlineEnd, -1, -1, committed.length, committed.length))
+            assertEquals("ky", current.engine.state.pendingRomaji)
+            assertTrue(enter())
+            assertEquals(committed + "\n\n", connection.editable.toString())
+            assertFalse(current.hasComposition)
+            assertEquals(-1, BaseInputConnection.getComposingSpanStart(connection.editable!!))
+            current.type("a")
+            assertEquals(committed + "\n\nあ", connection.editable.toString())
+        }
+    }
+
+    @Test fun `改行後の実際のカーソル移動は保留中の改行通知と同じ位置でも反映する`() {
+        val connection = HandoffConnection()
+        val current = EditorSession(1, connection, false, true, 0, 0)
+        current.type("k")
+        current.onSelection(1, 1, 0, 1)
+        assertTrue(current.handleHardwareEnter())
+        current.onSelection(0, 0, -1, -1)
+        current.type("ky")
+        BaseInputConnection.removeComposingSpans(connection.editable!!)
+        Selection.setSelection(connection.editable, 1)
+        assertTrue(current.onSelection(1, 1, -1, -1))
+        assertFalse(current.hasComposition)
+        current.type("a")
+        assertEquals("\nあky", connection.editable.toString())
+    }
+
+    @Test fun `改行の書き込みが拒否された場合と保護欄では通常入力の選択期待値を更新しない`() {
+        val rejected = Connection().apply { rejectCommit = true }
+        val normal = session(rejected)
+        assertFalse(normal.handleTouchPrimary())
+        assertEquals(0 to 0, normal.expectedCursorSelection)
+        assertEquals("", rejected.editable.toString())
+        val protected = Connection()
+        val current = EditorSession(1, protected, true, false, 0, 0)
+        assertTrue(current.handleTouchPrimary())
+        assertEquals("\n", protected.editable.toString())
+        assertEquals(0 to 0, current.expectedCursorSelection)
+        assertEquals(0, protected.textQueries)
     }
 
     @Test fun ownSelectionNotificationsDoNotCancelComposition() {

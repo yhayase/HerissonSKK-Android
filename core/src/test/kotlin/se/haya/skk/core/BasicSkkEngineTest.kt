@@ -24,8 +24,6 @@ class BasicSkkEngineTest {
         DictionaryQuery("API", abbrev = true) to listOf(DictionaryCandidate("エーピーアイ", "略語")),
         DictionaryQuery("だい>") to listOf(DictionaryCandidate("第", "接頭辞")),
         DictionaryQuery(">かい") to listOf(DictionaryCandidate("回", "接尾辞")),
-        DictionaryQuery("kにほん") to listOf(DictionaryCandidate("仮")),
-        DictionaryQuery("にほんk", "k") to listOf(DictionaryCandidate("仮")),
     )
     private fun engine() = BasicSkkEngine { query ->
         lookups += query
@@ -108,7 +106,7 @@ class BasicSkkEngineTest {
         engine.dispatch(BasicSkkAction.Kana)
         engine.dispatch(BasicSkkAction.Text("k"))
         val reading = engine.dispatch(BasicSkkAction.Text("Q"))
-        assertEquals("k", reading.commit)
+        assertNull(reading.commit)
         assertEquals(InputPhase.READING, engine.state.phase)
         assertEquals("", reading.view.composing)
     }
@@ -116,7 +114,7 @@ class BasicSkkEngineTest {
     @Test fun `通常入力の残余は現在モードでリテラルより先に確定する`() {
         val hiragana = engine()
         hiragana.dispatch(BasicSkkAction.Text("k"))
-        assertEquals("k😀", hiragana.dispatch(BasicSkkAction.Text("😀")).commit)
+        assertEquals("😀", hiragana.dispatch(BasicSkkAction.Text("😀")).commit)
         assertFalse(hiragana.dispatch(BasicSkkAction.Enter).handled)
 
         val punctuation = engine()
@@ -362,7 +360,7 @@ class BasicSkkEngineTest {
         assertEquals(1, engine.currentView.cursor)
 
         engine.dispatch(BasicSkkAction.Text(" "))
-        assertEquals(DictionaryQuery("kにほん"), lookups.last())
+        assertEquals(DictionaryQuery("にほん"), lookups.last())
         assertEquals(InputPhase.SELECTING, engine.state.phase)
         engine.dispatch(BasicSkkAction.Cancel)
 
@@ -371,21 +369,18 @@ class BasicSkkEngineTest {
         assertEquals(1, engine.currentView.cursor)
     }
 
-    @Test fun `送り残余は先頭候補の前へ戻ると検索前の境界ごと復元する`() {
+    @Test fun `送り仮名のない途中の変換は境界を保ち入力を続けられる`() {
         val engine = engine()
         engine.type("NihonK")
-        val beforeLookup = engine.state
-        assertEquals("にほんk", engine.currentView.composing)
-        assertEquals(4, engine.currentView.cursor)
-
-        engine.dispatch(BasicSkkAction.Text(" "))
-        assertEquals(DictionaryQuery("にほんk", "k"), lookups.last())
-        assertEquals(InputPhase.SELECTING, engine.state.phase)
-        engine.dispatch(BasicSkkAction.Text("x"))
-
-        assertEquals(beforeLookup, engine.state)
-        assertEquals("にほんk", engine.currentView.composing)
-        assertEquals(4, engine.currentView.cursor)
+        val result = engine.dispatch(BasicSkkAction.Text(" "))
+        assertTrue(result.handled)
+        assertTrue(lookups.isEmpty())
+        assertEquals(InputPhase.READING, engine.state.phase)
+        assertEquals('k', engine.state.okuriConsonant)
+        assertEquals("", engine.state.pendingRomaji)
+        assertEquals("にほん", engine.state.reading)
+        engine.type("ku")
+        assertEquals(DictionaryQuery("にほんk", "く"), lookups.last())
     }
 
     @Test fun `読み先頭の大文字は空の語幹で送りを開始しない`() {

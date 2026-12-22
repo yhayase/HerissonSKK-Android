@@ -133,7 +133,7 @@ sealed interface BasicSkkAction {
     data class StartTouchReading(val kanaMode: InputMode = InputMode.HIRAGANA) : BasicSkkAction
     /** 読み本文を残したまま、次の文字への送り境界指定を解除します。 */
     data object CancelTouchShift : BasicSkkAction
-    /** 表示中の読みを、未消化ローマ字も含めて文字どおり確定します。 */
+    /** 読みを終端規則で処理して確定し、略語は文字どおり確定します。 */
     data object CommitTouchReading : BasicSkkAction
     data class ConvertTouchReading(val halfwidth: Boolean = false) : BasicSkkAction
     data object CycleTouchKana : BasicSkkAction
@@ -1436,11 +1436,11 @@ class BasicSkkEngine(
         }
         InputPhase.READING -> {
             finishPendingIntoBuffer()
-            if (buffer.text.isNotEmpty() && text in AUTO_CONVERSION_PUNCTUATION) {
+            if (canAutoConvertReading() && text in AUTO_CONVERSION_PUNCTUATION) {
                 conversionSuffix = text
                 lookup()
             } else {
-                insertBuffer(text)
+                insertBuffer(text, okuriBoundary?.let { buffer.cursor >= it } == true)
                 Outcome(true)
             }
         }
@@ -1592,11 +1592,12 @@ class BasicSkkEngine(
         } else {
             finishPendingIntoBuffer()
             val punctuation = renderPunctuation(character, readingStartMode)
-            if (buffer.text.isNotEmpty() && character in AUTO_CONVERSION_ASCII_PUNCTUATION) {
+            if (canAutoConvertReading() && character in AUTO_CONVERSION_ASCII_PUNCTUATION) {
                 conversionSuffix = renderAutoConversionPunctuation(character, readingStartMode)
                 return lookup()
             }
-            insertBuffer(punctuation)
+            insertBuffer(punctuation, okuriBoundary?.let { buffer.cursor >= it } == true)
+            return Outcome(true)
         }
         return if (okuriBoundary != null && okuriText().isNotEmpty() && romanizer.pending.isEmpty()) lookup() else Outcome(true)
     }
@@ -1607,8 +1608,9 @@ class BasicSkkEngine(
             InputPhase.READING -> commitRawReading()
             InputPhase.ABBREV -> commitRawReading()
             InputPhase.IDLE -> {
+                val hadPending = romanizer.pending.isNotEmpty()
                 val commit = finishIdlePending()
-                if (commit.isEmpty()) Outcome(kana) else Outcome(true, commit)
+                Outcome(kana || hadPending, commit)
             }
         }
         if (kana) mode = InputMode.HIRAGANA
@@ -2101,6 +2103,9 @@ class BasicSkkEngine(
         val returnEngine = snapshotEngine()
         finishPendingIntoBuffer()
         val stem = stemText()
+        if (okuriBoundary != null && okuriText().isEmpty()) {
+            return Outcome(true, notice = "送り仮名を入力してください")
+        }
         if (stem.isEmpty()) {
             restoreEngine(returnEngine)
             return Outcome(true)
@@ -2126,10 +2131,16 @@ class BasicSkkEngine(
         return startRegistration(query, registrationQuery, returnEngine, editorReadingView(returnReading))
     }
 
+    private fun canAutoConvertReading(): Boolean =
+        buffer.text.isNotEmpty() && (okuriBoundary == null || okuriText().isNotEmpty())
+
     private fun lookup(): Outcome {
         val returnState = snapshotReading()
         finishPendingIntoBuffer()
         val stem = stemText()
+        if (okuriBoundary != null && okuriText().isEmpty()) {
+            return Outcome(true, notice = "送り仮名を入力してください")
+        }
         if (stem.isEmpty()) return Outcome(true)
         val query = DictionaryQuery(
             readingKey = if (okuriBoundary == null) stem else stem + okuriConsonant,
@@ -2436,11 +2447,9 @@ class BasicSkkEngine(
     }
 
     private fun commitTouchReading(): Outcome {
-        if (phase != InputPhase.READING && phase != InputPhase.ABBREV) return onEnter(false)
-        val prefix = buffer.text.substring(0, buffer.cursor)
-        val suffix = buffer.text.substring(buffer.cursor)
-        val committed = if (phase == InputPhase.ABBREV) prefix + romanizer.pending + suffix else
-            renderKana(prefix, readingStartMode) + romanizer.pending + renderKana(suffix, readingStartMode)
+        if (phase == InputPhase.READING) return commitRawReading()
+        if (phase != InputPhase.ABBREV) return onEnter(false)
+        val committed = buffer.text
         clearComposition()
         mode = readingStartMode
         return Outcome(true, committed)
@@ -2448,12 +2457,7 @@ class BasicSkkEngine(
 
     /** l/L では有効な終端規則だけを確定し、未完成のローマ字は読みから除きます。 */
     private fun commitReadingForModeSwitch(target: InputMode): Outcome {
-        if (romanizer.pending.isNotEmpty()) {
-            if (romanizer.canFinishPending()) finishPendingIntoBuffer() else {
-                romanizer.reset()
-                pendingTargetsOkuri = false
-            }
-        }
+        finishPendingIntoBuffer()
         val committed = renderKana(buffer.text, readingStartMode)
         clearComposition()
         mode = target

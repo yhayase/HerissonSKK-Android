@@ -30,13 +30,13 @@ class RomanizerTest {
     }
 
     @Test
-    fun `終端は n だけをんにし未知の k と ky を保存する`() {
+    fun `終端は n だけをんにし未完成の k と ky を破棄する`() {
         val romanizer = Romanizer()
 
         romanizer.feed("k")
-        assertEquals("k", romanizer.finish())
+        assertEquals("", romanizer.finish())
         romanizer.feed("ky")
-        assertEquals("ky", romanizer.finish())
+        assertEquals("", romanizer.finish())
     }
 
     @Test
@@ -264,5 +264,37 @@ class RomanizerTest {
         )
 
         assertEquals("あびし", romanizer.feed("a"))
+    }
+
+    @Test
+    fun `長い残余から終端規則を繰り返し適用できる`() {
+        val romanizer = Romanizer(
+            listOf(RomajiRule("ba", "あ", "nnnnnnnn"), RomajiRule("n", "", terminalOutput = "ん")),
+        )
+
+        assertEquals("あ" + "ん".repeat(7), romanizer.feed("ba"))
+        assertEquals("n", romanizer.pending)
+        assertEquals("ん", romanizer.finish())
+        assertEquals("", romanizer.pending)
+    }
+
+    @Test
+    fun `長い残余から残余なしの通常規則を繰り返し適用できる`() {
+        val romanizer = Romanizer(
+            listOf(RomajiRule("ba", "あ", "nnnnnnnn"), RomajiRule("n", "ん")),
+        )
+
+        assertEquals("あ" + "ん".repeat(8), romanizer.feed("ba"))
+        assertEquals("", romanizer.pending)
+        assertEquals("", romanizer.finish())
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun `未消化文字を伴う残余の循環は実行時に停止する`() {
+        val romanizer = Romanizer(
+            listOf(RomajiRule("ab", "あ", "a"), RomajiRule("ac", "か", "abcc")),
+        )
+
+        romanizer.feed("ac")
     }
 }

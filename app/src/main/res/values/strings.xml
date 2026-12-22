@@ -9,9 +9,9 @@
     <string name="show_status">入力モード・候補を表示する</string>
     <string name="hide_touch_with_hardware">物理キーボード接続中は画面の文字キーを隠す</string>
     <string name="hide_touch_with_hardware_explanation">標準ではオンです。画面の入力領域を広く使えます。候補の選択や入力方法の切り替えは引き続き操作できます。</string>
-    <string name="confirm_only_enter">未確定中のEnterを確定だけにする（次の入力欄から適用）</string>
-    <string name="confirm_only_enter_explanation">標準ではオフです。オフでは通常入力を確定した同じEnterで、入力欄の改行・送信・検索も実行します。Ctrl+jと単語登録・削除確認のEnterは、この設定にかかわらず入力欄へ渡しません。</string>
-    <string name="key_help">Shift＋文字：変換する読みの開始\nSpace：変換／次の候補\nCtrl+j：ひらがなへ切替／確定のみ\nCtrl+g：取消\nCtrl+q：次のキーをそのまま入力先へ渡す\nCtrl+Space：入力方法を切り替える\nCtrl+y：貼り付け（Emacs編集）\nCtrl+/：元に戻す（Emacs編集）\nq：ひらがな・カタカナ切替\nl：直接入力へ切替\nEnter：通常入力を確定して改行・送信・検索\nTab／Shift+Tab：見出し語の補完\n補完中の .／,：次／前の補完候補\nRight：動的補完の受諾\n候補中のX：削除確認</string>
+    <string name="confirm_only_enter">変換中の物理Enterを確定だけにする（次の入力欄から適用）</string>
+    <string name="confirm_only_enter_explanation">標準ではオフです。オンでは変換の読み・略語・候補を物理Enterで確定する際に改行・送信・検索を行いません。通常入力の待機ローマ字は確定または取消後に改行・送信・検索します。Ctrl+jと単語登録・削除確認のEnterは、この設定にかかわらず入力欄へ渡しません。</string>
+    <string name="key_help">Shift＋文字：変換する読みの開始\nSpace：変換／次の候補\nCtrl+j：ひらがなへ切替／確定のみ\nCtrl+g：取消\nCtrl+q：次のキーをそのまま入力先へ渡す\nCtrl+Space：入力方法を切り替える\nCtrl+y：貼り付け（Emacs編集）\nCtrl+/：元に戻す（Emacs編集）\nq：ひらがな・カタカナ切替\nl：直接入力へ切替\nEnter：通常入力の待機ローマ字を確定または取消して改行・送信・検索（変換中は設定に従う）\nTab／Shift+Tab：見出し語の補完\n補完中の .／,：次／前の補完候補\nRight：動的補完の受諾\n候補中のX：削除確認</string>
     <string name="status_ascii">英数</string>
     <string name="status_hiragana">あ</string>
     <string name="status_katakana">ア</string>

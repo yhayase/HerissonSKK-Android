@@ -73,6 +73,50 @@ class TouchKeyboardViewTest {
         }
     }
 
+    @Test fun `押下中の確定や登録が入力先アクションに変わった場合はクリックを取り消す`() {
+        val looper = Shadows.shadowOf(Looper.getMainLooper())
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val primary = PrimaryActionButton(activity)
+        var clicks = 0
+        primary.setOnClickListener { clicks++ }
+        activity.setContentView(primary)
+        looper.idle()
+        primary.layout(0, 0, 100, 100)
+        for (label in listOf("確定", "登録")) {
+            for (returnToConfirmation in listOf(false, true)) {
+                primary.setActionLabel(label)
+                event(primary, MotionEvent.ACTION_DOWN)
+                primary.setActionLabel("送信")
+                if (returnToConfirmation) primary.setActionLabel(label)
+                event(primary, MotionEvent.ACTION_UP)
+                looper.idle()
+                assertEquals(0, clicks)
+
+                // 次の通常タップは一度だけ配送されます。
+                primary.setActionLabel("送信")
+                event(primary, MotionEvent.ACTION_DOWN)
+                event(primary, MotionEvent.ACTION_UP)
+                looper.idle()
+                assertEquals(1, clicks)
+                clicks = 0
+            }
+
+            // UP の後にまだクリックが配送されていない場合も取り消します。
+            primary.setActionLabel(label)
+            event(primary, MotionEvent.ACTION_DOWN)
+            event(primary, MotionEvent.ACTION_UP)
+            assertEquals(0, clicks)
+            primary.setActionLabel("検索")
+            looper.idle()
+            assertEquals(0, clicks)
+
+            // アクセシビリティなどのクリックは現在のラベルで通常どおり動作します。
+            assertTrue(primary.performClick())
+            assertEquals(1, clicks)
+            clicks = 0
+        }
+    }
+
     @Test fun `同じ描画状態ではキーの文字を書き換えず再構築後も状態を保つ`() {
         for (layout in ScreenKeyboardLayout.entries) {
             val view = view().apply { configure(TouchKeyboardSettings(layout = layout)) }

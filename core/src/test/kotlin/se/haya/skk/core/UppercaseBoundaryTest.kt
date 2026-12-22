@@ -78,7 +78,7 @@ class UppercaseBoundaryTest {
             "KaSya" to DictionaryQuery("かs", "しゃ"), "AsYa" to DictionaryQuery("あs", "しゃ"),
             "AkYa" to DictionaryQuery("あk", "きゃ"), "AkyA" to DictionaryQuery("あk", "きゃ"),
             "KanYa" to DictionaryQuery("かんy", "や"), "KanyA" to DictionaryQuery("かn", "にゃ"),
-            "KanA" to DictionaryQuery("かんa", "あ"), "NihonK " to DictionaryQuery("にほんk", "k"),
+            "KanA" to DictionaryQuery("かんa", "あ"),
         )) {
             assertQuery(input, query)
         }
@@ -122,8 +122,8 @@ class UppercaseBoundaryTest {
 
     @Test fun `既存の終端処理と大文字記号規則を保持する`() {
         for ((input, expectedCommit, expectedMode) in listOf(
-            Triple("kq", "k", InputMode.KATAKANA), Triple("kl", "k", InputMode.DIRECT),
-            Triple("kL", "k", InputMode.FULLWIDTH), Triple("zL", "⇒", InputMode.HIRAGANA),
+            Triple("kq", "", InputMode.KATAKANA), Triple("kl", "", InputMode.DIRECT),
+            Triple("kL", "", InputMode.FULLWIDTH), Triple("zL", "⇒", InputMode.HIRAGANA),
         )) {
             val engine = BasicSkkEngine { emptyList() }
             assertEquals(input, expectedCommit, engine.type(input))

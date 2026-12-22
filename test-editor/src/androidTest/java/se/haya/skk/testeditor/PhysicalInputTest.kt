@@ -107,6 +107,37 @@ class PhysicalInputTest {
         }
     }
 
+    @Test fun pendingRomajiBoundariesInMultilineEditor() {
+        launchWithoutLearning().use { scenario ->
+            val editor = scenario.editorStartingWith("複数行 A")
+            awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
+            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+            awaitComposition(editor, "1", -1, -1) { type("k1") }
+            awaitComposition(editor, "1\n", -1, -1) { type("k"); key(KeyEvent.KEYCODE_ENTER) }
+            awaitComposition(editor, "1\n\n", -1, -1) { type("ky"); key(KeyEvent.KEYCODE_ENTER) }
+            awaitComposition(editor, "1\n\nか", -1, -1) { type("ka") }
+            awaitComposition(editor, "1\n\nかん\n", -1, -1) { type("n"); key(KeyEvent.KEYCODE_ENTER) }
+        }
+    }
+
+    @Test fun pendingConsonantEnterSendsEditorActionOnce() {
+        for (hint in listOf("送信", "検索")) {
+            launchWithoutLearning().use { scenario ->
+                val editor = scenario.editorStartingWith(hint)
+                lateinit var counter: TextView
+                scenario.onActivity { activity ->
+                    counter = descendants(activity.window.decorView).filterIsInstance<TextView>()
+                        .first { it.text.toString().startsWith("入力先への") }
+                }
+                awaitIme(editor) { scenario.onActivity { editor.requestFocus() } }
+                key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+                awaitComposition(editor, "k", 0, 1) { type("k") }
+                awaitComposition(editor, "", -1, -1) { key(KeyEvent.KEYCODE_ENTER) }
+                awaitText(counter, "入力先への Enter／アクション: 1 回")
+            }
+        }
+    }
+
     /** K01・K02・I02: Enterは残余確定後に入力先へ渡し、文字種切替は入力先へ渡しません。 */
     @Test fun terminalRomajiEnterReachesEditorAndPreservesKanaModes() {
         withSendEditor { editor, counter ->

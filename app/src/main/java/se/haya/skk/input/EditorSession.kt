@@ -722,20 +722,27 @@ class EditorSession(
         return changed
     }
 
-    /** 右下キーは未確定状態だけを確定し、その同じ押下を入力先アクションへ続けません。 */
-    fun handleTouchPrimary(): Boolean {
-        if (deferTouchSemantic(::handleTouchPrimary)) return true
+    /** 右下キーで確定する内容があるかを、表示と操作で共通に判定します。 */
+    val touchPrimaryConfirmsComposition: Boolean
+        get() = !protectedInput && (view.registration != null || view.deletion != null ||
+            engine.state.phase != InputPhase.IDLE)
+
+    /** 通常入力の待機ローマ字を終端処理してから、同じ押下で入力先へ進みます。 */
+    fun handleTouchPrimary(allowEditorEnter: Boolean = !touchPrimaryConfirmsComposition): Boolean {
+        // 確定・登録として受け付けた押下は、待機中に入力段階が変わっても入力先へ送りません。
+        if (deferTouchSemantic { handleTouchPrimary(allowEditorEnter) }) return true
         if (!active || failed) return false
-        if (protectedInput) return dispatchEditorEnter()
+        val forwardEditorEnter = allowEditorEnter && !touchPrimaryConfirmsComposition
+        if (protectedInput) return !forwardEditorEnter || dispatchEditorEnter()
         val action = when {
             view.registration?.innerCandidate != null || view.candidate != null -> touchPageHeadAction()
             engine.state.phase == InputPhase.READING || engine.state.phase == InputPhase.ABBREV ->
                 BasicSkkAction.CommitTouchReading
             view.registration != null || engine.state.phase != InputPhase.IDLE ||
                 engine.state.pendingRomaji.isNotEmpty() -> BasicSkkAction.Enter
-            else -> return dispatchEditorEnter()
+            else -> return !forwardEditorEnter || dispatchEditorEnter()
         }
-        return handleTouch(action, forwardConfirmedEnter = false)
+        return handleTouch(action, forwardConfirmedEnter = forwardEditorEnter)
     }
 
     /** 画面の文字は通常変換中の候補ラベルとして解釈せず、ページ先頭確定後に一度だけ処理します。 */
@@ -860,7 +867,7 @@ class EditorSession(
             submitExternal(external)
             return true
         }
-        if (action == BasicSkkAction.Enter) return dispatchEditorEnter()
+        if (action == BasicSkkAction.Enter && forwardConfirmedEnter) return dispatchEditorEnter()
         return false
     }
 
@@ -892,14 +899,21 @@ class EditorSession(
         } else if (!touchEditorMultiline) {
             sendTouchNavigation(KeyEvent.KEYCODE_ENTER)
         } else {
-            connection.commitText("\n", 1)
+            if (!connection.commitText("\n", 1)) return false
+            if (!protectedInput && !editPort.isNativeNavigation) {
+                // 改行自身の選択通知も後続の合成を終了させないように記録します。
+                expectReplacement(1, composing = false, finishesComposition = true)
+                publishEditState()
+            }
+            true
         }
     }
 
     private fun shouldForwardConfirmedEnter(): Boolean =
         engine.state.registrationDepth == 0 && !engine.state.registrationSaving &&
-            view.deletion == null && !confirmOnlyEnter &&
-            (engine.state.phase != InputPhase.IDLE || engine.state.pendingRomaji.isNotEmpty())
+            view.deletion == null &&
+            if (engine.state.phase == InputPhase.IDLE) engine.state.pendingRomaji.isNotEmpty()
+            else !confirmOnlyEnter
 
     private fun handleReady(action: BasicSkkAction, afterAcknowledgment: ((() -> Unit) -> Unit)? = null,
         fromCandidateRow: Boolean = false): Boolean {
@@ -1719,6 +1733,17 @@ class EditorSession(
                 return false
             }
         }
+        if (externalPending && !hasComposition && start == selectionStart && end == selectionEnd) {
+            val index = expectedSelections.indexOfFirst {
+                it.finishesComposition && !it.blocksExternalEditing && it.samePosition(observed)
+            }
+            if (index >= 0) {
+                // 後続編集は本文を照合するため、自前の同位置の終了通知で編集を打ち切りません。
+                repeat(index + 1) { expectedSelections.removeFirst() }
+                publishEditState()
+                return false
+            }
+        }
         if (editPort.isContextRequestPending && !hasComposition && contextSelections.size < 64) {
             contextSelections.addLast(Selection(start, end, candidatesStart, candidatesEnd))
             return false
@@ -1920,14 +1945,15 @@ class EditorSession(
         notice = null
     }
 
-    private fun expectReplacement(length: Int, composing: Boolean) {
+    private fun expectReplacement(length: Int, composing: Boolean, finishesComposition: Boolean = false) {
         val start = if (composingStart >= 0) composingStart else minOf(selectionStart, selectionEnd)
         if (start >= 0) {
             selectionStart = start + length
             selectionEnd = selectionStart
             composingStart = if (composing) start else -1
             composingEnd = if (composing) selectionStart else -1
-            expectedSelections.addLast(Selection(selectionStart, selectionEnd, composingStart, composingEnd))
+            expectedSelections.addLast(Selection(selectionStart, selectionEnd, composingStart, composingEnd,
+                blocksExternalEditing = !finishesComposition, finishesComposition = finishesComposition))
             trimExpectedSelections()
         }
     }
