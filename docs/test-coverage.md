@@ -321,4 +321,4 @@ SAF 関連の単独検証ではホスト試験 48 件、ローカル API 30 で 
 - 辞書の適用前プレビューは件数・文字コード等を示します。本文標本は表示せず、自動文字コード判別の意味上の正しさまでは保証しません。
 - 辞書読込中の待機操作キューは現行コードで 1,024 件に制限されています。上限を超えた入力を消費したまま保持しない経路があり、「受理した入力を失わない」という[キャッシュ設計の契約](dictionary-storage-cache-design.md)との未解決の差です。1,025 件目を含む回帰試験と実装修正が必要です。キャッシュ容量と外部編集キューの上限とは別です。
 
-未消化ローマ字の境界は `PendingRomajiBoundaryTest`、`RomanizerTest`、`RomanRuleSetTest` が扱います。物理 Enter と画面キーボードの配送・予測は `EditorSessionTest`、`ScreenPredictionIntegrationTest`、`PhysicalInputTest.pendingRomajiBoundariesInMultilineEditor`、`TouchInputTest.pendingRomajiConfirmDoesNotSendEditorAction` が扱います。右下のラベルは `ServiceConfigurationTest`、設定画面は `SettingsLayoutTest` が扱います。
+未消化ローマ字の境界は `PendingRomajiBoundaryTest`、`RomanizerTest`、`RomanRuleSetTest` が扱います。物理 Enter と画面キーボードの配送・予測は `EditorSessionTest`、`ScreenPredictionIntegrationTest`、`PhysicalInputTest.pendingRomajiBoundariesInMultilineEditor`、`TouchInputTest.pendingNCommitsBeforeSendAction`、`TouchInputTest.pendingRomajiTouchBoundariesInMultilineEditor` が扱います。右下のラベルは `ServiceConfigurationTest`、設定画面は `SettingsLayoutTest` が扱います。

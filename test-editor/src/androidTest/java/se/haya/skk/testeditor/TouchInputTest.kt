@@ -655,7 +655,7 @@ class TouchInputTest {
         }
     }
 
-    @Test fun pendingRomajiConfirmDoesNotSendEditorAction() {
+    @Test fun pendingNCommitsBeforeSendAction() {
         launch().use { scenario ->
             val editor = scenario.editorStartingWith("送信")
             val counter = scenario.actionCounter()
@@ -664,10 +664,10 @@ class TouchInputTest {
             awaitText(editor, "か")
             touchRomaji("n")
             awaitText(editor, "かn")
-            tap("確定")
+            tap("送信")
             awaitText(editor, "かん")
             awaitNoComposition(editor)
-            awaitText(counter, "入力先への Enter／アクション: 0 回")
+            awaitText(counter, "入力先への Enter／アクション: 1 回")
         }
     }
 
@@ -689,6 +689,10 @@ class TouchInputTest {
             tap("⏎")
             awaitText(editor, "1\n\n")
             awaitNoComposition(editor)
+            touchRomaji("n")
+            tap("⏎")
+            awaitText(editor, "1\n\nん\n")
+            awaitNoComposition(editor)
         }
     }
 
@@ -703,6 +707,11 @@ class TouchInputTest {
                 awaitText(editor, "")
                 awaitNoComposition(editor)
                 awaitText(counter, "入力先への Enter／アクション: 1 回")
+                touchRomaji("n")
+                tap(label)
+                awaitText(editor, "ん")
+                awaitNoComposition(editor)
+                awaitText(counter, "入力先への Enter／アクション: 2 回")
             }
         }
     }
