@@ -352,6 +352,17 @@ class PhysicalInputTest {
         }
     }
 
+    @Test fun lastReadingBackspaceRestoresDirectInput() {
+        withSendEditor { editor, _ ->
+            awaitComposition(editor, "あか", 1, 2) { type("aKa") }
+            awaitComposition(editor, "あ", -1, -1) { key(KeyEvent.KEYCODE_DEL) }
+            awaitComposition(editor, "ああ", -1, -1) { type("a") }
+            awaitComposition(editor, "ああk", 2, 3) { type("K") }
+            awaitComposition(editor, "ああ", -1, -1) { key(KeyEvent.KEYCODE_DEL) }
+            awaitComposition(editor, "あああ", -1, -1) { type("a") }
+        }
+    }
+
     @Test fun physicalBackspaceRepeatsInCommittedText() = assertPhysicalPresses(
         KeyEvent.KEYCODE_DEL, "abcdefg\n1234567" to 4,
         listOf("abcefg\n1234567" to 3, "abefg\n1234567" to 2, "aefg\n1234567" to 1),

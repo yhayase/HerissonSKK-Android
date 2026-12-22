@@ -8,6 +8,7 @@ import android.view.inputmethod.ExtractedTextRequest
 import se.haya.skk.core.BasicSkkAction
 import se.haya.skk.core.BasicSkkDictionary
 import se.haya.skk.core.CandidateDisplayConfig
+import se.haya.skk.core.editing.EditCommand
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -148,6 +149,29 @@ class CompositionMarkerSessionTest {
         assertEquals("かな", session.view.registration?.body)
         session.close()
         assertEquals("みち", connection.editable.toString())
+    }
+
+    @Test fun `最後の未確定文字の削除は確定本文を保ち表示設定に従う`() {
+        for (markers in listOf(false, true)) {
+            for (readable in listOf(false, true)) {
+                for (action in listOf(BasicSkkAction.Backspace, BasicSkkAction.Edit(EditCommand.BACKSPACE))) {
+                    val connection = Connection().apply { this.readable = readable }
+                    val session = EditorSession(1, connection, false, true, 0, 0,
+                        internalEmacsEnabled = true,
+                        candidateDisplayConfig = CandidateDisplayConfig(showCompositionMarkers = markers))
+                    session.type("aKa")
+                    assertTrue(session.handle(action))
+                    assertEquals(if (markers && readable) "あ▽" else "あ", connection.editable.toString())
+                    assertEquals(markers, session.hasComposition)
+                    if (markers) assertTrue(session.handle(action))
+                    assertFalse(session.hasComposition)
+                    assertEquals(-1, getComposingStart(connection))
+                    session.type("a")
+                    assertEquals("ああ", connection.editable.toString())
+                    assertFalse(session.hasComposition)
+                }
+            }
+        }
     }
 
     private fun getComposingStart(connection: Connection) =

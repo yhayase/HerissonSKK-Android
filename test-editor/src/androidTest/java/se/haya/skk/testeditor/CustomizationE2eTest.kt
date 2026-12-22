@@ -84,6 +84,8 @@ class CustomizationE2eTest {
         openCustomizationPage("候補の表示と選び方")
         setSwitch("未確定文字に ▽／▼ を表示する", false)
         saveCurrentPage()
+        assertMarkerlessControlHRestoresDirectInput()
+        openSettings()
         openCustomizationPage("キー操作とEmacs編集")
         choosePreference("Emacs キーバインド", "IME とアプリ")
         tapPreference("半角カナ")
@@ -330,6 +332,18 @@ class CustomizationE2eTest {
             awaitComposition(editor, "▽k", 0) { type("K") }
             awaitComposition(editor, "▽", 0) { key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON) }
             awaitEditorState(editor, "", 0) { key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON) }
+        }
+    }
+
+    private fun assertMarkerlessControlHRestoresDirectInput() {
+        withInitialEditor("", 0) { editor ->
+            key(KeyEvent.KEYCODE_J, KeyEvent.META_CTRL_ON)
+            awaitComposition(editor, "あか", start = 1) { type("aKa") }
+            awaitEditorState(editor, "あ", 1) { key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "ああ", 2) { type("a") }
+            awaitComposition(editor, "ああk", start = 2) { type("K") }
+            awaitEditorState(editor, "ああ", 2) { key(KeyEvent.KEYCODE_H, KeyEvent.META_CTRL_ON) }
+            awaitEditorState(editor, "あああ", 3) { type("a") }
         }
     }
 

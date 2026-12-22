@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import se.haya.skk.core.editing.EditCommand
 
 class BasicSkkEngineTest {
     private val lookups = mutableListOf<DictionaryQuery>()
@@ -427,7 +428,84 @@ class BasicSkkEngineTest {
         val emoji = "👩🏽‍💻"
         assertEquals(emoji, engine.dispatch(BasicSkkAction.Text(emoji)).view.composing)
         assertTrue(engine.dispatch(BasicSkkAction.Backspace).handled)
-        assertEquals("", engine.dispatch(BasicSkkAction.Text("")).view.composing)
+        assertEquals(InputPhase.IDLE, engine.state.phase)
+        assertNull(engine.dispatch(BasicSkkAction.Text("")).view.composing)
+    }
+
+    @Test fun `BSとC-hで最後の読みや未消化ローマ字を削除した後は表示設定に従う`() {
+        for (action in listOf(BasicSkkAction.Backspace, BasicSkkAction.Edit(EditCommand.BACKSPACE))) {
+            for (markers in listOf(false, true)) {
+                for ((input, count) in listOf("A" to 1, "K" to 1, "Ka" to 1, "Kana" to 2,
+                    "Kan" to 2, "/A" to 1)) {
+                    val engine = BasicSkkEngine(BasicSkkDictionary { emptyList() }, RegistrationPolicy(),
+                        candidateDisplayConfig = CandidateDisplayConfig(showCompositionMarkers = markers))
+                    engine.type(input)
+                    repeat(count) { index ->
+                        val result = engine.dispatch(action)
+                        assertTrue(result.handled)
+                        assertNull(result.commit)
+                        if (index < count - 1) assertTrue(engine.state.phase != InputPhase.IDLE)
+                    }
+                    assertEquals("", engine.state.reading)
+                    assertEquals("", engine.state.pendingRomaji)
+                    if (markers) {
+                        assertEquals(if (input.startsWith("/")) InputPhase.ABBREV else InputPhase.READING,
+                            engine.state.phase)
+                        assertTrue(engine.dispatch(action).handled)
+                    }
+                    assertEquals(InputPhase.IDLE, engine.state.phase)
+                    assertNull(engine.currentView.composing)
+                    assertEquals("あ", engine.dispatch(BasicSkkAction.Text("a")).commit)
+                    assertFalse(engine.dispatch(action).handled)
+                }
+            }
+        }
+    }
+
+    @Test fun `登録中の読みは最後の文字を削除しても空の読みを保つ`() {
+        for (action in listOf(BasicSkkAction.Backspace, BasicSkkAction.Edit(EditCommand.BACKSPACE))) {
+            val engine = BasicSkkEngine(BasicSkkDictionary { emptyList() }, RegistrationPolicy(enabled = true))
+            engine.type("Michi aKa")
+            assertEquals(1, engine.state.registrationDepth)
+            val deleted = engine.dispatch(action)
+            assertEquals("あ", deleted.view.registration?.body)
+            assertEquals(InputPhase.READING, engine.state.phase)
+            assertEquals("", engine.state.reading)
+            engine.dispatch(action)
+            assertEquals(InputPhase.IDLE, engine.state.phase)
+            assertEquals("あ", engine.currentView.registration?.body)
+        }
+    }
+
+    @Test fun `タッチ読みの最後の文字を削除すると通常入力へ戻る`() {
+        val engine = engine()
+        engine.dispatch(BasicSkkAction.StartTouchReading())
+        assertEquals(InputPhase.READING, engine.state.phase)
+        engine.dispatch(BasicSkkAction.TouchText("か"))
+        assertTrue(engine.dispatch(BasicSkkAction.Backspace).handled)
+        assertEquals(InputPhase.IDLE, engine.state.phase)
+        assertEquals("あ", engine.dispatch(BasicSkkAction.TouchText("あ")).commit)
+    }
+
+    @Test fun `空の読みの開始と前方削除はBSとは独立した状態を保つ`() {
+        for (action in listOf(BasicSkkAction.Backspace, BasicSkkAction.Edit(EditCommand.BACKSPACE))) {
+            val engine = engine()
+            engine.type("Q")
+            assertEquals(InputPhase.READING, engine.state.phase)
+            assertTrue(engine.dispatch(action).handled)
+            assertEquals(InputPhase.IDLE, engine.state.phase)
+            for (delete in listOf(BasicSkkAction.Delete, BasicSkkAction.Edit(EditCommand.DELETE))) {
+                engine.type("A")
+                engine.dispatch(BasicSkkAction.Home)
+                engine.dispatch(action)
+                assertEquals("あ", engine.state.reading)
+                engine.dispatch(delete)
+                assertEquals("", engine.state.reading)
+                assertEquals(InputPhase.READING, engine.state.phase)
+                engine.dispatch(action)
+                assertEquals(InputPhase.IDLE, engine.state.phase)
+            }
+        }
     }
 
     @Test fun `不正なUTF16は状態を部分更新せず拒否する`() {

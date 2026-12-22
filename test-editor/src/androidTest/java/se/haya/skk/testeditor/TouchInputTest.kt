@@ -598,6 +598,21 @@ class TouchInputTest {
         }
     }
 
+    @Test fun lastTouchReadingBackspaceRestoresDirectInput() {
+        launch().use { scenario ->
+            val editor = scenario.editorStartingWith("複数行 A")
+            requestKeyboard(editor)
+            touchRomaji("aKa")
+            awaitText(editor, "あか")
+            tapKeyboard("⌫")
+            awaitText(editor, "あ")
+            awaitNoComposition(editor)
+            tapKeyboard("a")
+            awaitText(editor, "ああ")
+            awaitNoComposition(editor)
+        }
+    }
+
     @Test fun idleTouchEditingFallsBackOnlyAfterSkkDeclinesIt() {
         launch().use { scenario ->
             val editor = scenario.editorStartingWith("複数行 A")
