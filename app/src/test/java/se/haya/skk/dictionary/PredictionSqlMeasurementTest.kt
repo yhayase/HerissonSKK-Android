@@ -250,7 +250,7 @@ class PredictionSqlMeasurementTest {
                             entry.candidates.forEach { candidate ->
                                 db.execSQL(
                                     "INSERT INTO candidate_usage(entry_key,template_text,okuri_condition,committed_text,last_used_sequence,date_expression) VALUES (?,?, '',?,?,0)",
-                                    arrayOf(entry.key, candidate.text, candidate.text, sequence--),
+                                    arrayOf<Any>(entry.key, candidate.text, candidate.text, sequence--),
                                 )
                             }
                         }
