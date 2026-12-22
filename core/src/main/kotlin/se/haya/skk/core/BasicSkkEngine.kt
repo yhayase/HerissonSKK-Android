@@ -1634,16 +1634,29 @@ class BasicSkkEngine(
             return if (candidateIndex < inlineCandidateCount) commitCandidate(candidateIndex)
             else selectPrevious()
         }
-        if (romanizer.backspacePending()) return Outcome(true)
+        if (romanizer.backspacePending()) {
+            finishEmptyReadingAfterBackspace()
+            return Outcome(true)
+        }
         if (phase == InputPhase.IDLE) return Outcome(false)
         val oldText = buffer.text
         val oldCursor = buffer.cursor
         if (buffer.backspace()) {
             adjustBoundaryAfterBackspace(oldText, oldCursor)
+            finishEmptyReadingAfterBackspace()
             return Outcome(true)
         }
         if (buffer.text.isEmpty()) clearComposition()
         return Outcome(true)
+    }
+
+    private fun finishEmptyReadingAfterBackspace() {
+        if (!candidateDisplayConfig.showCompositionMarkers && registrations.isEmpty() &&
+            (phase == InputPhase.READING || phase == InputPhase.ABBREV) &&
+            buffer.text.isEmpty() && romanizer.pending.isEmpty()
+        ) {
+            clearComposition()
+        }
     }
 
     /**
@@ -1673,6 +1686,7 @@ class BasicSkkEngine(
             return Outcome(true, notice = "この内部入力ではこの編集操作を利用できません")
         }
         if (command == EditCommand.BACKSPACE && romanizer.backspacePending()) {
+            finishEmptyReadingAfterBackspace()
             clearPreferredEditColumn()
             return Outcome(true)
         }
@@ -1721,6 +1735,7 @@ class BasicSkkEngine(
         if (plan.changed) {
             buffer = EditableBuffer(plan.text, plan.cursor)
             adjustBoundaryAfterEdit(oldBoundary, plan.deletedRange?.start, plan.deletedRange?.end)
+            if (command == EditCommand.BACKSPACE) finishEmptyReadingAfterBackspace()
         }
         return Outcome(true)
     }
