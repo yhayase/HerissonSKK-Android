@@ -358,7 +358,7 @@ class BoundedSQLiteDictionaryTest {
                     repeat(2_000) { index ->
                         val key = "あ${index.toString().padStart(5, '0')}"
                         db.execSQL("INSERT INTO candidate_usage(entry_key,template_text,okuri_condition,committed_text,last_used_sequence) VALUES(?,?,'',?,?)",
-                            arrayOf(key, "履歴".repeat(10), "確定".repeat(10), index))
+                            arrayOf<Any>(key, "履歴".repeat(10), "確定".repeat(10), index))
                         db.execSQL("INSERT INTO candidate_suppressions(source_id,entry_key,candidate_text,okuri_condition) VALUES('removed',?,?,'')",
                             arrayOf(key, "抑止".repeat(10)))
                     }

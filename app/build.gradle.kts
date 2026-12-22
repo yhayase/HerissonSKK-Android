@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,6 +7,9 @@ plugins {
 
 // 検証スクリプトでは SDK ごとに JVM を分け、Robolectric のネイティブ資源競合を避けます。
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(JavaLanguageVersion.of(17))
+    })
     providers.gradleProperty("robolectric.enabledSdks").orNull?.let {
         systemProperty("robolectric.enabledSdks", it)
     }
@@ -14,6 +19,13 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
             "SKK_CI_ROBOLECTRIC_DIR に既存のディレクトリの絶対パスを指定してください: $it"
         }
         systemProperty("robolectric.dependency.dir", dependencyDir.absolutePath)
+    }
+}
+
+kotlin {
+    jvmToolchain(17)
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
     }
 }
 
@@ -41,7 +53,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
     testOptions { unitTests.isIncludeAndroidResources = true }
     packaging {
         resources.pickFirsts += "META-INF/icu-LICENSE.txt"

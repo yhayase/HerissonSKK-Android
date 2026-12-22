@@ -198,7 +198,7 @@ class SQLitePredictionPagingTest {
                 try {
                     repeat(1_000) { index ->
                         database.execSQL("INSERT INTO candidate_usage(entry_key,template_text,okuri_condition,committed_text,last_used_sequence,date_expression) VALUES (?,?, '',?,?,0)",
-                            arrayOf("い$index", "対象外", "対象外", index.toLong() + 10))
+                            arrayOf<Any>("い$index", "対象外", "対象外", index.toLong() + 10))
                     }
                     database.setTransactionSuccessful()
                 } finally {
@@ -233,7 +233,7 @@ class SQLitePredictionPagingTest {
     private fun usage(name: String, key: String, text: String, sequence: Long) {
         context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { database ->
             database.execSQL("INSERT INTO candidate_usage(entry_key,template_text,okuri_condition,committed_text,last_used_sequence,date_expression) VALUES (?,?,?, ?,?,0)",
-                arrayOf(key, text, "", text, sequence))
+                arrayOf<Any>(key, text, "", text, sequence))
         }
     }
 

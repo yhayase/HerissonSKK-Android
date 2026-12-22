@@ -38,8 +38,15 @@ jobs:
         timeout-minutes: 15
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;35.0.0'
-      - name: CI 専用 Gradle ディレクトリを設定
-        run: echo "GRADLE_USER_HOME=$RUNNER_TEMP/skk-gradle" >> "$GITHUB_ENV"
+      - name: Gradle 用 JDK 25 と CI 専用 Gradle ディレクトリを設定
+        run: |
+          "$JAVA_HOME_25_X64/bin/java" -version
+          "$JAVA_HOME_17_X64/bin/javac" -version
+          echo "JAVA_HOME=$JAVA_HOME_25_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_25_X64/bin" >> "$GITHUB_PATH"
+          echo "GRADLE_USER_HOME=$RUNNER_TEMP/skk-gradle" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/skk-gradle"
+          echo 'org.gradle.java.installations.fromEnv=JAVA_HOME_17_X64' > "$RUNNER_TEMP/skk-gradle/gradle.properties"
       - name: 同じ PR の依存関係キャッシュを復元
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
         with:
@@ -132,8 +139,15 @@ jobs:
         timeout-minutes: 15
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;35.0.0'
-      - name: CI 専用 Gradle ディレクトリを設定
-        run: echo "GRADLE_USER_HOME=$RUNNER_TEMP/skk-gradle" >> "$GITHUB_ENV"
+      - name: Gradle 用 JDK 25 と CI 専用 Gradle ディレクトリを設定
+        run: |
+          "$JAVA_HOME_25_X64/bin/java" -version
+          "$JAVA_HOME_17_X64/bin/javac" -version
+          echo "JAVA_HOME=$JAVA_HOME_25_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_25_X64/bin" >> "$GITHUB_PATH"
+          echo "GRADLE_USER_HOME=$RUNNER_TEMP/skk-gradle" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/skk-gradle"
+          echo 'org.gradle.java.installations.fromEnv=JAVA_HOME_17_X64' > "$RUNNER_TEMP/skk-gradle/gradle.properties"
       - name: 準備済み APK を取得
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -166,7 +180,7 @@ jobs:
           # Kotlin のデーモンは Gradle の上限を継承するため、従来の 2 GiB を指定します。
           printf '%s\n' \
             'org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8' \
-            'kotlin.daemon.jvmargs=-Xmx2g' > "$GRADLE_USER_HOME/gradle.properties"
+            'kotlin.daemon.jvmargs=-Xmx2g' >> "$GRADLE_USER_HOME/gradle.properties"
           python3 scripts/verify-local.py --offline --prepared-debug-apks "$RUNNER_TEMP/skk-prepared-apks"
       - name: 検証記録を保存
         if: always()

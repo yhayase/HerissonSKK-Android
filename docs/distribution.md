@@ -12,9 +12,11 @@
 
 ## 成果物の作成
 
-JDK 17 以上、Android SDK Platform 36、Build Tools 35.0.0 を用意し、SDK の場所を `ANDROID_HOME` または Git 管理外の `local.properties` に指定します。現行のビルド定義と必要な版は[開発ガイド](development.md)と `app/build.gradle.kts` を確認してください。
+JDK 17、Android SDK Platform 36、Build Tools 35.0.0 を用意します。Gradle は JDK 17 のみでも実行できます。CI と同じ JDK 25 で実行する場合は、コンパイルとホストテスト用の JDK 17 も必要です。[開発ガイド](development.md)に従って `JAVA_HOME` と `PATH` を実行用の JDK に設定し、Gradle が JDK 17 を Java toolchain として検出できることを確認します。SDK の場所は `ANDROID_HOME` または Git 管理外の `local.properties` に指定します。現行のビルド定義は `app/build.gradle.kts` を確認します。
 
 ```sh
+./gradlew --version
+./gradlew -q javaToolchains
 python3 scripts/verify-local.py
 ./gradlew :app:bundleRelease
 ```

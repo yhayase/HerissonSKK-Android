@@ -2,9 +2,13 @@
 
 ## 開発環境と構成
 
-JDK 17 以上、Android SDK Platform 36、Build Tools 35.0.0、Python 3 とリポジトリの Gradle Wrapper を使います。SDK の場所は各自の Git 管理外 `local.properties` の `sdk.dir` または `ANDROID_HOME` で指定します。`core` は Android に依存しない入力・辞書契約、`app` は IME・設定・保存・Android 接続、`test-editor` は別アプリとの入力試験を担当します。現行の `minSdk`、`compileSdk`、`targetSdk`、依存版は各モジュールの Gradle 定義を確認します。
+JDK 17、Android SDK Platform 36、Build Tools 35.0.0、Python 3 とリポジトリの Gradle Wrapper を使います。SDK の場所は各自の Git 管理外 `local.properties` の `sdk.dir` または `ANDROID_HOME` で指定します。`core` は Android に依存しない入力・辞書契約、`app` は IME・設定・保存・Android 接続、`test-editor` は別アプリとの入力試験を担当します。Gradle 9.1.0、Android Gradle Plugin 8.13.2、Kotlin Gradle Plugin 2.3.21 を使い、Java と Kotlin の JVM ターゲットは 17 です。現行の `minSdk`、`compileSdk`、`targetSdk`、依存版は各モジュールの Gradle 定義を確認します。
+
+Gradle は JDK 17 のみでも実行できます。CI と同じ JDK 25 で Gradle を実行する場合は、コンパイルとホストテスト用の JDK 17 も必要です。Gradle の実行に使う JDK のインストール先を `JAVA_HOME` に設定し、その `bin` を `PATH` の先頭に追加します。JDK 17 は Gradle の Java toolchain に自動検出される場所にインストールします。自動検出されない場合は、JDK 17 のインストール先を `JAVA_HOME_17_X64` に設定し、Gradle ユーザーホーム（既定は `~/.gradle`）の `gradle.properties` に `org.gradle.java.installations.fromEnv=JAVA_HOME_17_X64` を追加します。下のコマンドで Gradle の Launcher JVM と Daemon JVM が選択した JDK の版（17 または 25）であることと、Java toolchain の一覧に JDK 17 があることを確認します。
 
 ```sh
+./gradlew --version
+./gradlew -q javaToolchains
 ./gradlew :core:test
 ./gradlew :app:testDebugUnitTest -Probolectric.enabledSdks=26
 ./gradlew :app:lintDebug :app:assembleDebug \
@@ -14,7 +18,7 @@ python3 scripts/verify-local.py
 
 `verify-local.py` は単体・ホスト試験、Lint、配布物の通知・権限を検査し、結果を `build/reports/local-verification/` へ保存します。既存キャッシュだけで実行する場合は `--offline` を付けます。debug APK は `app/build/outputs/apk/debug/app-debug.apk` に生成します。
 
-別アプリとの入力経路を専用エミュレーターで確認する場合は、APK を作成してからシリアルを指定します。
+別アプリとの入力経路を専用エミュレーターで確認する場合は、APK を作成してからシリアルを指定します。Android SDK の Command-line Tools と端末試験では、必要に応じて JDK 17 を使用します。
 
 ```sh
 ./gradlew :app:assembleDebug :test-editor:assembleDebug :test-editor:assembleDebugAndroidTest
@@ -28,6 +32,8 @@ python3 scripts/test-emulator.py --serial emulator-5554
 ## Pull Request の CI
 
 `main` 宛ての PR では、マージ予定のコミットで依存関係を準備し、アプリと試験用エディターの debug APK と instrumentation APK を 1 回の準備ジョブでビルドします。準備後にホスト検証とエミュレーターでの端末試験を並行実行します。必須チェックの `Android CI` は、準備とホスト検証（ビルド・単体試験・Lint）の両方の成功を条件とします。端末試験は実行と結果の記録を続け、当面はマージの必須条件から外します。間欠失敗は [Issue #19](https://github.com/yhayase/HerissonSKK-Android/issues/19) で追跡します。
+
+準備ジョブとホスト検証ジョブは、Ubuntu 24.04 のランナーに導入済みの JDK 25 で Gradle を実行し、JDK 17 を Java toolchain として検出できるよう設定します。SDK の準備とエミュレーターでの端末試験には JDK 17 を使います。
 
 準備ジョブは、同じ PR の Gradle の外部依存と Robolectric の JAR をキャッシュから復元します。キャッシュがない場合や一部不足している場合は、必要な依存関係を取得します。Gradle Wrapper は準備ジョブごとに公式配布元から取得した ZIP を固定の SHA-256 で検証し、展開した配布物を同じ実行のホスト検証へ渡します。CI では Maven Central の依存を Google Cloud の公開ミラーからのみ取得し、Android Gradle Plugin や AndroidX などの依存には Google Maven を使います。Robolectric の API 26・30・35 用 JAR は、キャッシュから復元した場合もサイズと固定の SHA-256 を検証します。依存バージョンを変更するときは、Gradle の検証メタデータ `gradle/verification-metadata.xml` と、Robolectric に該当する場合は `scripts/prepare-ci-robolectric.py` の JAR 情報を確認して更新します。
 
