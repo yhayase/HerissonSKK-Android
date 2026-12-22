@@ -37,6 +37,45 @@ class ParseMeasurementTest(unittest.TestCase):
         self.assertEqual(result['keys'], 75)
         self.assertEqual(len(result['key_gaps_ms']), 74)
 
+    def test_key_timing_and_candidate_update_proxy(self):
+        trial, log = self.fixture()
+        def row(kind, time, fields):
+            return f'I SKKP: {kind} trial={trial} pid=42 time_ms={time} {fields}'
+        log = log.replace('duration_ms=0', 'duration_ms=2', 1)
+        log = log.replace('I/SKKP    ( 123): END',
+                          row('CANDIDATES', 11, 'count=2') + '\n' +
+                          row('CANDIDATES', 12, 'count=0') + '\n' +
+                          row('CANDIDATES', 85, 'count=1') + '\n' +
+                          row('UI', 86, 'name=keyboard_draw count=4 cpu_ns=9') + '\n' +
+                          'I/SKKP    ( 123): END')
+        result = parse(log, trial)
+        self.assertEqual(result['key_duration_ms'][:2], [2, 0])
+        self.assertEqual(result['nonempty_candidate_update_proxy_ms'], [0, 1])
+        self.assertEqual(result['ui_inclusive'], {'keyboard_draw': {'count': 4, 'cpu_ns': 9}})
+
+    def test_candidate_order_uses_record_order_when_timestamps_match(self):
+        trial, log = self.fixture()
+        digest = 'a' * 64
+        lines = []
+        for line in log.splitlines():
+            if ': KEY ' in line:
+                prefix, fields = line.split(': KEY ')
+                index = int(fields.split('index=')[1].split()[0])
+                base = fields.split('index=')[0]
+                lines.append(f'{prefix}: KEY_START {base}index={index}')
+                if index in (1, 3):
+                    count = 1 if index == 1 else 0
+                    lines.append(f'{prefix}: CANDIDATES {base}count={count} digest={digest}')
+            lines.append(line)
+        order = parse('\n'.join(lines), trial)['key_candidate_order']
+        self.assertEqual(order[:4], [
+            {'count': 1, 'digest': digest}, {'count': 1, 'digest': digest},
+            {'count': 0, 'digest': None}, {'count': 0, 'digest': None},
+        ])
+        self.assertEqual(len(order), 75)
+        with self.assertRaisesRegex(ValueError, 'ダイジェスト'):
+            parse('\n'.join(lines).replace(digest, 'invalid'), trial)
+
     def test_warm_requires_completed_prelude_vocabulary(self):
         trial, log = self.fixture()
         for altered in (log.split('\n', 1)[1], log.replace('completed=true', 'completed=false'),

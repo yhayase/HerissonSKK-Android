@@ -2,13 +2,15 @@ diff --git a/app/src/main/java/se/haya/skk/PredictionMeasurement.kt b/app/src/ma
 new file mode 100644
 --- /dev/null
 +++ b/app/src/main/java/se/haya/skk/PredictionMeasurement.kt
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,155 @@
 +package se.haya.skk
 +
 +import android.os.Debug
 +import android.os.Process
 +import android.os.SystemClock
 +import android.util.Log
++import java.security.MessageDigest
++import java.nio.ByteBuffer
 +import java.util.concurrent.Executor
 +import java.util.concurrent.atomic.AtomicBoolean
 +import java.util.concurrent.atomic.AtomicInteger
@@ -55,12 +57,69 @@ new file mode 100644
 +        }
 +    }
 +
++    private var mode = ""
++    private var measuringUi = false
++    private data class UiCount(var count: Int = 0, var cpuNs: Long = 0)
++    private val uiCounts = mutableMapOf<String, UiCount>()
++    val orderEnabled get() = mode == "order"
++
++    fun beginUi() {
++        if (mode != "diagnostic") return
++        uiCounts.clear()
++        measuringUi = true
++    }
++
++    fun endUi() {
++        measuringUi = false
++        uiCounts.forEach { (name, count) ->
++            event("UI", "name=$name count=${count.count} cpu_ns=${count.cpuNs}")
++        }
++    }
++
++    fun <T> timed(name: String, block: () -> T): T {
++        if (!measuringUi) return block()
++        val cpu = Debug.threadCpuTimeNanos()
++        try {
++            return block()
++        } finally {
++            val elapsed = Debug.threadCpuTimeNanos() - cpu
++            val count = uiCounts.getOrPut(name) { UiCount() }
++            count.count++
++            count.cpuNs += elapsed
++        }
++    }
++
++    fun changedPrimary() {
++        if (measuringUi) uiCounts.getOrPut("primary_changed") { UiCount() }.count++
++    }
++
++    // 候補の表示順・ラベル・本文・注釈を長さ付きの UTF-8 で照合します。
++    fun candidates(items: List<CandidateMenuItem>) {
++        if (!orderEnabled) {
++            event("CANDIDATES", "count=${items.size}")
++            return
++        }
++        val digest = MessageDigest.getInstance("SHA-256")
++        fun number(value: Int) { digest.update(ByteBuffer.allocate(4).putInt(value).array()) }
++        fun field(value: String?) {
++            val bytes = value?.toByteArray(Charsets.UTF_8)
++            number(bytes?.size ?: -1)
++            if (bytes != null) digest.update(bytes)
++        }
++        number(items.size)
++        items.forEach { field(it.label.toString()); field(it.text); field(it.annotation) }
++        val hash = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
++        event("CANDIDATES", "count=${items.size} digest=$hash")
++    }
++
 +    fun initialize(packageName: String): Trial? {
 +        if (packageName != "se.haya.skk.benchmark") return null
 +        val name = Runtime.getRuntime().exec(arrayOf("getprop", "debug.skk.trial"))
 +            .inputStream.bufferedReader().use { it.readText().trim() }
 +        val match = Regex("(qwerty|ten)-(traditional|extended)-(cold|warm)-(80|200)")
 +            .matchEntire(name) ?: return null
++        mode = Runtime.getRuntime().exec(arrayOf("getprop", "debug.skk.probe"))
++            .inputStream.bufferedReader().use { it.readText().trim() }
 +        val (_, layout, profile, temperature, interval) = match.groupValues
 +        return Trial(name, layout == "ten", profile == "extended", temperature == "warm",
 +            interval.toLong()).also { trial = it }
@@ -103,7 +162,7 @@ diff --git a/app/src/main/java/se/haya/skk/SkkInputMethodService.kt b/app/src/ma
 --- a/app/src/main/java/se/haya/skk/SkkInputMethodService.kt
 +++ b/app/src/main/java/se/haya/skk/SkkInputMethodService.kt
 @@ -207,6 +207,12 @@
- 
+
      override fun onCreate() {
          super.onCreate()
 +        PredictionMeasurement.initialize(packageName)?.let { trial ->
@@ -116,7 +175,7 @@ diff --git a/app/src/main/java/se/haya/skk/SkkInputMethodService.kt b/app/src/ma
          clipboard = getSystemService(ClipboardManager::class.java)
          dictionaries = DictionaryRuntime.get(this)
 @@ -584,6 +590,11 @@
- 
+
      override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
          super.onStartInputView(info, restarting)
 +        val trial = PredictionMeasurement.trial
@@ -127,12 +186,10 @@ diff --git a/app/src/main/java/se/haya/skk/SkkInputMethodService.kt b/app/src/ma
          // 入力欄だけ切り替わる場合は、IME 窓の表示通知が再び来るとは限りません。
          if (isInputViewShown) {
              inputWindowVisible = true
-@@ -1215,6 +1226,107 @@
-         }
-         current?.refreshPredictionDictionary()
+@@ -1217,6 +1228,110 @@
          render()
-+    }
-+
+     }
+
 +    private var measurementStarted = false
 +
 +    private fun measurePrediction(trial: PredictionMeasurement.Trial) {
@@ -169,6 +226,7 @@ diff --git a/app/src/main/java/se/haya/skk/SkkInputMethodService.kt b/app/src/ma
 +                return
 +            }
 +            var index = 0
++            probe.beginUi()
 +            val start = now()
 +            val mainStart = mainCpu()
 +            val processStart = processCpu()
@@ -182,6 +240,7 @@ diff --git a/app/src/main/java/se/haya/skk/SkkInputMethodService.kt b/app/src/ma
 +                if (index == keys.length) {
 +                    val main = mainCpu() - mainStart
 +                    val process = processCpu() - processStart
++                    probe.endUi()
 +                    if (text() != expected) {
 +                        probe.event("ERROR", "reason=unexpected_text")
 +                        return
@@ -199,6 +258,7 @@ diff --git a/app/src/main/java/se/haya/skk/SkkInputMethodService.kt b/app/src/ma
 +                    handler.postDelayed({ drained() }, 100)
 +                    return
 +                }
++                if (probe.orderEnabled) probe.event("KEY_START", "index=${index + 1}")
 +                val cpu = mainCpu()
 +                type(keys[index++])
 +                probe.event("KEY", "index=$index start_ms=$at main_cpu_ns=${mainCpu() - cpu} duration_ms=${now() - at}")
@@ -232,17 +292,19 @@ diff --git a/app/src/main/java/se/haya/skk/SkkInputMethodService.kt b/app/src/ma
 +        } else {
 +            handler.postDelayed({ begin() }, 800)
 +        }
-     }
- 
++    }
++
      private fun render() = render(shouldShowTouchCharacters())
-@@ -1507,6 +1619,11 @@
+
+     private fun render(touch: Boolean) {
+@@ -1507,6 +1622,11 @@
                  })
              })
          }
 +        val previousItems = renderedPresentation.menuItems.map { Triple(it.label, it.text, it.annotation) }
 +        val nextItems = presentation.menuItems.map { Triple(it.label, it.text, it.annotation) }
 +        if (previousItems != nextItems) {
-+            PredictionMeasurement.event("CANDIDATES", "count=${nextItems.size}")
++            PredictionMeasurement.candidates(presentation.menuItems)
 +        }
          renderedPresentation = presentation
          renderedRegistration = current?.view?.registration
@@ -289,12 +351,12 @@ diff --git a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt b/
          for ((prefix, search) in searches) {
              if (search in empty) continue
 @@ -269,14 +274,14 @@
- 
+
      private fun loadScreenHistory(screen: ScreenPredictionQuery, prefixes: List<String>, reads: RequestReads): List<PredictionHistoryEntry> {
          if (!predictionHistoryAllowed || !screen.options.enabled || prefixes.isEmpty()) return emptyList()
 -        reads.read { allPredictionHistory() }?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
 +        reads.read { se.haya.skk.PredictionMeasurement.historyCall(); allPredictionHistory() }?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
- 
+
          val previousWord = screen.context.previousWord.takeIf { screen.options.context }
          val entries = LinkedHashSet<PredictionHistoryEntry>()
          for (prefix in prefixes) {
@@ -317,7 +379,7 @@ diff --git a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt b/
                  alternativePrefixes = emptyList(),
                  workLimit = perPrefixWork,
 @@ -346,7 +353,7 @@
- 
+
      private fun postReady(demand: Demand) {
          try {
 -            callbackExecutor.execute {
@@ -361,7 +423,7 @@ diff --git a/app/src/main/java/se/haya/skk/input/EditorSession.kt b/app/src/main
                          if (!active || failed || revision != dictionaryRevision) return@callback
                          dictionaryReadPending = false
                          pendingReadScope = null
-@@ -1431,7 +1433,7 @@
+@@ -1445,7 +1447,7 @@
          // キャッシュに追加範囲がある場合も、先頭ページを公開してから取得を始めます。
          if (notifyPublished) onStateChanged()
          try {
@@ -392,7 +454,7 @@ diff --git a/app/src/main/java/se/haya/skk/dictionary/SQLiteDictionaryRepository
          prefixReads++
          val database = helper.readableDatabase
          return database.inReadTransaction {
-@@ -792,6 +793,7 @@
+@@ -800,6 +801,7 @@
      ): Set<PredictionQuery> {
          if (queries.size !in 2..PredictionQuery.MAX_PREFIXES) return emptySet()
          check(!closed) { "辞書保管庫は閉じています" }
@@ -400,33 +462,33 @@ diff --git a/app/src/main/java/se/haya/skk/dictionary/SQLiteDictionaryRepository
          prefixReads++
          val database = helper.readableDatabase
          return database.inReadTransaction {
-@@ -897,7 +899,7 @@
+@@ -905,7 +907,7 @@
      }
- 
+
      private fun readPredictionUsage(database: SQLiteDatabase, target: PredictionHistoryTarget): Long? =
 -        database.query(TABLE_USAGE, arrayOf(COLUMN_LAST_USED_SEQUENCE),
 +        database.also { se.haya.skk.PredictionMeasurement.sqlRead() }.query(TABLE_USAGE, arrayOf(COLUMN_LAST_USED_SEQUENCE),
              "$COLUMN_ENTRY_KEY=? AND $COLUMN_TEMPLATE_TEXT=? AND $COLUMN_OKURI=? AND $COLUMN_COMMITTED_TEXT=? AND $COLUMN_DATE_EXPRESSION=?",
              arrayOf(target.readingKey, target.templateText, target.okuriCondition ?: NO_OKURI, target.committedText, if (target.dateExpression) "1" else "0"),
              null, null, null, "1").use { if (it.moveToFirst()) it.getLong(0) else null }
-@@ -917,12 +919,12 @@
+@@ -925,12 +927,12 @@
      @Synchronized fun dictionaryRevision(): Long = readRevision(helper.readableDatabase)
- 
+
      private fun readRevision(database: SQLiteDatabase): Long =
 -        database.rawQuery("SELECT revision FROM dictionary_metadata WHERE singleton=1", null).use {
 +        database.also { se.haya.skk.PredictionMeasurement.sqlRead() }.rawQuery("SELECT revision FROM dictionary_metadata WHERE singleton=1", null).use {
              check(it.moveToFirst()); it.getLong(0)
          }
- 
+
      private fun readAllowFallback(database: SQLiteDatabase): Boolean =
 -        database.rawQuery("SELECT allow_fallback FROM dictionary_metadata WHERE singleton=1", null).use {
 +        database.also { se.haya.skk.PredictionMeasurement.sqlRead() }.rawQuery("SELECT allow_fallback FROM dictionary_metadata WHERE singleton=1", null).use {
              check(it.moveToFirst()); it.getInt(0) != 0
          }
- 
-@@ -1415,7 +1417,7 @@
+
+@@ -1423,7 +1425,7 @@
      }
- 
+
      private fun querySources(database: SQLiteDatabase): List<DictionarySourceInfo> = buildList {
 -        database.query(
 +        database.also { se.haya.skk.PredictionMeasurement.sqlRead() }.query(
@@ -446,7 +508,7 @@ diff --git a/app/src/main/java/se/haya/skk/dictionary/PredictionHistorySql.kt b/
          ORDER BY sequence DESC, reading, surface, previous_word
 @@ -122,7 +123,7 @@
  }
- 
+
  internal fun SQLiteDatabase.readAllHistory(excludeSuppressed: String): List<PredictionHistoryEntry> =
 -    rawQuery("""
 +    also { se.haya.skk.PredictionMeasurement.sqlRead() }.rawQuery("""
@@ -476,5 +538,134 @@ diff --git a/test-editor/src/main/java/se/haya/skk/testeditor/InputTestActivity.
 +            }, 400)
 +        }
      }
- 
+
      companion object {
+diff --git a/app/src/main/java/se/haya/skk/CandidateStatusView.kt b/app/src/main/java/se/haya/skk/CandidateStatusView.kt
+--- a/app/src/main/java/se/haya/skk/CandidateStatusView.kt
++++ b/app/src/main/java/se/haya/skk/CandidateStatusView.kt
+@@ -591,6 +591,10 @@
+     }
+
+     fun show(presentation: CandidateStatusPresentation) {
++        se.haya.skk.PredictionMeasurement.timed("candidate_show") { showMeasured(presentation) }
++    }
++
++    private fun showMeasured(presentation: CandidateStatusPresentation) {
+         if (appliedColors != KeyboardColors.resolve(context)) refreshColors()
+         expandedStatus = presentation.expandedStatus || presentation.registration != null
+         presentation.registration?.let(registrationEditor::show)
+@@ -635,6 +639,10 @@
+     }
+
+     private fun renderMenu(presentation: CandidateStatusPresentation, viewport: TouchViewport) {
++        se.haya.skk.PredictionMeasurement.timed("candidate_render") { renderMenuMeasured(presentation, viewport) }
++    }
++
++    private fun renderMenuMeasured(presentation: CandidateStatusPresentation, viewport: TouchViewport) {
+         val packing = if (physicalPresentation) emptyList() else
+             touchColumns(presentation.menuItems.map { it.text }, 0, presentation.showPageControls,
+                 viewport.rows, limitToPage = reserveTouchViewport && !modalPresentation).columns
+@@ -804,6 +812,10 @@
+     }
+
+     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
++        se.haya.skk.PredictionMeasurement.timed("candidate_layout") { onLayoutMeasured(changed, left, top, right, bottom) }
++    }
++
++    private fun onLayoutMeasured(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+         super.onLayout(changed, left, top, right, bottom)
+         // TextView の省略数は実際に幅を割り当てた後だけ正確に判定できます。
+         detailButton.visibility = View.GONE
+@@ -869,7 +881,17 @@
+         return (width - content.paddingLeft - content.paddingRight).coerceAtLeast(1)
+     }
+
++    override fun dispatchDraw(canvas: android.graphics.Canvas) {
++        se.haya.skk.PredictionMeasurement.timed("candidate_draw") {
++            super.dispatchDraw(canvas)
++        }
++    }
++
+     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++        se.haya.skk.PredictionMeasurement.timed("candidate_measure") { onMeasureMeasured(widthMeasureSpec, heightMeasureSpec) }
++    }
++
++    private fun onMeasureMeasured(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+         touchViewportWidth = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) 0
+             else MeasureSpec.getSize(widthMeasureSpec)
+         val viewport = touchViewport()
+diff --git a/app/src/main/java/se/haya/skk/TouchCandidateOverlay.kt b/app/src/main/java/se/haya/skk/TouchCandidateOverlay.kt
+--- a/app/src/main/java/se/haya/skk/TouchCandidateOverlay.kt
++++ b/app/src/main/java/se/haya/skk/TouchCandidateOverlay.kt
+@@ -54,6 +54,11 @@
+
+     fun show(parent: View, area: Rect, presentation: CandidateStatusPresentation,
+              source: EditorSession.TouchComposition?, cursor: CursorAnchorInfo?, predictionPending: Boolean = false) {
++        se.haya.skk.PredictionMeasurement.timed("overlay_show") { showMeasured(parent, area, presentation, source, cursor, predictionPending) }
++    }
++
++    private fun showMeasured(parent: View, area: Rect, presentation: CandidateStatusPresentation,
++             source: EditorSession.TouchComposition?, cursor: CursorAnchorInfo?, predictionPending: Boolean = false) {
+         val token = parent.windowToken
+         if (token == null || area.isEmpty) return dismiss()
+
+@@ -106,6 +111,10 @@
+     }
+
+     fun dismiss() {
++        se.haya.skk.PredictionMeasurement.timed("overlay_dismiss") { dismissMeasured() }
++    }
++
++    private fun dismissMeasured() {
+         preview.text = ""
+         status.text = ""
+         remove(supplementary)
+diff --git a/app/src/main/java/se/haya/skk/input/PrimaryActionButton.kt b/app/src/main/java/se/haya/skk/input/PrimaryActionButton.kt
+--- a/app/src/main/java/se/haya/skk/input/PrimaryActionButton.kt
++++ b/app/src/main/java/se/haya/skk/input/PrimaryActionButton.kt
+@@ -24,6 +24,7 @@
+     internal fun setActionLabel(label: String) {
+         val visibleLabel = if (label == "送信" || label == "検索") "" else label
+         val changed = actionLabel != label
++        if (changed) se.haya.skk.PredictionMeasurement.changedPrimary()
+         if ((actionLabel == "確定" || actionLabel == "登録") && label != "確定" && label != "登録") {
+             // 確定・登録を押している間に入力先アクションへ変わった場合は、押下と配送待ちのクリックを取り消します。
+             val now = SystemClock.uptimeMillis()
+diff --git a/app/src/main/java/se/haya/skk/input/TouchKeyboardView.kt b/app/src/main/java/se/haya/skk/input/TouchKeyboardView.kt
+--- a/app/src/main/java/se/haya/skk/input/TouchKeyboardView.kt
++++ b/app/src/main/java/se/haya/skk/input/TouchKeyboardView.kt
+@@ -247,7 +247,23 @@
+         requestLayout()
+     }
+
++    override fun dispatchDraw(canvas: android.graphics.Canvas) {
++        se.haya.skk.PredictionMeasurement.timed("keyboard_draw") {
++            super.dispatchDraw(canvas)
++        }
++    }
++
++    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
++        se.haya.skk.PredictionMeasurement.timed("keyboard_layout") {
++            super.onLayout(changed, left, top, right, bottom)
++        }
++    }
++
+     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
++        se.haya.skk.PredictionMeasurement.timed("keyboard_measure") { onMeasureMeasured(widthMeasureSpec, heightMeasureSpec) }
++    }
++
++    private fun onMeasureMeasured(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+         val availableWidth = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) resources.displayMetrics.widthPixels else MeasureSpec.getSize(widthMeasureSpec)
+         val useWide = availableWidth >= dp(WIDE_QWERTY_MIN_WIDTH_DP)
+         if (wide != useWide) {
+@@ -496,6 +512,10 @@
+     }
+
+     fun updatePrimaryAction(label: String, enabled: Boolean = true) {
++        se.haya.skk.PredictionMeasurement.timed("primary_update") { updatePrimaryActionMeasured(label, enabled) }
++    }
++
++    private fun updatePrimaryActionMeasured(label: String, enabled: Boolean = true) {
+         tenKeyView?.updatePrimaryAction(label, enabled)
+         primaryLabel = label
+         primaryEnabled = enabled
