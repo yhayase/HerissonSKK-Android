@@ -5,6 +5,8 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.widget.Button
 
 /** 送信・検索だけを文字色の単色アイコンで表示する主操作キーです。 */
@@ -22,6 +24,17 @@ internal class PrimaryActionButton(context: Context) : Button(context) {
     internal fun setActionLabel(label: String) {
         val visibleLabel = if (label == "送信" || label == "検索") "" else label
         val changed = actionLabel != label
+        if ((actionLabel == "確定" || actionLabel == "登録") && label != "確定" && label != "登録") {
+            // 確定・登録を押している間に入力先アクションへ変わった場合は、押下と配送待ちのクリックを取り消します。
+            val now = SystemClock.uptimeMillis()
+            val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+            try {
+                super.onTouchEvent(cancel)
+            } finally {
+                cancel.recycle()
+            }
+            cancelPendingInputEvents()
+        }
         actionLabel = label
         if (contentDescription != label) contentDescription = label
         if (text.toString() != visibleLabel) text = visibleLabel
