@@ -987,6 +987,63 @@ class EditorSessionTest {
         }
     }
 
+    @Test fun `改行の遅延通知で次の待機ローマ字を確定しない`() {
+        for (touch in listOf(false, true)) for (first in listOf("k", "n")) {
+            val connection = HandoffConnection()
+            val current = EditorSession(1, connection, false, true, 0, 0)
+            fun enter() = if (touch) current.handleTouchPrimary() else current.handleHardwareEnter()
+            current.type("1")
+            current.onSelection(1, 1, -1, -1)
+            current.type(first)
+            current.onSelection(2, 2, 1, 2)
+            assertTrue(enter())
+            val committed = if (first == "n") "1ん" else "1"
+            val newlineEnd = committed.length + 1
+            current.onSelection(committed.length, committed.length, -1, -1, 2, 2)
+            assertEquals(committed + "\n", connection.editable.toString())
+            current.type("ky")
+            assertEquals(committed + "\nky", connection.editable.toString())
+            assertFalse(current.onSelection(newlineEnd, newlineEnd, -1, -1, committed.length, committed.length))
+            assertEquals("ky", current.engine.state.pendingRomaji)
+            assertTrue(enter())
+            assertEquals(committed + "\n\n", connection.editable.toString())
+            assertFalse(current.hasComposition)
+            assertEquals(-1, BaseInputConnection.getComposingSpanStart(connection.editable!!))
+            current.type("a")
+            assertEquals(committed + "\n\nあ", connection.editable.toString())
+        }
+    }
+
+    @Test fun `改行後の実際のカーソル移動は保留中の改行通知と同じ位置でも反映する`() {
+        val connection = HandoffConnection()
+        val current = EditorSession(1, connection, false, true, 0, 0)
+        current.type("k")
+        current.onSelection(1, 1, 0, 1)
+        assertTrue(current.handleHardwareEnter())
+        current.onSelection(0, 0, -1, -1)
+        current.type("ky")
+        BaseInputConnection.removeComposingSpans(connection.editable!!)
+        Selection.setSelection(connection.editable, 1)
+        assertTrue(current.onSelection(1, 1, -1, -1))
+        assertFalse(current.hasComposition)
+        current.type("a")
+        assertEquals("\nあky", connection.editable.toString())
+    }
+
+    @Test fun `改行の書き込みが拒否された場合と保護欄では通常入力の選択期待値を更新しない`() {
+        val rejected = Connection().apply { rejectCommit = true }
+        val normal = session(rejected)
+        assertFalse(normal.handleTouchPrimary())
+        assertEquals(0 to 0, normal.expectedCursorSelection)
+        assertEquals("", rejected.editable.toString())
+        val protected = Connection()
+        val current = EditorSession(1, protected, true, false, 0, 0)
+        assertTrue(current.handleTouchPrimary())
+        assertEquals("\n", protected.editable.toString())
+        assertEquals(0 to 0, current.expectedCursorSelection)
+        assertEquals(0, protected.textQueries)
+    }
+
     @Test fun ownSelectionNotificationsDoNotCancelComposition() {
         val connection = Connection()
         val session = session(connection)

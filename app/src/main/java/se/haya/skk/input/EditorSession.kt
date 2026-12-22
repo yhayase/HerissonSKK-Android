@@ -899,7 +899,13 @@ class EditorSession(
         } else if (!touchEditorMultiline) {
             sendTouchNavigation(KeyEvent.KEYCODE_ENTER)
         } else {
-            connection.commitText("\n", 1)
+            if (!connection.commitText("\n", 1)) return false
+            if (!protectedInput && !editPort.isNativeNavigation) {
+                // 改行自身の選択通知も後続の合成を終了させないように記録します。
+                expectReplacement(1, composing = false, finishesComposition = true)
+                publishEditState()
+            }
+            true
         }
     }
 
@@ -1727,6 +1733,17 @@ class EditorSession(
                 return false
             }
         }
+        if (externalPending && !hasComposition && start == selectionStart && end == selectionEnd) {
+            val index = expectedSelections.indexOfFirst {
+                it.finishesComposition && !it.blocksExternalEditing && it.samePosition(observed)
+            }
+            if (index >= 0) {
+                // 後続編集は本文を照合するため、自前の同位置の終了通知で編集を打ち切りません。
+                repeat(index + 1) { expectedSelections.removeFirst() }
+                publishEditState()
+                return false
+            }
+        }
         if (editPort.isContextRequestPending && !hasComposition && contextSelections.size < 64) {
             contextSelections.addLast(Selection(start, end, candidatesStart, candidatesEnd))
             return false
@@ -1928,14 +1945,15 @@ class EditorSession(
         notice = null
     }
 
-    private fun expectReplacement(length: Int, composing: Boolean) {
+    private fun expectReplacement(length: Int, composing: Boolean, finishesComposition: Boolean = false) {
         val start = if (composingStart >= 0) composingStart else minOf(selectionStart, selectionEnd)
         if (start >= 0) {
             selectionStart = start + length
             selectionEnd = selectionStart
             composingStart = if (composing) start else -1
             composingEnd = if (composing) selectionStart else -1
-            expectedSelections.addLast(Selection(selectionStart, selectionEnd, composingStart, composingEnd))
+            expectedSelections.addLast(Selection(selectionStart, selectionEnd, composingStart, composingEnd,
+                blocksExternalEditing = !finishesComposition, finishesComposition = finishesComposition))
             trimExpectedSelections()
         }
     }

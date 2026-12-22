@@ -610,6 +610,58 @@ class EditorSessionEditingTest {
         assertTrue(primary.connection.editorActions.isEmpty())
     }
 
+    @Test fun `外部編集待ちの改行と後続文字入力を順番に実行する`() {
+        val f = Fixture(text = "abc", cursor = 1)
+        assertTrue(f.session.handle(BasicSkkAction.Edit(EditCommand.DELETE)))
+        assertTrue(f.session.handleTouchPrimary())
+        assertTrue(f.session.handleTouchText("a"))
+        assertTrue(f.connection.committedAt.isEmpty())
+        f.run()
+        assertEquals(listOf(1 to "\n", 2 to "あ"), f.connection.committedAt)
+        assertEquals("a あc", f.connection.text)
+    }
+
+    @Test fun `改行の選択通知を待たずに画面の削除を適用する`() {
+        for (notification in listOf("before", "during", "after")) {
+            val f = Fixture(text = "abc", cursor = 1)
+            assertTrue(f.session.handleTouchPrimary())
+            assertTrue(f.session.handleTouchBackspace())
+            when (notification) {
+                "before" -> f.session.onSelection(2, 2, -1, -1)
+                "during" -> f.connection.onEdit = { f.session.onSelection(2, 2, -1, -1) }
+            }
+            f.run()
+            if (notification == "after") f.session.onSelection(2, 2, -1, -1)
+            assertEquals(notification, "abc", f.connection.text)
+            assertEquals(notification, 1, f.connection.deletions)
+            assertEquals(notification, 1 to 1, f.session.expectedCursorSelection)
+            assertNull(notification, f.session.notice)
+        }
+    }
+
+    @Test fun `改行後に実際のカーソル移動があれば待機中の削除を中断する`() {
+        val f = Fixture(text = "abc", cursor = 1)
+        assertTrue(f.session.handleTouchPrimary())
+        assertTrue(f.session.handleTouchBackspace())
+        f.connection.cursor = 0
+        assertTrue(f.session.onSelection(0, 0, -1, -1))
+        f.run()
+        assertEquals("a bc", f.connection.text)
+        assertEquals(0, f.connection.deletions)
+        assertEquals(0 to 0, f.session.expectedCursorSelection)
+    }
+
+    @Test fun `ネイティブ移動の選択通知前の改行でカーソル位置を推測しない`() {
+        val f = Fixture(text = "abc", cursor = 2)
+        assertTrue(f.session.handleTouchMoveCursor(EditCommand.LEFT))
+        assertEquals(1, f.connection.cursor)
+        assertTrue(f.session.handleTouchPrimary())
+        assertEquals(listOf(1 to "\n"), f.connection.committedAt)
+        assertEquals(2 to 2, f.session.expectedCursorSelection)
+        f.session.onSelection(2, 2, -1, -1)
+        assertEquals(2 to 2, f.session.expectedCursorSelection)
+    }
+
     @Test fun invalidationBeforeSuccessfulCallbackDoesNotRetainNewlyQueuedCommands() {
         val f = Fixture()
         f.left()
