@@ -30,15 +30,39 @@ class SyncSetupTest {
         val attempt = checkNotNull(setup.begin("A", ::enabled))
         val digest = remoteDigest(listOf(byteArrayOf(1)))
         val preview = SyncConfirmation(7, "settings", digest, attempt)
-        assertThrows(SyncConflictException::class.java) { preview.validateResume(true, 7, digest) }
+        assertThrows(SyncConflictException::class.java) { preview.commitIfCurrent(true, 7, digest) {} }
         val accepted = preview.copy(resumeConfirmed = true)
-        accepted.validateResume(true, 7, digest)
-        assertThrows(SyncConflictException::class.java) { accepted.validateResume(true, 8, digest) }
+        accepted.commitIfCurrent(true, 7, digest) {}
+        assertThrows(SyncConflictException::class.java) { accepted.commitIfCurrent(true, 8, digest) {} }
         assertThrows(SyncConflictException::class.java) {
-            accepted.validateResume(true, 7, remoteDigest(listOf(byteArrayOf(2))))
+            accepted.commitIfCurrent(true, 7, remoteDigest(listOf(byteArrayOf(2)))) {}
         }
-        assertThrows(SyncConflictException::class.java) { accepted.validateResume(false, 7, digest) }
-        preview.validateResume(false, 8, digest)
+        assertThrows(SyncConflictException::class.java) { accepted.commitIfCurrent(false, 7, digest) {} }
+    }
+
+    @Test fun unlinkedSetupCommitsWithCurrentRevision() {
+        val attempt = checkNotNull(setup.begin("A", ::enabled))
+        val digest = remoteDigest(emptyList())
+        val preview = SyncConfirmation(7, "settings", digest, attempt)
+        preview.commitIfCurrent(false, 7, digest) { commit(attempt, "A") }
+        assertEquals("A", credentials)
+        assertEquals("A", enabledBinding)
+    }
+
+    @Test fun unlinkedSetupRejectsLocalChangesBeforeStoringCredentials() {
+        val attempt = checkNotNull(setup.begin("A", ::enabled))
+        val digest = remoteDigest(emptyList())
+        val preview = SyncConfirmation(7, "settings", digest, attempt)
+        assertThrows(SyncConflictException::class.java) {
+            setup.finish(attempt, "A", ::enabled) {
+                preview.commitIfCurrent(false, 8, digest) {
+                    credentials = "A"
+                    enabledBinding = "A"
+                }
+            }
+        }
+        assertNull(credentials)
+        assertNull(enabledBinding)
     }
 
     @Test fun delayedSetupCannotReplaceEnabledAccount() {

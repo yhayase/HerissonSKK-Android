@@ -40,10 +40,11 @@ data class SyncConfirmation internal constructor(
     internal val attempt: SyncSetup.Attempt,
     internal val resumeConfirmed: Boolean = false,
 ) {
-    internal fun validateResume(linked: Boolean, currentRevision: Long, currentRemote: String) {
-        if (linked != resumeConfirmed ||
-            linked && (revision != currentRevision || remoteDigest != currentRemote)
+    internal fun commitIfCurrent(linked: Boolean, currentRevision: Long, currentRemote: String, commit: () -> Unit) {
+        if (revision != currentRevision || linked != resumeConfirmed ||
+            linked && remoteDigest != currentRemote
         ) throw SyncConflictException()
+        commit()
     }
 }
 
@@ -120,9 +121,10 @@ object SyncScheduler {
             lock.finish(confirmation.attempt, binding, { isEnabled(context) }) {
                 val snapshot = manager.syncSnapshot()
                 val linked = snapshot.accountBinding == binding
-                confirmation.validateResume(linked, snapshot.revision, currentRemote)
-                access.storeCredentials(account, generated, entered)
-                enable(context, binding, takeShared && !linked, confirmation)
+                confirmation.commitIfCurrent(linked, snapshot.revision, currentRemote) {
+                    access.storeCredentials(account, generated, entered)
+                    enable(context, binding, takeShared && !linked, confirmation)
+                }
             }
         }
     }
