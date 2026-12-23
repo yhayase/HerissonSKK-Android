@@ -209,7 +209,17 @@ class SQLiteDictionaryRepository internal constructor(
             checkGeneration(current, expectedGeneration)
             val merged = mergeEntries(document.entries, readEntries(database, PERSONAL_SOURCE_ID))
             replaceRows(database, PERSONAL_SOURCE_ID, merged)
-            database.advanceSyncRevision()
+            val revision = database.advanceSyncRevision()
+            if (syncEnabled()) {
+                val batch = SyncBatch(database, revision, EXPLICIT_DELAY)
+                for (entry in document.entries) {
+                    for (candidate in entry.candidates) {
+                        batch.candidate(entry.key, candidate)
+                        if (batch.complete) break
+                    }
+                    if (batch.complete) break
+                }
+            }
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
             val published = publishNextGeneration(database, current)
             failpoint.hit(DictionaryWritePoint.BEFORE_PUBLICATION)
@@ -243,6 +253,14 @@ class SQLiteDictionaryRepository internal constructor(
             insertRows(database, PERSONAL_SOURCE_ID, merged, rank)
             historyTarget?.let { recordPredictionUsage(database, it) }
             val syncRevision = database.advanceSyncRevision()
+            if (syncEnabled()) {
+                val batch = SyncBatch(database, syncRevision, if (explicitlyRegistered) EXPLICIT_DELAY else LEARNING_DELAY)
+                batch.candidate(key, candidate)
+                historyTarget?.let {
+                    batch.record("usage", it.readingKey, it.templateText, it.okuriCondition,
+                        it.dateExpression.toString(), it.committedText)
+                }
+            }
             if (explicitlyRegistered) {
                 database.trackSyncCandidate(syncRevision, true, key, candidate, retainedSection)
             }
@@ -323,6 +341,13 @@ class SQLiteDictionaryRepository internal constructor(
 
             val syncRevision = database.advanceSyncRevision()
             val trackingEnabled = syncEnabled()
+            if (trackingEnabled) {
+                val batch = SyncBatch(database, syncRevision, EXPLICIT_DELAY)
+                for (origin in request.origins) {
+                    batch.record("candidate", origin.entryKey, origin.templateText, origin.okuriCondition,
+                        origin.dateExpression.toString())
+                }
+            }
             request.origins.filter { it.kind == CandidateOriginKind.PERSONAL }
                 .groupBy { it.entryKey }
                 .forEach { (entryKey, origins) ->
@@ -868,7 +893,7 @@ class SQLiteDictionaryRepository internal constructor(
         val database = helper.writableDatabase
         database.inTransaction {
             if (!mayWrite()) throw PersonalDataPolicyRejectedException()
-            database.recordHistory(reading, surface, previousWord, katakana, suffix, opening)
+            database.recordHistory(reading, surface, previousWord, katakana, suffix, opening, syncEnabled())
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
         }
     }
@@ -882,7 +907,9 @@ class SQLiteDictionaryRepository internal constructor(
             if (baseline.isNotEmpty()) {
                 database.writeSyncBaseline(PendingBaseline.decode(baseline).withoutHistory())
             }
-            database.execSQL("UPDATE sync_metadata SET clear_revision=?", arrayOf(database.advanceSyncRevision()))
+            val revision = database.advanceSyncRevision()
+            if (syncEnabled()) database.scheduleImmediate(revision)
+            database.execSQL("UPDATE sync_metadata SET clear_revision=?", arrayOf(revision))
         }
     }
 
@@ -940,6 +967,12 @@ class SQLiteDictionaryRepository internal constructor(
             }
         }
         return null
+    }
+
+    @Synchronized internal fun syncSchedule() = helper.readableDatabase.syncSchedule()
+
+    @Synchronized internal fun finishPublication() {
+        helper.writableDatabase.delete("sync_schedule", "identity=X'01'", null)
     }
 
     @Synchronized fun dictionaryRevision(): Long = readRevision(helper.readableDatabase)
@@ -1083,7 +1116,11 @@ class SQLiteDictionaryRepository internal constructor(
                     database.execSQL("UPDATE dictionary_metadata SET revision=? WHERE singleton=1", arrayOf(Math.addExact(readRevision(database), 1L)))
                 }
                 database.acknowledgeSyncChanges(expectedRevision, accountBinding, baseline)
-                database.advanceSyncRevision()
+                val revision = database.advanceSyncRevision()
+                // 統合の確定と公開待ちの記録を不可分にし、版の不一致や失敗では元の予約を残します。
+                if (syncEnabled()) {
+                    database.execSQL("INSERT INTO sync_schedule VALUES(X'01',?,0,0)", arrayOf(revision))
+                }
                 failpoint.hit(DictionaryWritePoint.BEFORE_PUBLICATION)
                 true
             }
@@ -1265,6 +1302,7 @@ class SQLiteDictionaryRepository internal constructor(
                 database.execSQL("UPDATE $TABLE_METADATA SET $COLUMN_USAGE_SEQUENCE=? WHERE singleton=1", arrayOf(maximumUsage))
                 database.execSQL("UPDATE dictionary_metadata SET allow_fallback=0 WHERE singleton=1")
                 val syncRevision = database.advanceSyncRevision()
+                if (syncEnabled()) database.scheduleImmediate(syncRevision)
                 database.delete("sync_candidate_changes", null, null)
                 database.execSQL("UPDATE sync_metadata SET replace_revision=?,clear_revision=?,restore_revision=?", arrayOf(syncRevision, syncRevision, syncRevision))
                 failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
@@ -1312,7 +1350,9 @@ class SQLiteDictionaryRepository internal constructor(
             replaceRows(database, id, document.entries)
             if (kind == DictionarySourceKind.PERSONAL) {
                 database.delete("sync_candidate_changes", "registered=1", null)
-                database.execSQL("UPDATE sync_metadata SET replace_revision=?", arrayOf(database.advanceSyncRevision()))
+                val revision = database.advanceSyncRevision()
+                if (syncEnabled()) database.scheduleImmediate(revision)
+                database.execSQL("UPDATE sync_metadata SET replace_revision=?", arrayOf(revision))
             }
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
             val published = publishNextGeneration(database, base.copy(name = name, originUrl = originUrl))
@@ -1758,6 +1798,7 @@ class SQLiteDictionaryRepository internal constructor(
             migrateVersion7(database)
             database.createPredictionHistory()
             database.createSyncTracking()
+            database.createSyncSchedule()
             val personal = ContentValues().apply {
                 put(COLUMN_ID, PERSONAL_SOURCE_ID)
                 put(COLUMN_NAME, PERSONAL_SOURCE_NAME)
@@ -1775,7 +1816,7 @@ class SQLiteDictionaryRepository internal constructor(
         }
 
         override fun onUpgrade(database: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            require(oldVersion in 1..9 && newVersion == 10)
+            require(oldVersion in 1..10 && newVersion == 11)
             if (oldVersion == 1) {
                 createVersion2Tables(database)
                 database.execSQL("INSERT INTO $TABLE_SOURCE_VERSIONS SELECT $COLUMN_ID, $COLUMN_GENERATION FROM $TABLE_SOURCES")
@@ -1786,7 +1827,12 @@ class SQLiteDictionaryRepository internal constructor(
             if (oldVersion < 6) migrateVersion6(database)
             if (oldVersion < 7) migrateVersion7(database)
             if (oldVersion < 8) database.createPredictionHistory() else if (oldVersion == 8) database.migratePredictionHistoryFromV8()
-            database.createSyncTracking()
+            if (oldVersion < 10) database.createSyncTracking()
+            database.createSyncSchedule()
+            if (oldVersion == 10) {
+                database.execSQL("""INSERT INTO sync_schedule
+                    SELECT X'00', revision, 0, 0 FROM sync_metadata WHERE account_binding IS NOT NULL""")
+            }
         }
 
         private fun migrateVersion7(database: SQLiteDatabase) {
@@ -1896,7 +1942,7 @@ class SQLiteDictionaryRepository internal constructor(
         private const val DEFAULT_DATABASE_NAME = "skk-dictionaries.db"
         // 通常の短い行では追加照会を省きます。同期データの長さの上限ではありません。
         private const val SYNC_ROW_READBACK_CHARS = 64 * 1024
-        private const val DATABASE_VERSION = 10
+        private const val DATABASE_VERSION = 11
         private const val MISSING_GENERATION = -1L
         private const val KIND_PERSONAL = 0
         private const val KIND_SYSTEM = 1

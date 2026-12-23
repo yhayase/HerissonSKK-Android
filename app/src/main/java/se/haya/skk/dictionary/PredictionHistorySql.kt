@@ -67,11 +67,14 @@ private fun SQLiteDatabase.nextHistorySequence(): Long {
 
 internal fun SQLiteDatabase.recordHistory(
     reading: String, surface: String, previousWord: String?, katakana: Boolean, suffix: String?, opening: Boolean,
+    syncEnabled: Boolean,
 ) {
     val revision = advanceSyncRevision()
+    val batch = if (syncEnabled) SyncBatch(this, revision, LEARNING_DELAY) else null
     val next = nextHistorySequence()
     fun increment(entry: PredictionHistoryEntry) {
         require(entry.isValid())
+        batch?.record("history", reading, surface, entry.previousWord, entry.suffix, entry.opening.toString())
         val openingFlag = if (entry.opening) 1 else 0
         val replayFlag = if (entry.katakana) 1 else 0
         compileStatement("""

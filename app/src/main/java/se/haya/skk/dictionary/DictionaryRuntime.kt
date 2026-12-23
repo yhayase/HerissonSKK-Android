@@ -22,8 +22,11 @@ object DictionaryRuntime {
             SyncScheduler.validateOnline(app)
             true
         }
-        it.onLocalChange = { SyncScheduler.changed(app) }
+        it.onLocalChange = { if (SyncScheduler.isEnabled(app)) SyncScheduler.schedule(app, it.syncSchedule()) }
         instance = it
         it.loadAsync()
+        if (SyncScheduler.isEnabled(app)) {
+            it.recoverSyncSchedule { schedule -> SyncScheduler.recover(app, schedule) }
+        }
     }
 }

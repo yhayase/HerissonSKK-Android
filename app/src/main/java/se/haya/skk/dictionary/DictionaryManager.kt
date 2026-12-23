@@ -90,6 +90,14 @@ class DictionaryManager(
         block()
     }
 
+    internal fun syncSchedule() = repository.syncSchedule()
+
+    internal fun finishPublication() = repository.finishPublication()
+
+    internal fun recoverSyncSchedule(block: (SyncSchedule) -> Unit) {
+        serialExecutor.execute { runCatching { block(syncSchedule()) } }
+    }
+
     internal fun syncSnapshot(): LocalSyncSnapshot = repository.syncSnapshot()
 
     internal fun acknowledgeSyncSnapshot(revision: Long, accountBinding: String, baseline: ByteArray): Boolean =

@@ -111,6 +111,7 @@ internal fun SQLiteDatabase.trackSyncCandidate(
 internal fun SQLiteDatabase.acknowledgeSyncChanges(
     revision: Long, accountBinding: String, baseline: ByteArray,
 ) {
+    execSQL("DELETE FROM sync_schedule WHERE revision<=?", arrayOf(revision))
     execSQL("UPDATE prediction_history SET inserted_revision=0 WHERE inserted_revision BETWEEN 1 AND ?", arrayOf(revision))
     execSQL("DELETE FROM sync_candidate_changes WHERE revision<=?", arrayOf(revision))
     execSQL("""

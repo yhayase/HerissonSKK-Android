@@ -110,7 +110,7 @@ internal class BasicSettingsStore(
                 }
                 result
             }
-            if (saved) runCatching(onSaved)
+            if (saved && SyncSettings.includesBasic(key)) runCatching(onSaved)
             callback.execute {
                 synchronized(this) {
                     if (version > completedVersions.getValue(key)) {
@@ -178,7 +178,7 @@ internal class BasicSettingsStore(
                 }
                 result
             }
-            if (saved) runCatching(onSaved)
+            if (saved && batch.values.keys.any(SyncSettings::includesBasic)) runCatching(onSaved)
             callback.execute {
                 synchronized(this) {
                     batch.values.forEach { (key, value) ->

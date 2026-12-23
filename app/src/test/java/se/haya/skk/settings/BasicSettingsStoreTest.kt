@@ -39,6 +39,16 @@ class BasicSettingsStoreTest {
         BasicSettingsActivity.storeFactoryForTest = null
     }
 
+    @Test fun `端末固有の保存方針では同期を予約しない`() {
+        var notifications = 0
+        val direct = Executor { it.run() }
+        val store = BasicSettingsStore(preferences(), direct, direct, {}, onSaved = { notifications++ })
+        store.request(BasicSetting.SAVE_PERSONAL_DATA, !store.snapshot().getValue(BasicSetting.SAVE_PERSONAL_DATA).savedValue)
+        assertEquals(0, notifications)
+        store.request(BasicSetting.CONFIRM_ONLY_ENTER, true)
+        assertEquals(1, notifications)
+    }
+
     @Test fun `保存値がない場合はEnter確定のみを無効として読み込む`() {
         val store = BasicSettingsStore(preferences(), Executor { it.run() }, Executor { it.run() }, {})
         val state = store.snapshot().getValue(BasicSetting.CONFIRM_ONLY_ENTER)

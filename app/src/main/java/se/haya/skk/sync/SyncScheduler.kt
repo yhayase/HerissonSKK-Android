@@ -15,6 +15,8 @@ import androidx.work.Worker
 import androidx.work.ListenableWorker.Result as WorkResult
 import androidx.work.WorkerParameters
 import se.haya.skk.dictionary.DictionaryRuntime
+import se.haya.skk.dictionary.EXPLICIT_DELAY
+import se.haya.skk.dictionary.SyncSchedule
 import se.haya.skk.settings.SyncSettings
 import se.haya.skk.sync.drive.DriveAccess
 import se.haya.skk.sync.drive.DriveAuthException
@@ -74,7 +76,7 @@ internal class SyncSetup {
 
 object SyncScheduler {
     private const val PERIODIC = "drive-sync-periodic"
-    private const val CHANGED = "drive-sync-changed"
+    internal const val CHANGED = "drive-sync-changed"
     private const val MANUAL = "drive-sync-manual"
     private const val GENERATION = "generation"
     private val lock = SyncSetup()
@@ -94,6 +96,8 @@ object SyncScheduler {
     }
 
     private val workerLock = Any()
+    private val scheduleLock = Any()
+    private var reserved: Pair<String, Long>? = null
     private val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
     @Volatile private var running: String? = null
 
@@ -159,48 +163,104 @@ object SyncScheduler {
             .putString("confirmedSettings", confirmation.settingsDigest)
             .putString("confirmedRemote", confirmation.remoteDigest)
             .remove("error")
+        edit.remove("settingsDeadline").remove("acknowledgedSettings").remove("lastStart").putBoolean("publishing", true)
         if (!sameBinding) edit.remove("lastSuccess")
         if (!prefs.contains("device")) edit.putString("device", UUID.randomUUID().toString())
         save(edit)
-        val work = WorkManager.getInstance(context)
-        work.enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE,
-            PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES)
-                .setConstraints(constraints).setInputData(input(generation)).build())
+        periodic(context, generation, ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE)
         manual(context)
+    }
+
+    private fun periodic(context: Context, generation: String, policy: ExistingPeriodicWorkPolicy) {
+        WorkManager.getInstance(context).enqueueUniquePeriodicWork(PERIODIC, policy,
+            PeriodicWorkRequestBuilder<SyncWorker>(6, TimeUnit.HOURS)
+                .setInitialDelay(6, TimeUnit.HOURS)
+                .setConstraints(constraints).setInputData(input(generation)).build())
     }
 
     fun disable(context: Context) = lock.disable {
         save(prefs(context).edit().remove(GENERATION).remove("error"))
-        val work = WorkManager.getInstance(context)
-        work.cancelUniqueWork(PERIODIC)
-        work.cancelUniqueWork(CHANGED)
-        work.cancelUniqueWork(MANUAL)
+        synchronized(scheduleLock) {
+            reserved = null
+            val work = WorkManager.getInstance(context)
+            work.cancelUniqueWork(PERIODIC)
+            work.cancelUniqueWork(CHANGED)
+            work.cancelAllWorkByTag(CHANGED)
+            work.cancelUniqueWork(MANUAL)
+        }
         DriveAccess(context).disconnect()
     }
 
-    fun changed(context: Context) {
-        val generation = prefs(context).getString(GENERATION, null) ?: return
-        enqueue(context, CHANGED, generation, 30)
+    /** 共有設定の保存。送信中に再度保存された場合は完了時に期限を消しません。 */
+    fun changed(context: Context): Unit = synchronized(scheduleLock) {
+        val generation = generation(context) ?: return
+        val prefs = prefs(context)
+        val deadline = minOf(prefs.getLong("settingsDeadline", Long.MAX_VALUE),
+            System.currentTimeMillis() + EXPLICIT_DELAY)
+        save(prefs.edit().putLong("settingsDeadline", deadline)
+            .putLong("settingsRevision", prefs.getLong("settingsRevision", 0) + 1))
+        reserve(context, generation, deadline)
+    }
+
+    internal fun recover(context: Context, schedule: SyncSchedule) {
+        val generation = generation(context) ?: return
+        val prefs = prefs(context)
+        synchronized(scheduleLock) {
+            if (generation != generation(context)) return
+            periodic(context, generation, ExistingPeriodicWorkPolicy.UPDATE)
+            schedule(context, schedule)
+        }
+        // 設定の保存と通知の間に終了した場合も拾います。保存側が通知できるよう排他の外で読みます。
+        val acknowledged = prefs.getString("acknowledgedSettings", null) ?: return
+        val current = settingsDigest(SyncSettings.read(context))
+        synchronized(scheduleLock) {
+            if (generation == generation(context) && acknowledged == prefs.getString("acknowledgedSettings", null) &&
+                acknowledged != current && !prefs.contains("settingsDeadline")) changed(context)
+        }
+    }
+
+    internal fun schedule(context: Context, schedule: SyncSchedule): Unit = synchronized(scheduleLock) {
+        val generation = generation(context) ?: return
+        val deadline = deadline(prefs(context), schedule) ?: return
+        reserve(context, generation, deadline)
+    }
+
+    private fun deadline(prefs: SharedPreferences, schedule: SyncSchedule): Long? {
+        if (prefs.getBoolean("publishing", false)) return 0L
+        return minOf(schedule.deadline(prefs.getLong("lastStart", 0)) ?: Long.MAX_VALUE,
+            prefs.getLong("settingsDeadline", Long.MAX_VALUE)).takeUnless { it == Long.MAX_VALUE }
+    }
+
+    // 期限ごとに名前を分け、前倒しで実行中の通信を取り消さないようにします。
+    // 古い予約は実行直前に未送信の有無と期限を再確認します。
+    private fun reserve(context: Context, generation: String, deadline: Long) {
+        if (reserved?.let { it.first == generation && it.second <= deadline } == true) return
+        val request = OneTimeWorkRequestBuilder<SyncWorker>().setConstraints(constraints)
+            .setInitialDelay((deadline - System.currentTimeMillis()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
+            .addTag(CHANGED).setInputData(input(generation)).build()
+        // 同じ即時期限でも、直前のワーカーが終了を通知する前に次の一括処理が完了し得ます。
+        val cycle = prefs(context).getLong("cycle", 0)
+        WorkManager.getInstance(context).enqueueUniqueWork("$CHANGED-$generation-$cycle-$deadline",
+            ExistingWorkPolicy.KEEP, request)
+        reserved = generation to deadline
     }
 
     fun manual(context: Context) {
         val generation = prefs(context).getString(GENERATION, null) ?: return
-        enqueue(context, MANUAL, generation, 0)
+        enqueueManual(context, generation)
     }
 
     internal fun manualOnce(context: Context, scope: ManualScope) = synchronized(lock) {
-        if (scope == manualScope(context)) enqueue(context, MANUAL, scope.generation, 0, scope)
+        if (scope == manualScope(context)) enqueueManual(context, scope.generation, scope)
     }
 
     private fun input(generation: String): Data = Data.Builder().putString(GENERATION, generation).build()
 
-    private fun enqueue(context: Context, name: String, generation: String, seconds: Long,
-                        scope: ManualScope? = null) {
+    private fun enqueueManual(context: Context, generation: String, scope: ManualScope? = null) {
         val request = OneTimeWorkRequestBuilder<SyncWorker>().setConstraints(constraints)
-            .setInitialDelay(seconds, TimeUnit.SECONDS).setInputData(input(generation)).build()
-        if (name == MANUAL) bindManual(context, request.id, scope)
-        WorkManager.getInstance(context).enqueueUniqueWork(name, if (name == MANUAL) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
-            request)
+            .setInputData(input(generation)).build()
+        bindManual(context, request.id, scope)
+        WorkManager.getInstance(context).enqueueUniqueWork(MANUAL, ExistingWorkPolicy.REPLACE, request)
     }
 
     // 辞書の一括操作と同じゲート内で、共有データが読み取り可能であることを確認します。
@@ -225,19 +285,35 @@ object SyncScheduler {
     }
 
     internal fun run(context: Context, generation: String?, id: UUID, attempt: Int,
-                     cancellation: CancellationSignal): WorkResult {
+                     cancellation: CancellationSignal, changed: Boolean): WorkResult {
         val network = workerNetwork(context, generation, id, attempt, cancellation)
-        return runWorker(context, generation, network, cancellation)
+        return runWorker(context, generation, network, cancellation, changed)
     }
 
     private fun runWorker(context: Context, generation: String?, network: SyncNetwork,
-                          cancellation: CancellationSignal): WorkResult = synchronized(workerLock) {
+                          cancellation: CancellationSignal, changed: Boolean): WorkResult = synchronized(workerLock) {
         val prefs = prefs(context)
         if (generation == null || generation != prefs.getString(GENERATION, null)) return WorkResult.success()
         if (prefs.getString("error", null) == SyncError.CONFLICT.name) return WorkResult.failure()
         running = generation
         try {
+            val manager = DictionaryRuntime.get(context)
+            val settingsRevision = synchronized(scheduleLock) {
+                if (changed) {
+                    reserved = null
+                    val due = deadline(prefs, manager.syncSchedule()) ?: return WorkResult.success()
+                    if (due > System.currentTimeMillis()) {
+                        reserve(context, generation, due)
+                        return WorkResult.success()
+                    }
+                }
+                prefs.getLong("settingsRevision", 0)
+            }
             network.check()
+            synchronized(lock) {
+                if (generation != generation(context)) return WorkResult.success()
+                save(prefs.edit().putLong("lastStart", System.currentTimeMillis()))
+            }
             val access = DriveAccess(context, network)
             val binding = prefs.getString("binding", null) ?: throw DriveAuthException()
             fun checkCurrent() {
@@ -246,7 +322,7 @@ object SyncScheduler {
             }
             checkCurrent()
             val device = prefs.getString("device", null) ?: throw IllegalStateException()
-            val manager = DictionaryRuntime.get(context)
+            var publishedSettings: String? = null
             val completed = manager.withSync {
                 val coordinator = SyncCoordinator(
                     snapshot = manager::syncSnapshot,
@@ -265,6 +341,8 @@ object SyncScheduler {
                         synchronized(lock) {
                             checkCurrent()
                             SyncSettings.apply(context, original, merged)
+                            // 保存中の新しい端末設定は、今回送った設定として扱いません。
+                            publishedSettings = settingsDigest(original + merged.filterKeys { it in original })
                         }
                     },
                     validateSettings = { original, merged -> SyncSettings.validate(context, original, merged) },
@@ -281,7 +359,17 @@ object SyncScheduler {
             if (!completed) return WorkResult.retry()
             synchronized(lock) {
                 if (generation == prefs.getString(GENERATION, null)) {
-                    save(prefs.edit().remove("error").putLong("lastSuccess", System.currentTimeMillis()))
+                    synchronized(scheduleLock) {
+                        val edit = prefs.edit().remove("error").remove("publishing")
+                            .putString("acknowledgedSettings", checkNotNull(publishedSettings))
+                            .putLong("cycle", prefs.getLong("cycle", 0) + 1)
+                            .putLong("lastSuccess", System.currentTimeMillis())
+                        if (prefs.getLong("settingsRevision", 0) == settingsRevision) edit.remove("settingsDeadline")
+                        save(edit)
+                        manager.finishPublication()
+                        reserved = null
+                        schedule(context, manager.syncSchedule())
+                    }
                 }
             }
             WorkResult.success()
@@ -323,6 +411,6 @@ class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(contex
     override fun onStopped() = cancellation.cancel()
 
     override fun doWork(): Result = SyncScheduler.run(
-        applicationContext, inputData.getString("generation"), id, runAttemptCount, cancellation,
+        applicationContext, inputData.getString("generation"), id, runAttemptCount, cancellation, SyncScheduler.CHANGED in tags,
     )
 }
