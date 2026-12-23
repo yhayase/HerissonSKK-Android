@@ -600,8 +600,9 @@ class DictionaryManager(
             return
         }
         val replace = edits.any { it is DictionarySettingsEdit.ReplacePersonal }
-        operations.execute(if (replace) replacementCheck(consentCurrent) else null) { allowed ->
-            if (!allowed || (replace && !runCatching(consentCurrent).getOrDefault(false)) ||
+        operations.execute(if (replace) replacementCheck(consentCurrent) else null) { preflight ->
+            draft.networkWait = preflight.networkWait
+            if (!preflight.allowed || (replace && !runCatching(consentCurrent).getOrDefault(false)) ||
                 runCatching { repository.applySettingsEdits(edits, draft.baselineSystems) }.isFailure) {
                 finishSettingsDraftCallbacks(id, DictionaryManagerWriteResult.Failed)
                 return@execute
@@ -755,15 +756,15 @@ class DictionaryManager(
             return
         }
         try {
-            operations.execute(replacementCheck(consentCurrent)) { allowed ->
+            operations.execute(replacementCheck(consentCurrent)) { preflight ->
                 try {
                     if (closed) return@execute
                     if (!runCatching(consentCurrent).getOrDefault(false)) {
                         deliver(callback, CompleteBackupResult.Failed(CompleteBackupFailure.CONFLICT))
                         return@execute
                     }
-                    if (!allowed) {
-                        deliver(callback, CompleteBackupResult.Failed(CompleteBackupFailure.IO))
+                    if (!preflight.allowed) {
+                        deliver(callback, CompleteBackupResult.Failed(CompleteBackupFailure.IO, preflight.networkWait))
                         return@execute
                     }
                     val saved = runCatching { repository.restoreComplete(validated, prepared.expectedRevision) }
@@ -863,8 +864,8 @@ class DictionaryManager(
         write: () -> T,
     ) {
         check(!closed) { "辞書管理器は閉じています" }
-        operations.execute(if (replace) replacementCheck(consentCurrent) else null) { allowed ->
-            if (!allowed || !runCatching(consentCurrent).getOrDefault(false)) {
+        operations.execute(if (replace) replacementCheck(consentCurrent) else null) { preflight ->
+            if (!preflight.allowed || !runCatching(consentCurrent).getOrDefault(false)) {
                 deliver(callback, DictionaryManagerWriteResult.Failed)
                 return@execute
             }

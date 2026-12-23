@@ -400,6 +400,17 @@ class DictionaryImportFailureActivityTest {
             assertTrue(status(activity).contains("Google Drive"))
             assertTrue(draft.hasChanges)
             assertFalse(activity.isFinishing)
+
+            manager.beforeReplace = { throw se.haya.skk.sync.NetworkWaitException(se.haya.skk.sync.NetworkWait.MOBILE) }
+            activity.saveAndClose()
+            latestMaterialDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            manager.withSync { }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(revision, repository.dictionaryRevision())
+            assertTrue(status(activity).contains("モバイル回線"))
+            assertTrue(draft.hasChanges)
+            assertFalse(activity.isFinishing)
         } finally { controller.destroy() }
     }
 

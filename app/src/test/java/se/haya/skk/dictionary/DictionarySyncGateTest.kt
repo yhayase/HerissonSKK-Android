@@ -91,6 +91,14 @@ class DictionarySyncGateTest {
         assertEquals("かな", paused.syncSnapshot().data.history.single().surface)
     }
 
+    @Test fun `オフラインでも予測履歴の消去には通信確認を要求しない`() {
+        manager.loadAsync()
+        manager.beforeReplace = { throw se.haya.skk.sync.NetworkWaitException(se.haya.skk.sync.NetworkWait.OFFLINE) }
+        val cleared = CountDownLatch(1)
+        manager.clearPredictionHistory { if (it is DictionaryManagerWriteResult.Applied) cleared.countDown() }
+        assertTrue(cleared.await(5, SECONDS))
+    }
+
     @Test fun `通信待ち中に子と親の登録を保存でき履歴消去だけが同期終了まで待つ`() {
         manager.loadAsync()
         val context = manager.captureInputWriteContext()

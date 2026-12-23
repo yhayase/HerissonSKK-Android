@@ -1,5 +1,7 @@
 package se.haya.skk.dictionary
 
+import se.haya.skk.sync.NetworkWait
+import se.haya.skk.sync.NetworkWaitException
 import java.util.concurrent.Executor
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -23,11 +25,14 @@ internal class DictionaryOperationGate(private val serial: Executor) {
         }
     }
 
-    fun execute(preflight: (() -> Boolean)? = null, write: (Boolean) -> Unit) {
+    data class Preflight(val allowed: Boolean, val networkWait: NetworkWait? = null)
+
+    fun execute(preflight: (() -> Boolean)? = null, write: (Preflight) -> Unit) {
         val start = {
-            if (preflight == null) submit(true, write)
+            if (preflight == null) submit(Preflight(true), write)
             else kotlin.concurrent.thread(name = "dictionary-preflight") {
-                submit(runCatching(preflight).getOrDefault(false), write)
+                val result = runCatching(preflight)
+                submit(Preflight(result.getOrDefault(false), (result.exceptionOrNull() as? NetworkWaitException)?.reason), write)
             }
             Unit
         }
@@ -41,13 +46,13 @@ internal class DictionaryOperationGate(private val serial: Executor) {
         start()
     }
 
-    private fun submit(allowed: Boolean, write: (Boolean) -> Unit) {
+    private fun submit(result: Preflight, write: (Preflight) -> Unit) {
         var started = false
         try {
             serial.execute {
                 started = true
                 try {
-                    write(allowed)
+                    write(result)
                 } finally {
                     release()
                 }

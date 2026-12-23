@@ -196,6 +196,25 @@ class CompleteDictionaryBackupActivityTest {
         assertTrue(action(activity, CompleteDictionaryBackupFragment.KEY_RESTORE).isEnabled)
     }
 
+    @Test fun `オフラインでの復元はファイルの権限ではなく回線の案内を表示する`() {
+        val activity = start()
+        val prepared = prepare()
+        val revision = repository.dictionaryRevision()
+        context.getSharedPreferences("sync_scheduler", Activity.MODE_PRIVATE).edit()
+            .putString("generation", "test").apply()
+        manager.beforeReplace = { throw se.haya.skk.sync.NetworkWaitException(se.haya.skk.sync.NetworkWait.OFFLINE) }
+        showPreview(activity, prepared)
+        val warning = org.robolectric.shadows.ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+        warning.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        manager.withSync { }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(revision, repository.dictionaryRevision())
+        assertTrue(status(activity).contains("ネットワークに接続"))
+        assertFalse(status(activity).contains("アクセス権"))
+        assertTrue(action(activity, CompleteDictionaryBackupFragment.KEY_RESTORE).isEnabled)
+    }
+
     @Test fun `復元を確定してゲートを待つ間に同期が有効になると復元しない`() {
         val activity = start()
         val prepared = prepare()

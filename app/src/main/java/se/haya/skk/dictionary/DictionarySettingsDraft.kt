@@ -16,6 +16,7 @@ sealed interface DictionarySettingsEdit {
 
 /** 画面再生成後も manager に保持される一時編集です。 */
 class DictionarySettingsDraft internal constructor(initial: List<DictionarySourceInfo>) {
+    @Volatile internal var networkWait: se.haya.skk.sync.NetworkWait? = null
     val id: String = UUID.randomUUID().toString()
     private val original = initial.toList()
     internal val baselineSystems: List<DictionarySourceInfo> = original.filter { it.kind == DictionarySourceKind.SYSTEM }

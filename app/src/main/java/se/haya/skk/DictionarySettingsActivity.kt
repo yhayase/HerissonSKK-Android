@@ -222,9 +222,11 @@ class DictionarySettingsActivity : SettingsPageActivity() {
                 if (draft?.snapshot()?.any { it is DictionarySettingsEdit.ReplacePersonal } == true) {
                     val currentGeneration = SyncScheduler.generation(this)
                     requiresDraftReconfirmation = currentGeneration != submittedSyncGeneration
+                    val wait = draft?.networkWait
                     val guidance = when {
                         requiresDraftReconfirmation ->
                             " 同期設定が変更されました。置換の影響を確認して、もう一度適用してください。"
+                        wait != null -> " " + replacementNetworkGuidance(wait) + " もう一度適用してください。"
                         currentGeneration != null ->
                             " 全置換には Google Drive への接続が必要です。同期の設定と接続状態を確認してください。"
                         else -> ""
@@ -1125,3 +1127,9 @@ internal fun readBounded(input: InputStream, maxBytes: Int): ByteArray {
 }
 
 internal class DictionaryFileTooLargeException : IllegalArgumentException("辞書ファイルが上限を超えています")
+
+internal fun replacementNetworkGuidance(reason: se.haya.skk.sync.NetworkWait): String = when (reason) {
+    se.haya.skk.sync.NetworkWait.OFFLINE -> "Google Drive に接続できません。ネットワークに接続してください。"
+    se.haya.skk.sync.NetworkWait.MOBILE -> "モバイル回線での同期は無効です。Wi-Fi または有線接続に切り替えてください。"
+    se.haya.skk.sync.NetworkWait.UNKNOWN -> "同期に使える回線か確認できません。Wi-Fi または有線接続を確認してください。"
+}

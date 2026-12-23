@@ -185,13 +185,14 @@ class CompleteDictionaryBackupActivity : SettingsPageActivity() {
                 showStatus(when (result) {
                     is CompleteBackupResult.Applied -> "辞書全体を復元し、入力へ反映しました。"
                     is CompleteBackupResult.SavedButNotApplied -> "復元は保存済みですが、入力への反映に失敗しました。「保存済みの辞書を入力へ再反映」を選択してください。復元の再適用は不要です。"
-                    is CompleteBackupResult.Failed -> failureMessage(result.reason) +
-                        (when {
-                            SyncScheduler.generation(this) != syncGeneration -> " 同期設定が変更されました。復元の影響をもう一度確認してください。"
-                            syncGeneration != null -> " 復元には Google Drive への接続が必要です。同期の設定と接続状態を確認してください。"
-                            else -> ""
-                        }) +
-                        " 復元元を選択し直してください。"
+                    is CompleteBackupResult.Failed -> when {
+                        SyncScheduler.generation(this) != syncGeneration ->
+                            "同期設定が変更されました。復元の影響をもう一度確認してください。"
+                        result.networkWait != null -> "復元していません。" + replacementNetworkGuidance(result.networkWait)
+                        syncGeneration != null -> failureMessage(result.reason) +
+                            " 復元には Google Drive への接続が必要です。同期の設定と接続状態を確認してください。"
+                        else -> failureMessage(result.reason)
+                    } + " 復元元を選択し直してください。"
                 })
             }
         }
