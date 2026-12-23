@@ -1,5 +1,6 @@
 package se.haya.skk.sync
 
+import android.os.CancellationSignal
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.work.Constraints
@@ -22,7 +23,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-enum class SyncError { AUTH, KEY, DATA, NETWORK, LOCAL, CONFLICT }
+enum class SyncError { AUTH, KEY, DATA, NETWORK, CAPACITY, LOCAL, CONFLICT }
 
 data class SyncStatus(
     val enabled: Boolean,
@@ -30,6 +31,7 @@ data class SyncStatus(
     val lastSuccess: Long?,
     val error: SyncError?,
     val account: String?,
+    val waiting: NetworkWait?,
 )
 
 @ConsistentCopyVisibility
@@ -76,6 +78,21 @@ object SyncScheduler {
     private const val MANUAL = "drive-sync-manual"
     private const val GENERATION = "generation"
     private val lock = SyncSetup()
+    private val permission = ManualPermission()
+
+    fun blockMobile(context: Context) = prefs(context).getBoolean("blockMobile", true)
+
+    fun setBlockMobile(context: Context, block: Boolean) {
+        prefs(context).edit().putBoolean("blockMobile", block)
+            .putString("networkPolicy", UUID.randomUUID().toString()).apply()
+    }
+
+    internal fun manualScope(context: Context): ManualScope? = synchronized(lock) {
+        val generation = generation(context) ?: return null
+        val account = DriveAccess(context).account() ?: return null
+        ManualScope(generation, account, SyncSettings.generation(), prefs(context).getString("networkPolicy", null))
+    }
+
     private val workerLock = Any()
     private val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
     @Volatile private var running: String? = null
@@ -94,6 +111,7 @@ object SyncScheduler {
             lastSuccess = prefs.getLong("lastSuccess", 0).takeIf { it > 0 },
             error = prefs.getString("error", null)?.let(SyncError::valueOf),
             account = DriveAccess(context).account(),
+            waiting = SyncNetwork(context).waiting(),
         )
     }
 
@@ -170,12 +188,19 @@ object SyncScheduler {
         enqueue(context, MANUAL, generation, 0)
     }
 
+    internal fun manualOnce(context: Context, scope: ManualScope) = synchronized(lock) {
+        if (scope == manualScope(context)) enqueue(context, MANUAL, scope.generation, 0, scope)
+    }
+
     private fun input(generation: String): Data = Data.Builder().putString(GENERATION, generation).build()
 
-    private fun enqueue(context: Context, name: String, generation: String, seconds: Long) {
+    private fun enqueue(context: Context, name: String, generation: String, seconds: Long,
+                        scope: ManualScope? = null) {
+        val request = OneTimeWorkRequestBuilder<SyncWorker>().setConstraints(constraints)
+            .setInitialDelay(seconds, TimeUnit.SECONDS).setInputData(input(generation)).build()
+        if (name == MANUAL) bindManual(context, request.id, scope)
         WorkManager.getInstance(context).enqueueUniqueWork(name, if (name == MANUAL) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
-            OneTimeWorkRequestBuilder<SyncWorker>().setConstraints(constraints)
-                .setInitialDelay(seconds, TimeUnit.SECONDS).setInputData(input(generation)).build())
+            request)
     }
 
     // 辞書の一括操作と同じゲート内で、共有データが読み取り可能であることを確認します。
@@ -187,13 +212,33 @@ object SyncScheduler {
         access.open().readAll()
     }
 
-    internal fun run(context: Context, generation: String?): WorkResult = synchronized(workerLock) {
+    internal fun bindManual(context: Context, id: UUID, scope: ManualScope?) {
+        permission.replace(id, scope?.takeIf { it == manualScope(context) })
+    }
+
+    internal fun workerNetwork(context: Context, generation: String?, id: UUID, attempt: Int,
+                               cancellation: CancellationSignal): SyncNetwork {
+        val scope = permission.consume(id, attempt)
+        return SyncNetwork(context, cancellation) {
+            scope != null && scope.generation == generation && scope == manualScope(context)
+        }
+    }
+
+    internal fun run(context: Context, generation: String?, id: UUID, attempt: Int,
+                     cancellation: CancellationSignal): WorkResult {
+        val network = workerNetwork(context, generation, id, attempt, cancellation)
+        return runWorker(context, generation, network, cancellation)
+    }
+
+    private fun runWorker(context: Context, generation: String?, network: SyncNetwork,
+                          cancellation: CancellationSignal): WorkResult = synchronized(workerLock) {
         val prefs = prefs(context)
         if (generation == null || generation != prefs.getString(GENERATION, null)) return WorkResult.success()
         if (prefs.getString("error", null) == SyncError.CONFLICT.name) return WorkResult.failure()
         running = generation
         try {
-            val access = DriveAccess(context)
+            network.check()
+            val access = DriveAccess(context, network)
             val binding = prefs.getString("binding", null) ?: throw DriveAuthException()
             fun checkCurrent() {
                 if (generation != prefs.getString(GENERATION, null) ||
@@ -241,12 +286,13 @@ object SyncScheduler {
             }
             WorkResult.success()
         } catch (error: Exception) {
+            if (error is NetworkWaitException || cancellation.isCanceled) return WorkResult.retry()
             val kind = syncError(error)
             synchronized(lock) {
                 if (generation != prefs.getString(GENERATION, null)) return WorkResult.success()
                 save(prefs.edit().putString("error", kind.name))
             }
-            if (kind == SyncError.NETWORK || kind == SyncError.LOCAL) WorkResult.retry()
+            if (kind == SyncError.NETWORK || kind == SyncError.LOCAL || kind == SyncError.CAPACITY) WorkResult.retry()
             else WorkResult.failure()
         } finally {
             running = null
@@ -272,5 +318,11 @@ object SyncScheduler {
 }
 
 class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(context, parameters) {
-    override fun doWork(): Result = SyncScheduler.run(applicationContext, inputData.getString("generation"))
+    private val cancellation = CancellationSignal()
+
+    override fun onStopped() = cancellation.cancel()
+
+    override fun doWork(): Result = SyncScheduler.run(
+        applicationContext, inputData.getString("generation"), id, runAttemptCount, cancellation,
+    )
 }

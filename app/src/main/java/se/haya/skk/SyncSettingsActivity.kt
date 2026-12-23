@@ -7,7 +7,11 @@ import android.os.Looper
 import android.text.InputType
 import android.view.WindowManager
 import android.view.View
+import android.widget.CheckBox
 import android.widget.EditText
+import se.haya.skk.sync.NetworkWait
+import se.haya.skk.sync.NetworkWaitException
+import se.haya.skk.sync.SyncNetwork
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -36,7 +40,7 @@ import java.util.concurrent.Executors
 
 class SyncSettingsActivity : SettingsPageActivity() {
     private lateinit var body: LinearLayout
-    private val drive by lazy { DriveAccess(applicationContext) }
+    private val drive get() = DriveAccess(applicationContext)
     private val executor = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
     private var account: String? = null
@@ -125,14 +129,27 @@ class SyncSettingsActivity : SettingsPageActivity() {
         renderedStatus = status
         text(if (status.enabled) "同期は有効です" else "同期は無効です")
         status.account?.let { text("Google アカウント　$it") }
-        status.lastSuccess?.let { text("前回の同期　${DateFormat.getDateTimeInstance().format(Date(it))}") }
+        status.lastSuccess?.let { text("前回の同期成功　${DateFormat.getDateTimeInstance().format(Date(it))}") }
         if (status.running) text("同期しています…")
-        status.error?.let { text(errorText(it)) }
+        if (!status.running) status.waiting?.let { text(waitText(it)) }
+        status.error?.let {
+            text(errorText(it))
+            if (it == SyncError.NETWORK || it == SyncError.LOCAL || it == SyncError.CAPACITY) text("自動で再試行します。")
+        }
+        body.addView(CheckBox(this).apply {
+            text = "モバイルネットワークでは同期しない"
+            isChecked = SyncScheduler.blockMobile(context)
+            isEnabled = !busy && !status.running
+            setOnCheckedChangeListener { _, checked ->
+                SyncScheduler.setBlockMobile(context, checked)
+                render()
+            }
+        })
         if (!status.enabled) {
             text("Google Drive を使って、自分の端末間で個人辞書・学習履歴と入力設定を同期します。")
             action("同期を設定する", !busy) { consent() }
         } else {
-            action("今すぐ同期", !busy && !status.running) { SyncScheduler.manual(this); render() }
+            action("今すぐ同期", !busy && !status.running) { syncNow() }
             if (status.error == SyncError.AUTH) {
                 action("Google アカウントを再認証", !busy && !status.running) {
                     status.account?.let { authorize(it, true) }
@@ -154,6 +171,25 @@ class SyncSettingsActivity : SettingsPageActivity() {
             }
         }
         renderPageState(false, busy, if (busy) "処理しています…" else null)
+    }
+
+    private fun waitText(reason: NetworkWait) = when (reason) {
+        NetworkWait.OFFLINE -> "ネットワークへの接続を待っています。"
+        NetworkWait.MOBILE -> "モバイル回線を使用しているため、Wi-Fi または有線接続を待っています。"
+        NetworkWait.UNKNOWN -> "回線の種類を確認できないため、Wi-Fi または有線接続を待っています。"
+    }
+
+    private fun syncNow() {
+        val scope = SyncScheduler.manualScope(this) ?: return
+        when (val reason = SyncNetwork(this).waiting()) {
+            null -> SyncScheduler.manual(this)
+            NetworkWait.OFFLINE -> SyncScheduler.manual(this)
+            else -> MaterialAlertDialogBuilder(this)
+                .setTitle("この回線で同期しますか？")
+                .setMessage("${waitText(reason)}\n${scope.account} の同期で大量の通信が発生し、通信料がかかる場合があります。")
+                .setPositiveButton("今回だけ許可") { _, _ -> SyncScheduler.manualOnce(this, scope) }
+                .setNegativeButton("キャンセル", null).show()
+        }
     }
 
     private fun consent(requiredAccount: String? = null) {
@@ -332,9 +368,11 @@ class SyncSettingsActivity : SettingsPageActivity() {
                     reset()
                     val message = when (error) {
                         is SyncConflictException -> "確認後にデータが更新されました。同期を有効にする前に、もう一度内容を確認してください。"
+                        is se.haya.skk.sync.drive.DriveCapacityException -> errorText(SyncError.CAPACITY)
                         is DriveAuthException -> errorText(SyncError.AUTH)
                         is DriveKeyException -> errorText(SyncError.KEY)
                         is DriveDataException, is IllegalArgumentException -> errorText(SyncError.DATA)
+                        is NetworkWaitException -> waitText(error.reason)
                         is java.io.IOException -> errorText(SyncError.NETWORK)
                         else -> errorText(SyncError.LOCAL)
                     }
@@ -346,6 +384,7 @@ class SyncSettingsActivity : SettingsPageActivity() {
     }
 
     private fun errorText(error: SyncError): String = when (error) {
+        SyncError.CAPACITY -> "Google Drive の空き容量が不足しています。空き容量を増やしてください。"
         SyncError.AUTH -> "Google Drive の認証を確認してください。"
         SyncError.KEY -> "復旧キーを確認してください。"
         SyncError.DATA -> "共有データを読み取れませんでした。"

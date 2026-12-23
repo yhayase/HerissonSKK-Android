@@ -5,14 +5,38 @@ import org.json.JSONObject
 import se.haya.skk.core.sync.SyncCodec
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
+import se.haya.skk.sync.SyncNetwork
 import java.net.URLEncoder
 import java.time.Instant
 import java.time.format.DateTimeParseException
 import java.util.UUID
 
-internal class GoogleDriveTransport(private val token: String) : DriveTransport {
+internal class DriveCapacityException : IOException()
+
+internal fun driveForbidden(input: java.io.InputStream?, checkActive: () -> Unit): Exception {
+    if (input == null) return DriveAuthException()
+    val buffer = ByteArray(16 * 1024)
+    var size = 0
+    input.use {
+        while (size < buffer.size) {
+            checkActive()
+            val count = it.read(buffer, size, buffer.size - size)
+            if (count <= 0) break
+            size += count
+        }
+    }
+    if (size == buffer.size) return DriveAuthException()
+    val errors = try {
+        JSONObject(buffer.decodeToString(0, size)).getJSONObject("error").getJSONArray("errors")
+    } catch (_: JSONException) {
+        return DriveAuthException()
+    }
+    return if ((0 until errors.length()).any {
+            errors.optJSONObject(it)?.optString("reason") == "storageQuotaExceeded"
+        }) DriveCapacityException() else DriveAuthException()
+}
+
+internal class GoogleDriveTransport(private val token: String, private val network: SyncNetwork) : DriveTransport {
     override fun list(): Set<DriveFile> = try {
         val files = mutableSetOf<DriveFile>()
         val query = encode("trashed = false and name contains '${DriveSession.PREFIX}'")
@@ -68,41 +92,47 @@ internal class GoogleDriveTransport(private val token: String) : DriveTransport 
         type: String = "application/octet-stream",
         patch: Boolean = false,
         limit: Int = 1024 * 1024,
-    ): ByteArray {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        try {
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 30_000
-            connection.instanceFollowRedirects = false
-            connection.useCaches = false
-            connection.setRequestProperty("Authorization", "Bearer $token")
-            if (body != null) {
-                connection.doOutput = true
-                connection.requestMethod = "POST"
-                if (patch) connection.setRequestProperty("X-HTTP-Method-Override", "PATCH")
-                connection.setRequestProperty("Content-Type", type)
-                connection.setFixedLengthStreamingMode(body.size)
-                connection.outputStream.use { it.write(body) }
-            }
-            when (connection.responseCode) {
-                in 200..299 -> Unit
-                401, 403 -> throw DriveAuthException()
-                408, 429, in 500..599 -> throw IOException()
-                else -> throw DriveDataException()
-            }
-            return connection.inputStream.use { input ->
-                val output = ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    if (output.size() + count > limit) throw DriveDataException()
-                    output.write(buffer, 0, count)
+    ): ByteArray = network.request(url) { connection, checkActive ->
+        connection.connectTimeout = 15_000
+        connection.readTimeout = 30_000
+        connection.instanceFollowRedirects = false
+        connection.useCaches = false
+        connection.setRequestProperty("Authorization", "Bearer $token")
+        if (body != null) {
+            connection.doOutput = true
+            connection.requestMethod = "POST"
+            if (patch) connection.setRequestProperty("X-HTTP-Method-Override", "PATCH")
+            connection.setRequestProperty("Content-Type", type)
+            connection.setFixedLengthStreamingMode(body.size)
+            checkActive()
+            connection.outputStream.use { output ->
+                for (offset in body.indices step 65536) {
+                    checkActive()
+                    output.write(body, offset, minOf(65536, body.size - offset))
                 }
-                output.toByteArray()
             }
-        } finally {
-            connection.disconnect()
+        }
+        checkActive()
+        val status = connection.responseCode
+        checkActive()
+        when (status) {
+            in 200..299 -> Unit
+            401 -> throw DriveAuthException()
+            403 -> throw driveForbidden(connection.errorStream, checkActive)
+            408, 429, in 500..599 -> throw IOException()
+            else -> throw DriveDataException()
+        }
+        connection.inputStream.use { input ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                checkActive()
+                val count = input.read(buffer)
+                if (count < 0) break
+                if (output.size() + count > limit) throw DriveDataException()
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray()
         }
     }
 

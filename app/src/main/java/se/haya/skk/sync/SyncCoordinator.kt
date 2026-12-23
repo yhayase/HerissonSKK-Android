@@ -32,6 +32,7 @@ internal fun remoteDigest(replicas: List<ByteArray>): String {
 }
 
 internal fun syncError(error: Exception): SyncError = when (error) {
+    is se.haya.skk.sync.drive.DriveCapacityException -> SyncError.CAPACITY
     is DriveAuthException -> SyncError.AUTH
     is DriveKeyException -> SyncError.KEY
     is DriveDataException, is IllegalArgumentException, is ArithmeticException,

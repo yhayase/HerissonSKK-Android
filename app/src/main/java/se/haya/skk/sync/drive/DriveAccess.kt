@@ -1,6 +1,7 @@
 package se.haya.skk.sync.drive
 
 import android.accounts.Account
+import se.haya.skk.sync.SyncNetwork
 import android.accounts.AccountManager
 import android.app.PendingIntent
 import android.content.Context
@@ -25,7 +26,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
 
-class DriveAccess(context: Context) {
+class DriveAccess internal constructor(context: Context, private val network: SyncNetwork = SyncNetwork(context)) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("drive_access", Context.MODE_PRIVATE)
 
@@ -46,13 +47,14 @@ class DriveAccess(context: Context) {
     fun authorize(account: String): PendingIntent? = authorization(account).pendingIntent
 
     private fun authorization(account: String): AuthorizationResult {
+        network.check()
         val request = AuthorizationRequest.builder()
             .setAccount(Account(account, GOOGLE))
             .setRequestedScopes(listOf(Scope(SCOPE)))
             .setOptOutIncludingGrantedScopes(true)
             .build()
         return try {
-            Tasks.await(Identity.getAuthorizationClient(app).authorize(request), 30, TimeUnit.SECONDS)
+            Tasks.await(Identity.getAuthorizationClient(app).authorize(request), 30, TimeUnit.SECONDS).also { network.check() }
         } catch (e: ExecutionException) {
             if ((e.cause as? ApiException)?.statusCode == CommonStatusCodes.NETWORK_ERROR) throw IOException()
             throw DriveAuthException()
@@ -64,7 +66,7 @@ class DriveAccess(context: Context) {
     private fun transport(account: String): DriveTransport {
         val auth = authorization(account)
         if (auth.hasResolution() || SCOPE !in auth.grantedScopes) throw DriveAuthException()
-        return GoogleDriveTransport(auth.accessToken ?: throw DriveAuthException())
+        return GoogleDriveTransport(auth.accessToken ?: throw DriveAuthException(), network)
     }
 
     fun prepare(account: String): String? =
