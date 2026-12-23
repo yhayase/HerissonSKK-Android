@@ -15,6 +15,7 @@ import org.robolectric.annotation.Config
 import se.haya.skk.core.PredictionHistoryTarget
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchResult
+import se.haya.skk.core.dictionary.BackupRecord
 import se.haya.skk.core.dictionary.DeferredDictionaryReadException
 import se.haya.skk.core.dictionary.SkkDictionaryCandidate
 import se.haya.skk.core.dictionary.SkkDictionaryCodec
@@ -249,6 +250,28 @@ class LocalSyncRepositoryTest {
             assertTrue(after.data.history.isEmpty())
             assertTrue(after.changes.registered.isEmpty())
             assertArrayEquals(byteArrayOf(2), after.baseline)
+        }
+    }
+
+    @Test fun `大きな候補と使用履歴を読み戻せないと同期を取り消し再試行できる`() {
+        lateinit var db: android.database.sqlite.SQLiteDatabase
+        SQLiteDictionaryRepository(context, name, DictionaryWriteFailpoint { }, DictionaryDatabaseConfigurator { db = it }).use { repository ->
+            repository.promotePersonalCandidate("かな", SkkDictionaryCandidate("仮名"), explicitlyRegistered = true)
+            val before = repository.syncSnapshot()
+            val text = "仮名".repeat(40_000)
+            val updated = before.data.copy(
+                candidates = listOf(before.data.candidates.single().copy(text = text)),
+                usage = listOf(BackupRecord.Usage("かな", text, null, text, 1)),
+            )
+            fun apply() = repository.applySyncSnapshot(before.revision, updated, "account", byteArrayOf(1))
+            for (table in listOf("dictionary_candidates", "candidate_usage")) {
+                db.execSQL("CREATE TEMP TRIGGER remove_row AFTER INSERT ON $table BEGIN DELETE FROM $table WHERE rowid=NEW.rowid; END")
+                assertThrows(IllegalStateException::class.java) { apply() }
+                db.execSQL("DROP TRIGGER remove_row")
+                assertEquals(before, repository.syncSnapshot())
+            }
+            assertTrue(apply())
+            assertEquals(updated, repository.syncSnapshot().data)
         }
     }
 

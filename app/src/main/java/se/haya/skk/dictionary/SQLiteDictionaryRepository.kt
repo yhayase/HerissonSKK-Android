@@ -1037,7 +1037,7 @@ class SQLiteDictionaryRepository internal constructor(
                 for (key in changed) {
                     val rank = if (reorder) ranks[key] else entryRank(database, PERSONAL_SOURCE_ID, key)
                     database.delete(TABLE_CANDIDATES, "$COLUMN_SOURCE_ID=? AND $COLUMN_ENTRY_KEY=?", arrayOf(PERSONAL_SOURCE_ID, key))
-                    targetByKey[key]?.let { insertRows(database, PERSONAL_SOURCE_ID, listOf(it), checkNotNull(rank)) }
+                    targetByKey[key]?.let { insertRows(database, PERSONAL_SOURCE_ID, listOf(it), checkNotNull(rank), verifySyncRows = true) }
                 }
                 if (reorder) {
                     for ((key, rank) in retainedRanks) {
@@ -1052,6 +1052,9 @@ class SQLiteDictionaryRepository internal constructor(
                         database.execSQL("INSERT INTO candidate_usage(entry_key,template_text,okuri_condition,committed_text,last_used_sequence,date_expression) VALUES(?,?,?,?,?,?)",
                             arrayOf<Any>(usage.readingKey, usage.templateText, usage.okuriCondition.orEmpty(), usage.committedText,
                                 usage.lastUsedSequence, if (usage.dateExpression) 1 else 0))
+                        if (usage.readingKey.length + usage.templateText.length + usage.okuriCondition.orEmpty().length +
+                            usage.committedText.length >= SYNC_ROW_READBACK_CHARS
+                        ) database.verifyLastSyncRow(TABLE_USAGE)
                     }
                 }
                 if (usageChanges.isNotEmpty()) database.execSQL("UPDATE dictionary_metadata SET usage_sequence=? WHERE singleton=1",
@@ -1309,7 +1312,19 @@ class SQLiteDictionaryRepository internal constructor(
         insertRows(database, sourceId, entries)
     }
 
-    private fun insertRows(database: SQLiteDatabase, sourceId: String, entries: List<SkkDictionaryEntry>, rank: Long? = null) {
+    // 同じトランザクションの挿入直後に全列を読み、受信端末の CursorWindow に収まらなければ適用を取り消します。
+    private fun SQLiteDatabase.verifyLastSyncRow(table: String) {
+        // readSnapshot の結合結果は候補テーブルより数値列が一つ多いため、同じ列数で確認します。
+        val columns = if (table == TABLE_CANDIDATES) "*, 0" else "*"
+        rawQuery("SELECT $columns FROM $table WHERE rowid=last_insert_rowid()", null).use {
+            check(it.moveToFirst()) { "同期した行を読み取れません" }
+        }
+    }
+
+    private fun insertRows(
+        database: SQLiteDatabase, sourceId: String, entries: List<SkkDictionaryEntry>,
+        rank: Long? = null, verifySyncRows: Boolean = false,
+    ) {
         entries.forEachIndexed { entryIndex, entry ->
             entry.candidates.forEachIndexed { ordinal, candidate ->
                 val values = ContentValues().apply {
@@ -1325,6 +1340,9 @@ class SQLiteDictionaryRepository internal constructor(
                     put(COLUMN_DATE_EXPRESSION, if (candidate.dateExpression) 1 else 0)
                 }
                 check(database.insertOrThrow(TABLE_CANDIDATES, null, values) != -1L)
+                if (verifySyncRows && entry.key.length + candidate.text.length + candidate.annotation.orEmpty().length +
+                    candidate.okuriCondition.orEmpty().length >= SYNC_ROW_READBACK_CHARS
+                ) database.verifyLastSyncRow(TABLE_CANDIDATES)
             }
         }
     }
@@ -1862,6 +1880,8 @@ class SQLiteDictionaryRepository internal constructor(
         const val PERSONAL_SOURCE_ID = "personal"
         private const val PERSONAL_SOURCE_NAME = "個人辞書"
         private const val DEFAULT_DATABASE_NAME = "skk-dictionaries.db"
+        // 通常の短い行では追加照会を省きます。同期データの長さの上限ではありません。
+        private const val SYNC_ROW_READBACK_CHARS = 64 * 1024
         private const val DATABASE_VERSION = 10
         private const val MISSING_GENERATION = -1L
         private const val KIND_PERSONAL = 0
