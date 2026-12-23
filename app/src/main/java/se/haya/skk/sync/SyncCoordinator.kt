@@ -80,7 +80,12 @@ internal class SyncCoordinator(
                 SyncScheduler.settingsDigest(settings) != confirmedSettings ||
                 remoteBytes.isEmpty() || remoteDigest(remoteBytes) != confirmedRemote)) throw SyncConflictException()
 
-        val pending = if (unpublished) prior?.registered.orEmpty() else emptyList()
+        // 確定後の削除・全置換・復元で、送信待ちだった明示登録を取り消します。
+        // 削除後の新たな明示登録は今回の変更に含まれるため、そのまま保持します。
+        val pending = if (unpublished && !original.changes.replaceDictionary && !original.changes.restore) {
+            val deleted = original.changes.deleted.mapTo(hashSetOf()) { it.identity() }
+            prior?.registered.orEmpty().filterNot { it.identity() in deleted }
+        } else emptyList()
         val reapply = prior != null && SyncMerge.hasNewDictionaryEpoch(prior.replica, remote)
         val changes = when {
             replacing -> SyncChanges()
@@ -140,9 +145,6 @@ private class PendingBaseline(
         }.toByteArray()
     }
 
-    private fun Candidate.identity() = copy(sourceId = "personal", ordinal = 0, entryOrder = 0,
-        annotation = null, annotationIsPersonal = false, section = se.haya.skk.core.dictionary.SkkDictionarySection.OKURI_NASI)
-
     companion object {
         private fun DataOutputStream.text(value: String) {
             val bytes = value.toByteArray()
@@ -177,3 +179,6 @@ private class PendingBaseline(
         }
     }
 }
+
+private fun Candidate.identity() = Candidate("personal", entryKey, 0, text, null, okuriCondition,
+    dateExpression = dateExpression)

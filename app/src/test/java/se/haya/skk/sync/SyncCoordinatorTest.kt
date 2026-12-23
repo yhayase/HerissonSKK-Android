@@ -373,6 +373,90 @@ class SyncCoordinatorTest {
     }
 
 
+
+    @Test fun deletedUnpublishedRegistrationDoesNotReturnAfterOrdinaryLearningAndPeerReplacement() {
+        val a = Device("a", SyncData(candidates = listOf(word("old"))))
+        val b = Device("b", SyncData())
+        a.sync(session())
+        b.sync(session())
+        val added = word("new").copy(annotation = "登録時")
+        a.edit(a.snapshot.data.copy(candidates = a.snapshot.data.candidates + added),
+            SyncChanges(registered = listOf(added)))
+        drive.failBeforeWrite = true
+        assertThrows(IOException::class.java) { a.sync(session()) }
+        drive.failBeforeWrite = false
+        // 注釈や順位が変わっても同じ候補の削除として扱います。
+        val deleted = added.copy(annotation = "削除時", ordinal = 4, entryOrder = 5)
+        a.edit(a.snapshot.data.copy(candidates = listOf(word("old"))),
+            SyncChanges(deleted = listOf(deleted)))
+        a.edit(a.snapshot.data.copy(candidates = a.snapshot.data.candidates + word("new")),
+            SyncChanges(deleted = listOf(deleted)))
+        b.edit(SyncData(candidates = listOf(word("replacement"))), SyncChanges(replaceDictionary = true))
+        b.sync(session())
+        a.sync(session())
+        b.sync(session())
+        assertEquals(listOf("replacement"), a.snapshot.data.candidates.map { it.text })
+        assertEquals(listOf("replacement"), b.snapshot.data.candidates.map { it.text })
+    }
+
+    @Test fun explicitReregistrationAfterDeletionOfUnpublishedRegistrationSurvivesPeerReplacement() {
+        val a = Device("a", SyncData(candidates = listOf(word("old"))))
+        val b = Device("b", SyncData())
+        a.sync(session())
+        b.sync(session())
+        val added = word("new")
+        a.edit(a.snapshot.data.copy(candidates = a.snapshot.data.candidates + added),
+            SyncChanges(registered = listOf(added)))
+        drive.failBeforeWrite = true
+        assertThrows(IOException::class.java) { a.sync(session()) }
+        drive.failBeforeWrite = false
+        a.edit(a.snapshot.data.copy(candidates = listOf(word("old"))),
+            SyncChanges(deleted = listOf(added)))
+        val reregistered = added.copy(annotation = "再登録")
+        a.edit(a.snapshot.data.copy(candidates = a.snapshot.data.candidates + reregistered),
+            SyncChanges(deleted = listOf(added), registered = listOf(reregistered)))
+        b.edit(SyncData(candidates = listOf(word("replacement"))), SyncChanges(replaceDictionary = true))
+        b.sync(session())
+        a.sync(session())
+        b.sync(session())
+        assertEquals(setOf("replacement", "new"), b.snapshot.data.candidates.map { it.text }.toSet())
+        assertEquals("再登録", b.snapshot.data.candidates.single { it.text == "new" }.annotation)
+    }
+
+    @Test fun localReplacementCancelsEarlierUnpublishedRegistrationAcrossRetry() {
+        localResetCancelsEarlierUnpublishedRegistration(SyncChanges(replaceDictionary = true))
+    }
+
+    @Test fun localRestoreCancelsEarlierUnpublishedRegistrationAcrossRetry() {
+        localResetCancelsEarlierUnpublishedRegistration(SyncChanges(restore = true))
+    }
+
+    private fun localResetCancelsEarlierUnpublishedRegistration(reset: SyncChanges) {
+        val a = Device("a", SyncData(candidates = listOf(word("old"))))
+        val b = Device("b", SyncData())
+        a.sync(session())
+        b.sync(session())
+        val added = word("new")
+        a.edit(a.snapshot.data.copy(candidates = a.snapshot.data.candidates + added),
+            SyncChanges(registered = listOf(added)))
+        drive.failBeforeWrite = true
+        assertThrows(IOException::class.java) { a.sync(session()) }
+        // 全置換・復元後も同じ候補を含む状態を、送信に失敗した基準へ確定します。
+        val fresh = word("explicit")
+        a.edit(SyncData(candidates = listOf(added, fresh)), reset.copy(registered = listOf(fresh)))
+        assertThrows(IOException::class.java) { a.sync(session()) }
+        drive.failBeforeWrite = false
+        // 端末 A の未送信の世代より後に端末 B の置換を発生させます。
+        repeat(4) { index ->
+            b.edit(SyncData(candidates = listOf(word("peer$index"))), SyncChanges(replaceDictionary = true))
+            b.sync(session())
+        }
+        a.sync(session())
+        b.sync(session())
+        assertEquals(setOf("peer3", "explicit"), a.snapshot.data.candidates.map { it.text }.toSet())
+        assertEquals(setOf("peer3", "explicit"), b.snapshot.data.candidates.map { it.text }.toSet())
+    }
+
     @Test fun accountMismatchStopsLocalApplyAndRemotePublish() {
         val a = Device("a", SyncData(candidates = listOf(word("a"))))
         a.sync(session())
