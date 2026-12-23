@@ -34,6 +34,7 @@
             android:label="アプリごとの編集キー" />
         <activity android:name=".CompleteDictionaryBackupActivity" android:exported="false"
             android:label="完全辞書バックアップ" />
+        <activity android:name=".SyncSettingsActivity" android:exported="false" android:label="端末間同期" />
         <activity android:name=".DictionarySettingsActivity" android:exported="false"
             android:label="@string/dictionary_settings_title" />
     </application>
