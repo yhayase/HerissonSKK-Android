@@ -33,7 +33,10 @@ internal fun SQLiteDatabase.migratePredictionHistoryFromV8() {
 }
 
 internal fun SQLiteDatabase.insertHistory(entry: PredictionHistoryEntry) {
-    execSQL("INSERT INTO prediction_history VALUES(?,?,?,?,?,?,?,?)", arrayOf<Any>(
+    execSQL("""
+        INSERT INTO prediction_history(reading,surface,previous_word,uses,sequence,katakana,suffix,opening)
+        VALUES(?,?,?,?,?,?,?,?)
+    """.trimIndent(), arrayOf<Any>(
         entry.reading, entry.surface, entry.previousWord.orEmpty(), entry.count, entry.lastUsedSequence,
         if (entry.katakana) 1 else 0, entry.suffix.orEmpty(), if (entry.opening) 1 else 0,
     ))
@@ -65,6 +68,7 @@ private fun SQLiteDatabase.nextHistorySequence(): Long {
 internal fun SQLiteDatabase.recordHistory(
     reading: String, surface: String, previousWord: String?, katakana: Boolean, suffix: String?, opening: Boolean,
 ) {
+    val revision = advanceSyncRevision()
     val next = nextHistorySequence()
     fun increment(entry: PredictionHistoryEntry) {
         require(entry.isValid())
@@ -81,7 +85,10 @@ internal fun SQLiteDatabase.recordHistory(
             it.bindString(5, entry.previousWord.orEmpty())
             it.bindString(6, entry.suffix.orEmpty())
             it.bindLong(7, openingFlag.toLong())
-            if (it.executeUpdateDelete() == 0) insertHistory(entry)
+            if (it.executeUpdateDelete() == 0) {
+                insertHistory(entry)
+                execSQL("UPDATE prediction_history SET inserted_revision=? WHERE rowid=last_insert_rowid()", arrayOf(revision))
+            }
         }
     }
     val single = PredictionHistoryEntry(reading, surface, lastUsedSequence = next)

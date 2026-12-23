@@ -868,7 +868,6 @@ class SQLiteDictionaryRepository internal constructor(
         database.inTransaction {
             if (!mayWrite()) throw PersonalDataPolicyRejectedException()
             database.recordHistory(reading, surface, previousWord, katakana, suffix, opening)
-            database.advanceSyncRevision()
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
         }
     }
@@ -969,8 +968,16 @@ class SQLiteDictionaryRepository internal constructor(
                         cursor.getString(2).ifEmpty { null }, cursor.getString(3), cursor.getLong(4), cursor.getInt(5) != 0))
                 }
             }
+            val insertedHistory = hashSetOf<PredictionHistoryEntry>()
             val history = database.rawQuery("SELECT * FROM prediction_history", null).use { cursor ->
-                buildList { while (cursor.moveToNext()) add(cursor.historyEntry()) }
+                val inserted = cursor.getColumnIndexOrThrow("inserted_revision")
+                buildList {
+                    while (cursor.moveToNext()) {
+                        val entry = cursor.historyEntry()
+                        add(entry)
+                        if (cursor.getLong(inserted) != 0L) insertedHistory.add(entry)
+                    }
+                }
             }
             val registered = linkedMapOf<BackupRecord.Candidate, Long>()
             val deleted = linkedMapOf<BackupRecord.Candidate, Long>()
@@ -989,7 +996,7 @@ class SQLiteDictionaryRepository internal constructor(
                 LocalSyncSnapshot(SyncData(candidates, usage, history),
                     SyncChanges(registered = registered.keys.toList(), deleted = deleted.keys.toList(), replaceDictionary = cursor.getLong(1) != 0L,
                         clearHistory = cursor.getLong(2) != 0L, restore = cursor.getLong(3) != 0L,
-                        deletedAfterReplace = changeRevisions.deletedAfterReplace()),
+                        deletedAfterReplace = changeRevisions.deletedAfterReplace(), insertedHistory = insertedHistory),
                     cursor.getLong(0), cursor.nullableString(4), if (cursor.isNull(4)) null else database.readSyncBaseline(),
                     changeRevisions)
             }

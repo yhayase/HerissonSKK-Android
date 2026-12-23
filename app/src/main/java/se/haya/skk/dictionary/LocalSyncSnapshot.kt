@@ -50,6 +50,8 @@ internal data class SyncChangeRevisions(
 }
 
 internal fun SQLiteDatabase.createSyncTracking() {
+    // 上限で消えた履歴の文字列は残さず、現存する行の新規学習だけを追跡します。
+    execSQL("ALTER TABLE prediction_history ADD COLUMN inserted_revision INTEGER NOT NULL DEFAULT 0")
     execSQL("""
         CREATE TABLE sync_metadata (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL,
@@ -109,6 +111,7 @@ internal fun SQLiteDatabase.trackSyncCandidate(
 internal fun SQLiteDatabase.acknowledgeSyncChanges(
     revision: Long, accountBinding: String, baseline: ByteArray,
 ) {
+    execSQL("UPDATE prediction_history SET inserted_revision=0 WHERE inserted_revision BETWEEN 1 AND ?", arrayOf(revision))
     execSQL("DELETE FROM sync_candidate_changes WHERE revision<=?", arrayOf(revision))
     execSQL("""
         UPDATE sync_metadata SET acknowledged_revision=?, account_binding=?,

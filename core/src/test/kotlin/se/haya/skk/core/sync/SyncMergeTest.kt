@@ -18,6 +18,18 @@ class SyncMergeTest {
     private fun history(n: Int) = listOf(PredictionHistoryEntry("かな", "仮名", count = n, lastUsedSequence = 1))
     private fun SyncReplica.increment(n: Int) = data.copy(history = history(data.history.single().count + n))
 
+    @Test fun relearningAfterEvictionAddsAllUsesOnceEvenWhenLocalCountMatchesOrExceedsBaseline() {
+        val previous = merge("A", first, first.increment(2), emptyList())
+        for (n in listOf(1, 5, 6, Int.MAX_VALUE)) {
+            val local = previous.data.copy(history = history(n))
+            val changes = SyncChanges(insertedHistory = local.history.toSet())
+            val uploaded = merge("A", previous, local, emptyList(), changes)
+            val retry = merge("A", previous, local, listOf(SyncCodec.decode(SyncCodec.encode(uploaded))), changes)
+            assertEquals(minOf(5L + n, Int.MAX_VALUE.toLong()).toInt(), uploaded.data.history.single().count)
+            assertEquals(uploaded.data.history, retry.data.history)
+        }
+    }
+
     @Test fun predictionContextsShareCommitRankAcrossRoundTripAndRetry() {
         val word = PredictionHistoryEntry("かな", "仮名", lastUsedSequence = 12)
         val later = PredictionHistoryEntry("あと", "後", lastUsedSequence = 18)

@@ -12,6 +12,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import se.haya.skk.core.PredictionHistoryEntry
 import se.haya.skk.core.PredictionHistoryTarget
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchResult
@@ -218,13 +219,16 @@ class LocalSyncRepositoryTest {
     @Test fun `同期中に新しい登録がされた場合は古い適用を拒否し送信済みだけ確定する`() {
         SQLiteDictionaryRepository(context, name).use { repository ->
             repository.promotePersonalCandidate("ふるい", SkkDictionaryCandidate("古い"), explicitlyRegistered = true)
+            repository.recordPredictionHistory("ふるい", "古い", null, false) { true }
             val sent = repository.syncSnapshot()
+            repository.recordPredictionHistory("あたらしい", "新しい", null, false) { true }
             repository.promotePersonalCandidate("あたらしい", SkkDictionaryCandidate("新しい"), explicitlyRegistered = true)
             assertFalse(repository.applySyncSnapshot(sent.revision, SyncData(), "account", byteArrayOf(1)))
             assertEquals(setOf("古い", "新しい"), repository.syncSnapshot().changes.registered.map { it.text }.toSet())
             assertTrue(repository.acknowledgeSyncSnapshot(sent.revision, "account", byteArrayOf(1)))
             val current = repository.syncSnapshot()
             assertEquals(listOf("新しい"), current.changes.registered.map { it.text })
+            assertEquals(listOf("新しい"), current.changes.insertedHistory.map { it.surface })
             assertEquals(setOf("古い", "新しい"), current.data.candidates.map { it.text }.toSet())
             assertArrayEquals(byteArrayOf(1), current.baseline)
         }
@@ -295,6 +299,38 @@ class LocalSyncRepositoryTest {
         }
     }
 
+    @Test fun `上限で消えた同期済みの履歴を再学習すると以前の回数に加算する`() {
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            repeat(3) { repository.recordPredictionHistory("かな", "仮名", null, false) { true } }
+            context.openOrCreateDatabase(name, android.content.Context.MODE_PRIVATE, null).use { db ->
+                db.beginTransaction()
+                try {
+                    for (i in 2..PredictionHistoryEntry.MAX_ENTRIES) {
+                        db.insertHistory(PredictionHistoryEntry("よみ$i", "語$i", lastUsedSequence = i + 2L))
+                    }
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
+            val initial = repository.syncSnapshot()
+            val previous = SyncMerge.merge("A", null, initial.data, emptyList())
+            assertTrue(repository.acknowledgeSyncSnapshot(initial.revision, "account", byteArrayOf(1)))
+            repository.recordPredictionHistory("あと", "後", null, false) { true }
+            assertTrue(repository.predictionHistory("かな", null, true, repository.dictionaryRevision()).isEmpty())
+            repository.recordPredictionHistory("かな", "仮名", null, false) { true }
+            val local = repository.syncSnapshot()
+            val merged = SyncMerge.merge("A", previous, local.data, emptyList(), local.changes)
+            assertEquals(PredictionHistoryEntry.MAX_ENTRIES, merged.data.history.size)
+            assertEquals("仮名", merged.data.history.last().surface)
+            assertEquals(4, merged.data.history.last().count)
+            assertTrue(repository.applySyncSnapshot(local.revision, merged.data, "account", byteArrayOf(2), local.data))
+            val saved = repository.syncSnapshot()
+            assertTrue(saved.changes.insertedHistory.isEmpty())
+            assertEquals(4, SyncMerge.merge("A", merged, saved.data, emptyList(), saved.changes).data.history.last().count)
+        }
+    }
+
     @Test fun `版9の辞書と予測履歴を保持して同期情報を追加する`() {
         SQLiteDictionaryRepository(context, name).use { repository ->
             repository.promotePersonalCandidate("かな", SkkDictionaryCandidate("仮名"))
@@ -304,6 +340,14 @@ class LocalSyncRepositoryTest {
             db.execSQL("DROP TABLE sync_metadata")
             db.execSQL("DROP TABLE sync_candidate_changes")
             db.execSQL("DROP TABLE sync_baseline")
+            db.execSQL("ALTER TABLE prediction_history RENAME TO current_history")
+            db.execSQL("DROP INDEX history_recency")
+            db.createPredictionHistory()
+            db.execSQL("""
+                INSERT INTO prediction_history
+                SELECT reading,surface,previous_word,uses,sequence,katakana,suffix,opening FROM current_history
+            """.trimIndent())
+            db.execSQL("DROP TABLE current_history")
             db.version = 9
         }
         SQLiteDictionaryRepository(context, name).use { repository ->

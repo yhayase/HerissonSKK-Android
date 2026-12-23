@@ -18,6 +18,7 @@ data class SyncChanges(
     val restore: Boolean = false,
     val deleted: List<Candidate> = emptyList(),
     val deletedAfterReplace: List<Candidate> = emptyList(),
+    val insertedHistory: Set<PredictionHistoryEntry> = emptySet(),
 )
 
 internal data class Stamp(val clock: Long = 0, val device: String = "") : Comparable<Stamp> {
@@ -167,7 +168,7 @@ object SyncMerge {
                 }
             }
             if (history == now || previous == null || previous.historyEpoch == history) {
-                updateCounts(counts, previous, local, now, history == now, resets)
+                updateCounts(counts, previous, local, now, history == now, resets, changes.insertedHistory)
             }
             val prior = old?.settings.orEmpty()
             for (key in local.settings.keys) {
@@ -262,6 +263,7 @@ object SyncMerge {
     private fun updateCounts(
         counts: MutableMap<PredictionHistoryEntry, Count>, previous: SyncReplica?, local: SyncData,
         now: Stamp, reset: Boolean, resets: Map<Candidate, Reset>,
+        insertedHistory: Set<PredictionHistoryEntry>,
     ) {
         val baseline = previous?.counts.orEmpty().associateBy { it.value.key() }
         for (entry in local.history) {
@@ -280,9 +282,11 @@ object SyncMerge {
                 continue
             }
             // 送信後に端末側の保存が競合しても、前回確定済みの値から同じ増分を再構成します。
-            val delta = entry.count - (old?.total() ?: 0)
+            // 上限で削除されてから再学習した行では、現在の回数すべてが増分です。
+            val delta = if (entry in insertedHistory) entry.count else entry.count - (old?.total() ?: 0)
             if (delta <= 0) continue
-            val own = (old?.increments?.get(now.device) ?: 0) + delta
+            val own = ((old?.increments?.get(now.device) ?: 0).toLong() + delta)
+                .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             counts[key] = combine(Count(entry.copy(count = 0), now, mapOf(now.device to own)), counts[key])
         }
     }
