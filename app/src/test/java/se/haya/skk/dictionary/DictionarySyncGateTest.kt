@@ -5,11 +5,13 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.TimeUnit.MILLISECONDS
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -38,6 +40,52 @@ class DictionarySyncGateTest {
         serial.shutdown()
         serial.awaitTermination(5, SECONDS)
         context.deleteDatabase(name)
+    }
+
+    @Test fun `同期設定の確認が失敗したら元の例外を返して版を進めない`() {
+        val original = manager.syncSnapshot()
+        assertThrows(IllegalStateException::class.java) {
+            manager.withSync {
+                manager.applySyncSnapshot(original, SyncData(), "a", byteArrayOf(1)) {
+                    error("同期設定の確認に失敗しました")
+                }
+            }
+        }
+        assertEquals(original.revision, manager.syncSnapshot().revision)
+    }
+
+    @Test fun `履歴が空でも同期前に受け付けた保存を再計算して消去しその後の学習は残す`() {
+        val queue = LinkedBlockingQueue<Runnable>()
+        fun next() = checkNotNull(queue.poll(5, SECONDS))
+        val paused = DictionaryManager(repository, Executor { queue.add(it) }, Executor { it.run() }, deferReads = false)
+        paused.loadAsync()
+        next().run()
+        fun learn(surface: String) {
+            paused.recordPredictionHistory("かな", surface, null, false, true, paused.captureInputWriteContext()) {
+                assertEquals(PersonalWriteResult.Applied, it)
+            }
+        }
+        val original = paused.syncSnapshot()
+        assertTrue(original.data.history.isEmpty())
+        learn("仮名")
+        val save = next()
+        val sync = worker.submit {
+            paused.withSync {
+                assertFalse(paused.applySyncSnapshot(original, SyncData(), "a", byteArrayOf(1)))
+                val latest = paused.syncSnapshot()
+                assertEquals("仮名", latest.data.history.single().surface)
+                assertTrue(paused.applySyncSnapshot(latest, SyncData(), "a", byteArrayOf(2)))
+            }
+        }
+        val firstAttempt = next()
+        save.run()
+        firstAttempt.run()
+        next().run()
+        sync.get(5, SECONDS)
+        assertTrue(paused.allPredictionHistory().isEmpty())
+        learn("かな")
+        next().run()
+        assertEquals("かな", paused.syncSnapshot().data.history.single().surface)
     }
 
     @Test fun `通信待ち中に子と親の登録を保存でき履歴消去だけが同期終了まで待つ`() {

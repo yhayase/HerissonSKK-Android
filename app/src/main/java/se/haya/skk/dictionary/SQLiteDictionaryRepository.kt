@@ -1000,6 +1000,7 @@ class SQLiteDictionaryRepository internal constructor(
     internal fun applySyncSnapshot(
         expectedRevision: Long, data: SyncData, accountBinding: String, baseline: ByteArray,
         original: SyncData? = null,
+        runCommit: (() -> Boolean) -> Boolean = { it() },
     ): Boolean {
         val old = original ?: syncSnapshot().let {
             if (it.revision != expectedRevision) return false
@@ -1030,9 +1031,9 @@ class SQLiteDictionaryRepository internal constructor(
         val newHistory = data.history.associateBy(::historyKey)
         val historyChanges = (oldHistory.keys + newHistory.keys).filter { oldHistory[it] != newHistory[it] }
 
-        synchronized(this) {
+        fun commit(): Boolean = synchronized(this) {
             val database = helper.writableDatabase
-            return database.inReadTransaction {
+            database.inReadTransaction {
                 if (database.syncRevision() != expectedRevision) return@inReadTransaction false
                 for (key in changed) {
                     val rank = if (reorder) ranks[key] else entryRank(database, PERSONAL_SOURCE_ID, key)
@@ -1075,6 +1076,7 @@ class SQLiteDictionaryRepository internal constructor(
                 true
             }
         }
+        return runCommit(::commit)
     }
 
     /** 送信済みの版までを確定し、その後の変更を未送信として保持します。 */

@@ -13,6 +13,7 @@ import se.haya.skk.core.dictionary.CompleteDictionaryBackupCodec
 import se.haya.skk.core.dictionary.CompleteDictionaryBackupError
 import se.haya.skk.core.dictionary.CompleteDictionaryBackupException
 import java.util.concurrent.Executor
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import se.haya.skk.core.sync.SyncData
 import java.util.concurrent.ExecutorService
@@ -102,23 +103,29 @@ class DictionaryManager(
         original: LocalSyncSnapshot, data: SyncData, accountBinding: String, baseline: ByteArray,
         guard: (() -> Boolean) -> Boolean,
     ): Boolean {
-        if (!guard {
-                repository.applySyncSnapshot(original.revision, data, accountBinding, baseline, original.data)
-            }) return false
-        // 差分計算はワーカーで完了し、公開だけを通常の保存と直列化します。
-        val reload = FutureTask {
-            val loaded = runCatching { buildPublished() }
-            if (loaded.isFailure) publishRefreshFailure()
-            publish(loaded.getOrThrow())
+        // 差分はワーカーで計算し、先に受け付けた履歴保存の後で版の確認から公開までを実行します。
+        return repository.applySyncSnapshot(original.revision, data, accountBinding, baseline, original.data) { commit ->
+            val task = FutureTask {
+                if (!guard(commit)) return@FutureTask false
+                val loaded = runCatching { buildPublished() }
+                if (loaded.isFailure) publishRefreshFailure()
+                publish(loaded.getOrThrow())
+                true
+            }
+            serialExecutor.execute(task)
+            awaitSyncCommit(task)
         }
-        serialExecutor.execute(reload)
-        // コミット済みなのでキャンセルされても公開終了まで排他を保ちます。
+    }
+
+    // 割り込まれても処理終了まで同期の排他を保ちます。
+    private fun awaitSyncCommit(task: FutureTask<Boolean>): Boolean {
         var interrupted = false
         try {
             while (true) {
                 try {
-                    reload.get()
-                    return true
+                    return task.get()
+                } catch (error: ExecutionException) {
+                    throw error.cause ?: error
                 } catch (_: InterruptedException) {
                     interrupted = true
                 }
