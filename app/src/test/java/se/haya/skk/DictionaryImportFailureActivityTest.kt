@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
+import android.os.Handler
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
@@ -42,7 +43,11 @@ class DictionaryImportFailureActivityTest {
         database = "dictionary-network-ui-${System.nanoTime()}.db"
         repository = SQLiteDictionaryRepository(context, database)
         val direct = Executor { it.run() }
-        manager = DictionaryManager(repository, direct, direct, deferReads = false)
+        val main = Executor { task ->
+            if (Looper.myLooper() == Looper.getMainLooper()) task.run()
+            else Handler(Looper.getMainLooper()).post(task)
+        }
+        manager = DictionaryManager(repository, direct, main, deferReads = false)
         manager.loadAsync()
         DictionarySettingsActivity.managerFactoryForTest = { manager }
     }
@@ -53,6 +58,7 @@ class DictionaryImportFailureActivityTest {
         DictionarySettingsActivity.networkUiExecutorForTest = null
         DictionarySettingsActivity.managerFactoryForTest = null
         manager.close()
+        org.robolectric.RuntimeEnvironment.getApplication().getSharedPreferences("sync_scheduler", Activity.MODE_PRIVATE).edit().clear().apply()
         org.robolectric.RuntimeEnvironment.getApplication().deleteDatabase(database)
     }
 
@@ -357,6 +363,62 @@ class DictionaryImportFailureActivityTest {
             val message = checkNotNull(dialog.findViewById<TextView>(android.R.id.message)).text.toString()
             assertTrue(message.contains("取り込める候補がありません"))
             assertTrue(repository.listSources().none { it.kind.name == "SYSTEM" })
+        } finally { controller.destroy() }
+    }
+
+    @Test fun `同期前に準備した全置換も保存前に全端末への影響を確認し取消できる`() {
+        val controller = Robolectric.buildActivity(DictionarySettingsActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            val draft = ReflectionHelpers.getField<DictionarySettingsDraft>(activity, "draft")
+            draft.stagePersonal(se.haya.skk.core.dictionary.SkkDictionaryCodec.parseText("かな /仮名/"), 0, merge = false)
+            val revision = repository.dictionaryRevision()
+            activity.getSharedPreferences("sync_scheduler", Activity.MODE_PRIVATE).edit()
+                .putString("generation", "test").apply()
+            activity.saveAndClose()
+            val warning = latestMaterialDialog()
+            val message = checkNotNull(warning.findViewById<TextView>(android.R.id.message)).text.toString()
+            assertTrue(message.contains("全端末"))
+            assertTrue(message.contains("候補順"))
+            assertTrue(message.contains("予測履歴は保持"))
+            assertTrue(message.contains("明示的に新規登録"))
+            assertTrue(message.contains("マージ"))
+            warning.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(revision, repository.dictionaryRevision())
+            assertTrue(draft.hasChanges)
+            assertFalse(activity.isFinishing)
+
+            manager.beforeReplace = { false }
+            activity.saveAndClose()
+            latestMaterialDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            manager.withSync { }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(revision, repository.dictionaryRevision())
+            assertTrue(status(activity).contains("Google Drive"))
+            assertTrue(draft.hasChanges)
+            assertFalse(activity.isFinishing)
+        } finally { controller.destroy() }
+    }
+
+    @Test fun `同期中の予測履歴消去の警告は受信前の履歴も対象とし取消できる`() {
+        val controller = Robolectric.buildActivity(DictionarySettingsActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            activity.getSharedPreferences("sync_scheduler", Activity.MODE_PRIVATE).edit()
+                .putString("generation", "test").apply()
+            val revision = repository.dictionaryRevision()
+            activity.confirmClearPredictionHistory()
+            val warning = latestMaterialDialog()
+            val message = checkNotNull(warning.findViewById<TextView>(android.R.id.message)).text.toString()
+            assertTrue(message.contains("全端末"))
+            assertTrue(message.contains("受け取るまで"))
+            assertTrue(message.contains("個人辞書と従来の変換候補の使用履歴は残ります"))
+            warning.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(revision, repository.dictionaryRevision())
         } finally { controller.destroy() }
     }
 

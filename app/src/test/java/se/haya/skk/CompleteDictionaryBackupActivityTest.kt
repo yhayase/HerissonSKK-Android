@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Looper
+import android.os.Handler
 import android.view.View
 import android.widget.TextView
 import com.google.android.material.appbar.MaterialToolbar
@@ -42,7 +43,11 @@ class CompleteDictionaryBackupActivityTest {
         database = "backup-ui-${System.nanoTime()}.db"
         repository = SQLiteDictionaryRepository(context, database)
         val direct = Executor { it.run() }
-        manager = DictionaryManager(repository, direct, direct, deferReads = false)
+        val main = Executor { task ->
+            if (Looper.myLooper() == Looper.getMainLooper()) task.run()
+            else Handler(Looper.getMainLooper()).post(task)
+        }
+        manager = DictionaryManager(repository, direct, main, deferReads = false)
         manager.loadAsync()
         CompleteDictionaryBackupActivity.managerFactoryForTest = { manager }
     }
@@ -51,6 +56,7 @@ class CompleteDictionaryBackupActivityTest {
         controller?.destroy()
         CompleteDictionaryBackupActivity.managerFactoryForTest = null
         manager.close()
+        context.getSharedPreferences("sync_scheduler", Activity.MODE_PRIVATE).edit().clear().apply()
         context.deleteDatabase(database)
     }
 
@@ -147,6 +153,47 @@ class CompleteDictionaryBackupActivityTest {
         assertTrue(status(activity).contains("復元し、入力へ反映"))
         ReflectionHelpers.callInstanceMethod<Unit>(activity, "applyRestore")
         assertEquals(revision + 1, repository.dictionaryRevision())
+    }
+
+    @Test fun `復元プレビュー後に同期が有効になった場合は全端末の置換を再確認し取消できる`() {
+        val activity = start()
+        val prepared = prepare()
+        val revision = repository.dictionaryRevision()
+        showPreview(activity, prepared)
+        context.getSharedPreferences("sync_scheduler", Activity.MODE_PRIVATE).edit()
+            .putString("generation", "test").apply()
+        val initial = org.robolectric.shadows.ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+        initial.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        val warning = org.robolectric.shadows.ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+        val message = checkNotNull(warning.findViewById<TextView>(android.R.id.message)).text.toString()
+        assertTrue(message.contains("全端末"))
+        assertTrue(message.contains("使用履歴と予測履歴"))
+        assertTrue(message.contains("非表示指定の復元はこの端末だけ"))
+        assertEquals(revision, repository.dictionaryRevision())
+        warning.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(revision, repository.dictionaryRevision())
+        assertTrue(status(activity).contains("取り消しました"))
+        assertTrue(action(activity, CompleteDictionaryBackupFragment.KEY_RESTORE).isEnabled)
+    }
+
+    @Test fun `同期中の復元を検証ゲートが拒否すると接続の確認を案内する`() {
+        val activity = start()
+        val prepared = prepare()
+        val revision = repository.dictionaryRevision()
+        context.getSharedPreferences("sync_scheduler", Activity.MODE_PRIVATE).edit()
+            .putString("generation", "test").apply()
+        manager.beforeReplace = { false }
+        showPreview(activity, prepared)
+        val warning = org.robolectric.shadows.ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+        warning.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        manager.withSync { }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(revision, repository.dictionaryRevision())
+        assertTrue(status(activity).contains("Google Drive"))
+        assertTrue(action(activity, CompleteDictionaryBackupFragment.KEY_RESTORE).isEnabled)
     }
 
     private fun start(): CompleteDictionaryBackupActivity {

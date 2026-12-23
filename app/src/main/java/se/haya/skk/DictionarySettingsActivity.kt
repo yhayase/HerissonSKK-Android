@@ -26,11 +26,13 @@ import se.haya.skk.dictionary.DictionaryManagerSubscription
 import se.haya.skk.dictionary.DictionaryManagerWriteResult
 import se.haya.skk.dictionary.DictionaryRuntime
 import se.haya.skk.dictionary.DictionarySettingsDraft
+import se.haya.skk.dictionary.DictionarySettingsEdit
 import se.haya.skk.dictionary.DictionarySourceInfo
 import se.haya.skk.dictionary.DictionarySourceKind
 import se.haya.skk.dictionary.CandidateSuppressionInfo
 import se.haya.skk.dictionary.CandidateSuppressionSnapshot
 import se.haya.skk.dictionary.PersonalDictionaryExport
+import se.haya.skk.sync.SyncScheduler
 import se.haya.skk.dictionary.network.NetworkDictionaryCancellation
 import se.haya.skk.dictionary.network.NetworkDictionaryCatalog
 import se.haya.skk.dictionary.network.NetworkDictionaryCatalogEntry
@@ -144,6 +146,22 @@ class DictionarySettingsActivity : SettingsPageActivity() {
         if (busy) return
         val current = draft ?: run { finish(); return }
         if (!current.hasChanges) { finish(); return }
+        if (!manager.isSettingsDraftApplying(current.id) &&
+            current.snapshot().any { it is DictionarySettingsEdit.ReplacePersonal } &&
+            SyncScheduler.status(this).enabled
+        ) {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("同期する個人辞書を全置換しますか？")
+                .setMessage("同期する全端末の個人辞書と候補順が置き換わります。従来の候補使用履歴と予測履歴は保持されます。オフラインの端末で未同期の変更がある場合、明示的に新規登録した候補だけが引き継がれます。既存の候補を残したい場合はマージを選んでください。全置換には Google Drive への接続が必要です。")
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton("全置換する") { _, _ -> submitDraft(current) }
+                .show()
+            return
+        }
+        submitDraft(current)
+    }
+
+    private fun submitDraft(current: DictionarySettingsDraft) {
         setBusy(true)
         setStatus(R.string.dictionary_applying)
         manager.applySettingsDraft(current.id, ::onDraftApplied)
@@ -175,7 +193,15 @@ class DictionarySettingsActivity : SettingsPageActivity() {
                     .setPositiveButton("閉じる") { _, _ -> finish() }
                     .show()
             }
-            DictionaryManagerWriteResult.Failed -> Unit
+            DictionaryManagerWriteResult.Failed -> {
+                if (draft?.snapshot()?.any { it is DictionarySettingsEdit.ReplacePersonal } == true &&
+                    SyncScheduler.status(this).enabled
+                ) {
+                    importFailureMessage = getString(R.string.dictionary_apply_failed) +
+                        " 全置換には Google Drive への接続が必要です。同期の設定と接続状態を確認してください。"
+                    setStatusText(importFailureMessage)
+                }
+            }
         }
     }
 
@@ -508,11 +534,18 @@ class DictionarySettingsActivity : SettingsPageActivity() {
 
     internal fun confirmClearPredictionHistory() {
         if (busy) return
+        val syncEnabled = SyncScheduler.status(this).enabled
         MaterialAlertDialogBuilder(this)
             .setTitle("予測履歴を消去しますか？")
-            .setMessage("すぐに消去され、元に戻せません。個人辞書と従来の変換候補の使用履歴は残ります。")
+            .setMessage(if (syncEnabled)
+                "同期する全端末の予測履歴が消去され、元に戻せません。他の端末が消去の指示を受け取るまでに記録した予測履歴も消去されます。個人辞書と従来の変換候補の使用履歴は残ります。"
+            else "すぐに消去され、元に戻せません。個人辞書と従来の変換候補の使用履歴は残ります。")
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton("消去する") { _, _ ->
+                if (!syncEnabled && SyncScheduler.status(this).enabled) {
+                    confirmClearPredictionHistory()
+                    return@setPositiveButton
+                }
                 setBusy(true)
                 manager.clearPredictionHistory { result ->
                     if (!active) return@clearPredictionHistory

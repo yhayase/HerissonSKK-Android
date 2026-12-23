@@ -13,6 +13,7 @@ import se.haya.skk.dictionary.CompleteBackupResult
 import se.haya.skk.dictionary.DictionaryManager
 import se.haya.skk.dictionary.DictionaryRuntime
 import se.haya.skk.dictionary.PreparedDictionaryRestore
+import se.haya.skk.sync.SyncScheduler
 
 /** 辞書全体の保存と、全件検証後の明示的な置換だけを扱います。 */
 class CompleteDictionaryBackupActivity : SettingsPageActivity() {
@@ -148,12 +149,19 @@ class CompleteDictionaryBackupActivity : SettingsPageActivity() {
         if (!active) { value.close(); return }
         prepared = value
         val summary = value.summary
+        val syncEnabled = SyncScheduler.status(this).enabled
+        val syncWarning = if (syncEnabled)
+            "\n\n同期する全端末の個人辞書、候補順、使用履歴と予測履歴が置き換わります。追加のシステム辞書とその設定、非表示指定の復元はこの端末だけに反映されます。復元には Google Drive への接続が必要です。"
+        else ""
         preview = MaterialAlertDialogBuilder(this)
             .setTitle("現在の辞書全体を置き換えます")
-            .setMessage("辞書 ${summary.sourceCount} 件、候補 ${summary.candidateCount} 件、非表示指定 ${summary.suppressionCount} 件、使用履歴 ${summary.usageCount} 件、予測履歴 ${summary.historyCount} 件を復元します。現在の辞書、非表示指定、履歴は置き換わります。入力中の候補・登録・削除確認は終了します。")
+            .setMessage("辞書 ${summary.sourceCount} 件、候補 ${summary.candidateCount} 件、非表示指定 ${summary.suppressionCount} 件、使用履歴 ${summary.usageCount} 件、予測履歴 ${summary.historyCount} 件を復元します。現在の辞書、非表示指定、履歴は置き換わります。入力中の候補・登録・削除確認は終了します。" + syncWarning)
             .setNegativeButton(android.R.string.cancel) { _, _ -> cancelPreview() }
             .setOnCancelListener { cancelPreview() }
-            .setPositiveButton("辞書全体を置き換える") { _, _ -> applyRestore() }
+            .setPositiveButton("辞書全体を置き換える") { _, _ ->
+                if (!syncEnabled && SyncScheduler.status(this).enabled) showPreview(value)
+                else applyRestore()
+            }
             .show()
     }
 
@@ -170,13 +178,16 @@ class CompleteDictionaryBackupActivity : SettingsPageActivity() {
         prepared = null
         preview = null
         showStatus("辞書全体を復元しています。")
+        val syncEnabled = SyncScheduler.status(this).enabled
         manager.restoreComplete(value) { result ->
             if (active) {
                 setBusy(false)
                 showStatus(when (result) {
                     is CompleteBackupResult.Applied -> "辞書全体を復元し、入力へ反映しました。"
                     is CompleteBackupResult.SavedButNotApplied -> "復元は保存済みですが、入力への反映に失敗しました。「保存済みの辞書を入力へ再反映」を選択してください。復元の再適用は不要です。"
-                    is CompleteBackupResult.Failed -> failureMessage(result.reason) + " 復元元を選択し直してください。"
+                    is CompleteBackupResult.Failed -> failureMessage(result.reason) +
+                        (if (syncEnabled) " 復元には Google Drive への接続が必要です。同期の設定と接続状態を確認してください。" else "") +
+                        " 復元元を選択し直してください。"
                 })
             }
         }
