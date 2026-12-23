@@ -73,10 +73,20 @@ class SyncReplica internal constructor(
                         word.value.copy(entryOrder = order.toLong(), ordinal = index, section = section)
                     }
             }
+        // 同じ確定で記録した単語と各文脈は、同期後も同じ順位に保ちます。
+        var rank = 0L
+        val history = counts.mapIndexed { index, count ->
+            val previous = counts.getOrNull(index - 1)
+            if (previous == null || previous.stamp != count.stamp ||
+                previous.value.lastUsedSequence != count.value.lastUsedSequence) {
+                rank++
+            }
+            count.value.copy(count = count.total(), lastUsedSequence = rank)
+        }
         SyncData(
             candidates,
             uses.mapIndexed { i, use -> use.value.copy(lastUsedSequence = i + 1L) },
-            counts.mapIndexed { i, count -> count.value.copy(count = count.total(), lastUsedSequence = i + 1L) },
+            history,
             preferences.mapNotNull { (key, setting) -> setting.value?.let { key to it } }.toMap(),
         )
     }

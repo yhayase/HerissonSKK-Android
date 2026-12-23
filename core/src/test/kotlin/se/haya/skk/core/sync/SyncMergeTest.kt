@@ -18,6 +18,24 @@ class SyncMergeTest {
     private fun history(n: Int) = listOf(PredictionHistoryEntry("かな", "仮名", count = n, lastUsedSequence = 1))
     private fun SyncReplica.increment(n: Int) = data.copy(history = history(data.history.single().count + n))
 
+    @Test fun predictionContextsShareCommitRankAcrossRoundTripAndRetry() {
+        val word = PredictionHistoryEntry("かな", "仮名", lastUsedSequence = 12)
+        val later = PredictionHistoryEntry("あと", "後", lastUsedSequence = 18)
+        val local = SyncData(history = listOf(later, word.copy(previousWord = "前"), word.copy(suffix = "前"), word))
+        val base = merge("A", null, SyncData(), emptyList())
+        val uploaded = merge("A", base, local, emptyList())
+        val decoded = SyncCodec.decode(SyncCodec.encode(uploaded))
+        val retry = merge("A", base, local, listOf(decoded))
+        for (replica in listOf(uploaded, decoded, retry)) {
+            assertEquals(listOf(1L, 1L, 1L, 2L), replica.data.history.map { it.lastUsedSequence })
+            assertEquals("後", replica.data.history.last().surface)
+        }
+        val other = merge("B", null, SyncData(history = listOf(
+            PredictionHistoryEntry("べつ", "別", lastUsedSequence = 18)
+        )), listOf(retry))
+        assertEquals(listOf(1L, 1L, 1L, 2L, 3L), other.data.history.map { it.lastUsedSequence })
+    }
+
     @Test fun noChangesKeepIdenticalSnapshot() {
         val same = merge("A", first, initial, listOf(first))
         assertArrayEquals(SyncCodec.encode(first), SyncCodec.encode(same))
