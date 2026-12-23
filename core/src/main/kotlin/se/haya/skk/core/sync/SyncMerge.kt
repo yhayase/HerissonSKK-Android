@@ -125,6 +125,7 @@ object SyncMerge {
         val words = mutableMapOf<Candidate, Word>()
         val uses = mutableMapOf<Usage, Use>()
         val counts = mutableMapOf<PredictionHistoryEntry, Count>()
+        val uploadedHistory = hashSetOf<PredictionHistoryEntry>()
         val settings = sortedMapOf<String, Setting>()
         for (peer in peers) {
             if (peer.dictionaryEpoch == dictionary) for (word in peer.words) {
@@ -147,6 +148,9 @@ object SyncMerge {
                 val origin = count.value.origin()
                 if (peer.resets[origin]?.stamp != resets[origin]?.stamp) continue
                 val key = count.value.key()
+                if (previous != null && count.stamp.device == id && count.stamp.clock > previous.clock) {
+                    uploadedHistory.add(key)
+                }
                 counts[key] = combine(count, counts[key])
             }
             for ((key, setting) in peer.preferences) {
@@ -168,7 +172,7 @@ object SyncMerge {
                 }
             }
             if (history == now || previous == null || previous.historyEpoch == history) {
-                updateCounts(counts, previous, local, now, history == now, resets, changes.insertedHistory)
+                updateCounts(counts, previous, local, now, history == now, resets, changes.insertedHistory, uploadedHistory)
             }
             val prior = old?.settings.orEmpty()
             for (key in local.settings.keys) {
@@ -263,7 +267,7 @@ object SyncMerge {
     private fun updateCounts(
         counts: MutableMap<PredictionHistoryEntry, Count>, previous: SyncReplica?, local: SyncData,
         now: Stamp, reset: Boolean, resets: Map<Candidate, Reset>,
-        insertedHistory: Set<PredictionHistoryEntry>,
+        insertedHistory: Set<PredictionHistoryEntry>, uploadedHistory: Set<PredictionHistoryEntry>,
     ) {
         val baseline = previous?.counts.orEmpty().associateBy { it.value.key() }
         for (entry in local.history) {
@@ -285,7 +289,10 @@ object SyncMerge {
             // 上限で削除されてから再学習した行では、現在の回数すべてが増分です。
             val delta = if (entry in insertedHistory) entry.count else entry.count - (old?.total() ?: 0)
             if (delta <= 0) continue
-            val own = ((old?.increments?.get(now.device) ?: 0).toLong() + delta)
+            // 前回の同期で上限から外れた行は、他端末に残る自端末分から加算を再開します。
+            // 前回より新しい自端末の送信結果には、再試行中の増分が既に含まれます。
+            val prior = if (old == null && key !in uploadedHistory) counts[key] else old
+            val own = ((prior?.increments?.get(now.device) ?: 0).toLong() + delta)
                 .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             counts[key] = combine(Count(entry.copy(count = 0), now, mapOf(now.device to own)), counts[key])
         }

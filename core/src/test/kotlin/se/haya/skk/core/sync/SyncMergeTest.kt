@@ -30,6 +30,29 @@ class SyncMergeTest {
         }
     }
 
+    @Test fun relearningAfterSyncedEvictionContinuesOwnCounterRetainedByPeer() {
+        val joined = merge("A", null, SyncData(), emptyList())
+        val learned = merge("A", joined, SyncData(history = history(2)), emptyList())
+        val peer = merge("B", null, SyncData(), listOf(learned))
+        val newer = List(PredictionHistoryEntry.MAX_ENTRIES) { index ->
+            PredictionHistoryEntry("かな", "語$index", lastUsedSequence = index + 2L)
+        }
+        val trimmed = merge("A", learned, SyncData(history = newer), listOf(peer))
+        assertFalse(trimmed.data.history.any { it.surface == "仮名" })
+        val entry = history(1).single().copy(lastUsedSequence = newer.size + 1L)
+        val local = SyncData(history = trimmed.data.history.drop(1) + entry)
+        val changes = SyncChanges(insertedHistory = setOf(entry))
+        val updated = merge("B", peer, peer.increment(3), emptyList())
+        for ((survivor, expected) in listOf(peer to 3, updated to 6)) {
+            val uploaded = merge("A", trimmed, local, listOf(survivor), changes)
+            assertEquals(expected, uploaded.data.history.last().count)
+            val retry = merge("A", trimmed, local, listOf(uploaded, survivor), changes)
+            assertEquals(uploaded.data.history, retry.data.history)
+            val repeated = merge("A", uploaded, uploaded.data, listOf(survivor))
+            assertEquals(uploaded.data.history, repeated.data.history)
+        }
+    }
+
     @Test fun predictionContextsShareCommitRankAcrossRoundTripAndRetry() {
         val word = PredictionHistoryEntry("かな", "仮名", lastUsedSequence = 12)
         val later = PredictionHistoryEntry("あと", "後", lastUsedSequence = 18)
@@ -41,6 +64,7 @@ class SyncMergeTest {
         for (replica in listOf(uploaded, decoded, retry)) {
             assertEquals(listOf(1L, 1L, 1L, 2L), replica.data.history.map { it.lastUsedSequence })
             assertEquals("後", replica.data.history.last().surface)
+            assertTrue(replica.data.history.all { it.count == 1 })
         }
         val other = merge("B", null, SyncData(history = listOf(
             PredictionHistoryEntry("べつ", "別", lastUsedSequence = 18)
