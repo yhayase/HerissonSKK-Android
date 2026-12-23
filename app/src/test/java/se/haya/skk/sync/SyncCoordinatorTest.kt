@@ -45,6 +45,7 @@ class SyncCoordinatorTest {
         var settingsGeneration = 0L
         var settingsRace: (() -> Unit)? = null
         var race: (() -> Unit)? = null
+        var resetPredictionHistory = false
         var authorized = true
         fun edit(data: SyncData, changes: SyncChanges = SyncChanges()) {
             snapshot = LocalSyncSnapshot(data, changes, snapshot.revision + 1,
@@ -61,13 +62,14 @@ class SyncCoordinatorTest {
             confirmedRemote: String? = if (takeShared) remoteDigest(session.readAll()) else null,
         ): Boolean = SyncCoordinator(
             snapshot = { snapshot },
-            apply = { original, merged, bound, baseline, expectedGeneration ->
+            apply = { original, merged, bound, baseline, expectedGeneration, reset ->
                 settingsRace?.invoke()
                 settingsRace = null
                 race?.invoke()
                 race = null
                 if (original.revision != snapshot.revision ||
                     (expectedGeneration != null && expectedGeneration != settingsGeneration)) false else {
+                    resetPredictionHistory = reset
                     snapshot = LocalSyncSnapshot(merged.copy(settings = emptyMap()),
                         SyncChanges(), snapshot.revision + 1, bound, baseline)
                     true
@@ -85,6 +87,24 @@ class SyncCoordinatorTest {
 
     private fun word(text: String) = Candidate("personal", text, 0, text, null, null)
     private fun history(count: Int) = PredictionHistoryEntry("よみ", "語", null, count, 1, false)
+
+    @Test fun onlySharedReplacementAndIncomingHistoryEpochCancelQueuedLearning() {
+        val a = Device("a", SyncData())
+        val b = Device("b", SyncData())
+        a.sync(session())
+        b.sync(session(), takeShared = true)
+        assertTrue(b.resetPredictionHistory)
+        for (change in listOf(SyncChanges(replaceDictionary = true), SyncChanges(clearHistory = true),
+                SyncChanges(restore = true))) {
+            a.edit(SyncData(), change)
+            a.sync(session())
+            assertFalse(a.resetPredictionHistory)
+            b.sync(session())
+            assertEquals(change.clearHistory || change.restore, b.resetPredictionHistory)
+            b.sync(session())
+            assertFalse(b.resetPredictionHistory)
+        }
+    }
 
     @Test fun knownTotalOverflowStopsBeforeLocalApply() {
         Device("a", SyncData(candidates = listOf(word("共有")))).sync(session())

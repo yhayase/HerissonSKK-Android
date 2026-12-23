@@ -105,16 +105,15 @@ class DictionaryManager(
 
     internal fun applySyncSnapshot(
         original: LocalSyncSnapshot, data: SyncData, accountBinding: String, baseline: ByteArray,
-    ): Boolean = applySyncSnapshot(original, data, accountBinding, baseline) { it() }
-
-    internal fun applySyncSnapshot(
-        original: LocalSyncSnapshot, data: SyncData, accountBinding: String, baseline: ByteArray,
-        guard: (() -> Boolean) -> Boolean,
+        resetPredictionHistory: Boolean = false,
+        guard: (() -> Boolean) -> Boolean = { it() },
     ): Boolean {
         // 差分はワーカーで計算し、先に受け付けた履歴保存の後で版の確認から公開までを実行します。
         return repository.applySyncSnapshot(original.revision, data, accountBinding, baseline, original.data) { commit ->
             val task = FutureTask {
                 if (!guard(commit)) return@FutureTask false
+                // 確定待ちの間に受け付けた予測履歴だけを取り消し、明示登録や使用履歴は残します。
+                if (resetPredictionHistory) predictionStatsPolicy.invalidatePermits()
                 val loaded = runCatching { buildPublished() }
                 if (loaded.isFailure) publishRefreshFailure()
                 publish(loaded.getOrThrow())

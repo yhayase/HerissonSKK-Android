@@ -91,6 +91,49 @@ class DictionarySyncGateTest {
         assertEquals("かな", paused.syncSnapshot().data.history.single().surface)
     }
 
+    @Test fun `同期確定の後ろに並んだ予測履歴だけを消去し登録と確定後の学習は残す`() {
+        val queue = LinkedBlockingQueue<Runnable>()
+        fun next() = checkNotNull(queue.poll(5, SECONDS))
+        val paused = DictionaryManager(repository, Executor { queue.add(it) }, Executor { it.run() }, deferReads = false)
+        paused.loadAsync()
+        next().run()
+        val input = paused.captureInputWriteContext()
+        val original = paused.syncSnapshot()
+        fun apply() = worker.submit<Boolean> {
+            paused.withSync {
+                paused.applySyncSnapshot(original, SyncData(), "a", byteArrayOf(1), resetPredictionHistory = true)
+            }
+        }
+        val results = mutableListOf<PersonalWriteResult>()
+        fun learn(surface: String) {
+            paused.recordPredictionHistory("かな", surface, null, false, true, input) { results.add(it) }
+        }
+        val sync = apply()
+        val commit = next()
+        learn("仮名")
+        paused.savePersonalCandidate("こ", SkkDictionaryCandidate("子"), true, input,
+            explicitlyRegistered = true) { results.add(it) }
+        commit.run()
+        assertTrue(sync.get(5, SECONDS))
+        next().run()
+        next().run()
+        assertEquals(listOf(PersonalWriteResult.Failed(PersonalWriteFailure.POLICY_REJECTED),
+            PersonalWriteResult.Applied), results)
+        val current = paused.syncSnapshot()
+        assertTrue(current.data.history.isEmpty())
+        assertEquals("子", current.changes.registered.single().text)
+
+        // 古い版の適用に失敗しても、新たに受け付けた履歴を取り消しません。
+        val stale = apply()
+        val rejected = next()
+        learn("かな")
+        rejected.run()
+        assertFalse(stale.get(5, SECONDS))
+        next().run()
+        assertEquals(PersonalWriteResult.Applied, results.last())
+        assertEquals("かな", paused.syncSnapshot().data.history.single().surface)
+    }
+
     @Test fun `オフラインでも予測履歴の消去には通信確認を要求しない`() {
         manager.loadAsync()
         manager.beforeReplace = { throw se.haya.skk.sync.NetworkWaitException(se.haya.skk.sync.NetworkWait.OFFLINE) }

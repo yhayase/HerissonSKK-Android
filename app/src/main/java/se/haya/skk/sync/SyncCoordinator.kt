@@ -45,7 +45,7 @@ internal fun syncError(error: Exception): SyncError = when (error) {
 
 internal class SyncCoordinator(
     private val snapshot: () -> LocalSyncSnapshot,
-    private val apply: (LocalSyncSnapshot, SyncData, String, ByteArray, Long?) -> Boolean,
+    private val apply: (LocalSyncSnapshot, SyncData, String, ByteArray, Long?, Boolean) -> Boolean,
     private val settingsGeneration: () -> Long,
     private val readSettings: () -> Map<String, String>,
     private val applySettings: (Map<String, String>, Map<String, String>) -> Unit,
@@ -108,7 +108,10 @@ internal class SyncCoordinator(
         if (replacing && readSettings() != settings) throw SyncConflictException()
         // 先に同期結果を SQLite へ確定します。通信中に入力があった場合は再計算し、
         // 送信直後の終了でも同じ増分や削除世代を再生成しないようにします。
-        if (!apply(original, replica.data, binding, baseline, expectedGeneration)) {
+        // 自端末で消去・復元済みなら、その後に受け付けた学習は新しい世代に属します。
+        val resetPredictionHistory = replacing || (prior != null && !changes.clearHistory && !changes.restore &&
+            SyncMerge.hasNewHistoryEpoch(prior.replica, remote))
+        if (!apply(original, replica.data, binding, baseline, expectedGeneration, resetPredictionHistory)) {
             if (replacing) throw SyncConflictException()
             return false
         }

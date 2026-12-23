@@ -102,6 +102,8 @@ object SyncMerge {
     fun hasNewDictionaryEpoch(previous: SyncReplica, remote: List<SyncReplica>): Boolean =
         remote.any { it.dictionaryEpoch > previous.dictionaryEpoch }
 
+    fun hasNewHistoryEpoch(previous: SyncReplica, remote: List<SyncReplica>): Boolean =
+        remote.any { it.historyEpoch > previous.historyEpoch }
 
     fun merge(
         id: String,

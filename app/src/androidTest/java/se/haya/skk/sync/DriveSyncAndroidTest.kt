@@ -87,8 +87,8 @@ class DriveSyncAndroidTest {
             val settings = emptyMap<String, String>()
             SyncCoordinator(
                 snapshot = manager::syncSnapshot,
-                apply = { original, merged, binding, baseline, _ ->
-                    manager.applySyncSnapshot(original, merged, binding, baseline)
+                apply = { original, merged, binding, baseline, _, resetPredictionHistory ->
+                    manager.applySyncSnapshot(original, merged, binding, baseline, resetPredictionHistory)
                 },
                 settingsGeneration = { 0L },
                 readSettings = { settings },
