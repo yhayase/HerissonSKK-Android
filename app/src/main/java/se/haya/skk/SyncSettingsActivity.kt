@@ -21,6 +21,7 @@ import se.haya.skk.core.sync.SyncMerge
 import se.haya.skk.dictionary.DictionaryRuntime
 import se.haya.skk.settings.SyncSettings
 import se.haya.skk.sync.SyncConfirmation
+import se.haya.skk.sync.SyncConflictException
 import se.haya.skk.sync.SyncError
 import se.haya.skk.sync.SyncScheduler
 import se.haya.skk.sync.SyncStatus
@@ -264,8 +265,10 @@ class SyncSettingsActivity : SettingsPageActivity() {
             }
             val dialog = MaterialAlertDialogBuilder(this).setTitle("同期内容を確認")
                 .setMessage(summary)
-                .setPositiveButton(when { linked -> "同期を再開"; shared == null -> "同期を開始"; else -> "統合して開始" }) { _, _ ->
-                    connect(selected, generated, entered, false, confirmation)
+                .setPositiveButton(when { linked -> "再開時の影響を確認"; shared == null -> "同期を開始"; else -> "統合して開始" }) { _, _ ->
+                    if (linked) confirmResume(selected) {
+                        connect(selected, generated, entered, false, confirmation.copy(resumeConfirmed = true))
+                    } else connect(selected, generated, entered, false, confirmation)
                 }.setNegativeButton("キャンセル") { _, _ -> reset() }
                 .setOnCancelListener { reset() }
             if (shared != null && !linked) dialog.setNeutralButton("共有データで置換") { _, _ ->
@@ -277,6 +280,26 @@ class SyncSettingsActivity : SettingsPageActivity() {
             }
             dialog.show()
         }
+    }
+
+    // 端末内で確定後に送信だけ失敗した場合、操作記録が消えていても未送信の置換が残ります。
+    internal fun confirmResume(selected: String, resume: () -> Unit) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("全端末への変更を確認して再開しますか？")
+            .setMessage(
+                "Google アカウント　$selected\n\n" +
+                    "停止前に送信待ちだった操作や停止中の操作は、再開すると同期する全端末に反映されます。端末に保存した後で送信に失敗した操作も対象です。\n\n" +
+                    "・個人辞書の全置換は個人辞書と候補順を置き換えます。\n" +
+                    "・完全辞書バックアップの復元は個人辞書と候補順に加え、候補使用履歴と予測履歴も置き換えます。\n" +
+                    "・予測履歴の消去は、他の端末が消去を受信するまでに学習した内容も消去します。\n\n" +
+                    "これらの操作後に他の端末で加えた変更も失われることがあります。" +
+                    "既存の候補を残すには、個人辞書の取り込み時にマージを選んでください。" +
+                    "未送信の操作を反映したくない場合はキャンセルしてください。"
+            )
+            .setPositiveButton("全端末に反映して再開") { _, _ -> resume() }
+            .setNegativeButton("キャンセル") { _, _ -> reset() }
+            .setOnCancelListener { reset() }
+            .show()
     }
 
     private fun connect(selected: String, generated: String?, entered: String, replace: Boolean,
@@ -308,6 +331,7 @@ class SyncSettingsActivity : SettingsPageActivity() {
                 result.fold(next) { error ->
                     reset()
                     val message = when (error) {
+                        is SyncConflictException -> "確認後にデータが更新されました。同期を有効にする前に、もう一度内容を確認してください。"
                         is DriveAuthException -> errorText(SyncError.AUTH)
                         is DriveKeyException -> errorText(SyncError.KEY)
                         is DriveDataException, is IllegalArgumentException -> errorText(SyncError.DATA)

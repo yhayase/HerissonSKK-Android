@@ -26,6 +26,21 @@ class SyncSetupTest {
         return first
     }
 
+    @Test fun linkedResumeRequiresExplicitConsentForCurrentLocalAndRemoteState() {
+        val attempt = checkNotNull(setup.begin("A", ::enabled))
+        val digest = remoteDigest(listOf(byteArrayOf(1)))
+        val preview = SyncConfirmation(7, "settings", digest, attempt)
+        assertThrows(SyncConflictException::class.java) { preview.validateResume(true, 7, digest) }
+        val accepted = preview.copy(resumeConfirmed = true)
+        accepted.validateResume(true, 7, digest)
+        assertThrows(SyncConflictException::class.java) { accepted.validateResume(true, 8, digest) }
+        assertThrows(SyncConflictException::class.java) {
+            accepted.validateResume(true, 7, remoteDigest(listOf(byteArrayOf(2))))
+        }
+        assertThrows(SyncConflictException::class.java) { accepted.validateResume(false, 7, digest) }
+        preview.validateResume(false, 8, digest)
+    }
+
     @Test fun delayedSetupCannotReplaceEnabledAccount() {
         val first = delayedAttempt()
         assertThrows(DriveAuthException::class.java) { commit(first, "A") }

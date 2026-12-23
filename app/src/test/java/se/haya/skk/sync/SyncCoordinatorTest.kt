@@ -49,6 +49,9 @@ class SyncCoordinatorTest {
             snapshot = LocalSyncSnapshot(data, changes, snapshot.revision + 1,
                 snapshot.accountBinding, snapshot.baseline)
         }
+        fun confirmedResume(session: DriveSession): Boolean =
+            sync(session, confirmedRevision = snapshot.revision, confirmedRemote = remoteDigest(session.readAll()))
+
         fun sync(
             session: DriveSession,
             binding: String = "account",
@@ -111,6 +114,111 @@ class SyncCoordinatorTest {
         assertEquals(setOf("a", "b", "c"), b.snapshot.data.candidates.map { it.text }.toSet())
     }
 
+
+
+    @Test fun sameBindingResumePropagatesOfflineReplacementAfterPeerAddition() {
+        val a = Device("a", SyncData(candidates = listOf(word("original"))))
+        val b = Device("b", SyncData())
+        a.sync(session())
+        b.sync(session())
+        a.sync(session())
+        a.authorized = false
+        val writes = drive.writes
+        a.edit(SyncData(candidates = listOf(word("replacement"))), SyncChanges(replaceDictionary = true))
+        assertEquals(writes, drive.writes)
+        b.edit(b.snapshot.data.copy(candidates = b.snapshot.data.candidates + word("peer")),
+            SyncChanges(registered = listOf(word("peer"))))
+        b.sync(session())
+        assertEquals(setOf("original", "peer"), b.snapshot.data.candidates.map { it.text }.toSet())
+
+        a.authorized = true
+        assertTrue(a.confirmedResume(session()))
+        assertTrue(b.sync(session()))
+        assertEquals(listOf("replacement"), a.snapshot.data.candidates.map { it.text })
+        assertEquals(listOf("replacement"), b.snapshot.data.candidates.map { it.text })
+    }
+
+    @Test fun sameBindingResumePropagatesOfflineClearAfterPeerLearning() {
+        val a = Device("a", SyncData(candidates = listOf(word("original")), history = listOf(history(1))))
+        val b = Device("b", SyncData())
+        a.sync(session())
+        b.sync(session())
+        a.sync(session())
+        a.authorized = false
+        val writes = drive.writes
+        a.edit(a.snapshot.data.copy(history = emptyList()), SyncChanges(clearHistory = true))
+        assertEquals(writes, drive.writes)
+        b.edit(b.snapshot.data.copy(candidates = b.snapshot.data.candidates + word("peer"),
+            history = listOf(history(2))), SyncChanges(registered = listOf(word("peer"))))
+        b.sync(session())
+        assertEquals(2, b.snapshot.data.history.single().count)
+
+        a.authorized = true
+        assertTrue(a.confirmedResume(session()))
+        assertTrue(b.sync(session()))
+        assertTrue(a.snapshot.data.history.isEmpty())
+        assertTrue(b.snapshot.data.history.isEmpty())
+        assertEquals(setOf("original", "peer"), b.snapshot.data.candidates.map { it.text }.toSet())
+    }
+
+    @Test fun sameBindingResumePropagatesOfflineRestoreAfterPeerAddition() {
+        val a = Device("a", SyncData(candidates = listOf(word("original")), history = listOf(history(2))))
+        val b = Device("b", SyncData())
+        a.sync(session())
+        b.sync(session())
+        a.sync(session())
+        a.authorized = false
+        val writes = drive.writes
+        a.edit(SyncData(candidates = listOf(word("restored")), history = listOf(history(1))),
+            SyncChanges(restore = true))
+        assertEquals(writes, drive.writes)
+        b.edit(b.snapshot.data.copy(candidates = b.snapshot.data.candidates + word("peer"),
+            history = listOf(history(3))), SyncChanges(registered = listOf(word("peer"))))
+        b.sync(session())
+        assertEquals(3, b.snapshot.data.history.single().count)
+
+        a.authorized = true
+        assertTrue(a.confirmedResume(session()))
+        assertTrue(b.sync(session()))
+        assertEquals(listOf("restored"), a.snapshot.data.candidates.map { it.text })
+        assertEquals(listOf("restored"), b.snapshot.data.candidates.map { it.text })
+        assertEquals(1, a.snapshot.data.history.single().count)
+        assertEquals(1, b.snapshot.data.history.single().count)
+    }
+
+    @Test fun locallyCommittedRestoreSurvivesFailedUploadAndConfirmedResume() {
+        val a = Device("a", SyncData(candidates = listOf(word("original")), history = listOf(history(2))))
+        val b = Device("b", SyncData())
+        a.sync(session())
+        b.sync(session())
+        a.sync(session())
+        a.edit(SyncData(candidates = listOf(word("restored")), history = listOf(history(1))),
+            SyncChanges(restore = true))
+        val before = a.snapshot
+        val writes = drive.writes
+        drive.failBeforeWrite = true
+        assertThrows(IOException::class.java) { a.sync(session()) }
+        drive.failBeforeWrite = false
+        assertEquals(writes, drive.writes)
+        assertEquals(SyncChanges(), a.snapshot.changes)
+        assertEquals(before.accountBinding, a.snapshot.accountBinding)
+        assertFalse(before.baseline!!.contentEquals(a.snapshot.baseline!!))
+        assertEquals(listOf("restored"), a.snapshot.data.candidates.map { it.text })
+        a.authorized = false
+        b.edit(b.snapshot.data.copy(candidates = b.snapshot.data.candidates + word("peer"),
+            history = listOf(history(3))), SyncChanges(registered = listOf(word("peer"))))
+        b.sync(session())
+        assertEquals(setOf("original", "peer"), b.snapshot.data.candidates.map { it.text }.toSet())
+        assertEquals(3, b.snapshot.data.history.single().count)
+
+        a.authorized = true
+        assertTrue(a.confirmedResume(session()))
+        assertTrue(b.sync(session()))
+        assertEquals(listOf("restored"), a.snapshot.data.candidates.map { it.text })
+        assertEquals(listOf("restored"), b.snapshot.data.candidates.map { it.text })
+        assertEquals(1, a.snapshot.data.history.single().count)
+        assertEquals(1, b.snapshot.data.history.single().count)
+    }
 
     @Test fun firstMergePropagatesReplacementPerformedAfterConfirmation() {
         val a = Device("a", SyncData(candidates = listOf(word("shared"))))

@@ -38,7 +38,14 @@ data class SyncConfirmation internal constructor(
     val settingsDigest: String,
     val remoteDigest: String,
     internal val attempt: SyncSetup.Attempt,
-)
+    internal val resumeConfirmed: Boolean = false,
+) {
+    internal fun validateResume(linked: Boolean, currentRevision: Long, currentRemote: String) {
+        if (linked != resumeConfirmed ||
+            linked && (revision != currentRevision || remoteDigest != currentRemote)
+        ) throw SyncConflictException()
+    }
+}
 
 /** 画面の再作成後に古い通信が完了しても、別の設定や停止を取り消せないようにします。 */
 internal class SyncSetup {
@@ -74,7 +81,9 @@ object SyncScheduler {
 
     private fun prefs(context: Context) = context.getSharedPreferences("sync_scheduler", Context.MODE_PRIVATE)
 
-    internal fun isEnabled(context: Context): Boolean = prefs(context).getString(GENERATION, null) != null
+    internal fun generation(context: Context): String? = prefs(context).getString(GENERATION, null)
+
+    internal fun isEnabled(context: Context): Boolean = generation(context) != null
 
     fun status(context: Context): SyncStatus {
         val prefs = prefs(context)
@@ -102,24 +111,30 @@ object SyncScheduler {
         confirmation: SyncConfirmation,
     ) {
         val access = DriveAccess(context)
-        // 通信中にも停止や新しい設定を開始できます。
-        access.preview(account, generated, entered)
         val binding = access.previewBinding(account, generated, entered)
-        lock.finish(confirmation.attempt, binding, { isEnabled(context) }) {
-            access.storeCredentials(account, generated, entered)
-            enable(context, binding, takeShared, confirmation)
+        val manager = DictionaryRuntime.get(context)
+        // ワーカーと同じ順に排他し、再確認と有効化の間に一括操作を割り込ませません。
+        manager.withSync {
+            // 通信中にも停止や新しい設定を開始できます。
+            val currentRemote = remoteDigest(access.preview(account, generated, entered))
+            lock.finish(confirmation.attempt, binding, { isEnabled(context) }) {
+                val snapshot = manager.syncSnapshot()
+                val linked = snapshot.accountBinding == binding
+                confirmation.validateResume(linked, snapshot.revision, currentRemote)
+                access.storeCredentials(account, generated, entered)
+                enable(context, binding, takeShared && !linked, confirmation)
+            }
         }
     }
 
     /** 参加方法の確認時点を保存し、未確定のまま入力された変更を上書きしないようにします。 */
     private fun enable(context: Context, binding: String, takeShared: Boolean, confirmation: SyncConfirmation) {
-        val snapshot = DictionaryRuntime.get(context).syncSnapshot()
         val prefs = prefs(context)
         val generation = UUID.randomUUID().toString()
         val sameBinding = prefs.getString("binding", null) == binding
         val edit = prefs.edit().putString(GENERATION, generation)
             .putString("binding", binding)
-            .putBoolean("takeShared", takeShared && snapshot.accountBinding != binding)
+            .putBoolean("takeShared", takeShared)
             .putLong("confirmedRevision", confirmation.revision)
             .putString("confirmedSettings", confirmation.settingsDigest)
             .putString("confirmedRemote", confirmation.remoteDigest)

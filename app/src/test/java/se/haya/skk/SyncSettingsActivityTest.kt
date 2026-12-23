@@ -97,6 +97,34 @@ class SyncSettingsActivityTest {
         assertEquals("user@example.invalid", saved.getString("account"))
     }
 
+    @Test fun `同期再開時の全端末への影響を確認しキャンセルできる`() {
+        val controller = Robolectric.buildActivity(SyncSettingsActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            var resumed = false
+            fun show(): List<TextView> {
+                activity.confirmResume("user@example.invalid") { resumed = true }
+                return ShadowDialog.getLatestDialog().window!!.decorView.descendants().filterIsInstance<TextView>()
+            }
+            val views = show()
+            val message = views.single { it.text.contains("user@example.invalid") }.text
+            listOf("全端末", "停止中", "送信に失敗", "個人辞書と候補順", "復元", "候補使用履歴と予測履歴",
+                "消去を受信するまで", "他の端末で加えた変更", "マージ").forEach {
+                assertTrue(it, message.contains(it))
+            }
+            views.single { it.text == "キャンセル" }.performClick()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(resumed)
+            assertFalse(SyncScheduler.status(activity).enabled)
+            assertEquals(null, SyncScheduler.status(activity).account)
+            show().single { it.text == "全端末に反映して再開" }.performClick()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(resumed)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
     private fun View.descendants(): List<View> = listOf(this) +
         if (this is ViewGroup) (0 until childCount).flatMap { getChildAt(it).descendants() } else emptyList()
 }
