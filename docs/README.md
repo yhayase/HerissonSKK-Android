@@ -22,6 +22,6 @@
 | 物理・タッチ入力と候補表示 | [入力 UI](input-ui-design.md)、[キーボード表示](keyboard-visibility.md) |
 | 登録・学習・候補削除 | [登録](registration-design.md)、[登録 UI](registration-ui-design.md)、[候補削除](candidate-deletion-design.md) |
 | 補完・数値・編集 | [補完](completion-design.md)、[数値](numeric-design.md)、[Emacs 編集](emacs-editing-design.md) |
-| 辞書形式・保存・復元 | [辞書](dictionary-design.md)、[有限キャッシュ](dictionary-storage-cache-design.md)、[完全バックアップ](complete-backup-design.md) |
+| 辞書形式・保存・復元 | [辞書](dictionary-design.md)、[有限キャッシュ](dictionary-storage-cache-design.md)、[完全バックアップ](complete-backup-design.md)、[端末間同期の認可・実機試験](drive-sync-testing.md) |
 | 辞書取得・設定 | [ネットワーク辞書](network-dictionary-design.md)、[設定 UI](settings-ui-design.md)、[カスタマイズ](customization-design.md) |
 | 入力規則・アプリ別設定 | [AZIK](azik-profile.md)、[アプリ別 Emacs](app-emacs-design.md) |
