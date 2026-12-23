@@ -232,6 +232,9 @@ class PredictionHistoryTest {
         repository.close()
         context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use {
             it.execSQL("DROP TABLE prediction_history")
+            it.execSQL("DROP TABLE sync_metadata")
+            it.execSQL("DROP TABLE sync_candidate_changes")
+            it.execSQL("DROP TABLE sync_baseline")
             it.version = 7
         }
         SQLiteDictionaryRepository(context, name).use {
@@ -245,6 +248,9 @@ class PredictionHistoryTest {
         repository.close()
         context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use {
             it.execSQL("DROP TABLE prediction_history")
+            it.execSQL("DROP TABLE sync_metadata")
+            it.execSQL("DROP TABLE sync_candidate_changes")
+            it.execSQL("DROP TABLE sync_baseline")
             it.execSQL("""
                 CREATE TABLE prediction_history (
                     reading TEXT NOT NULL, surface TEXT NOT NULL, previous_word TEXT NOT NULL,

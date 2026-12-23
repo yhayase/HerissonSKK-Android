@@ -1,0 +1,239 @@
+package se.haya.skk.dictionary
+
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import se.haya.skk.core.dictionary.SkkDictionaryCandidate
+import se.haya.skk.core.sync.SyncData
+import java.util.UUID
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [30])
+class LocalSyncRepositoryTest {
+    private val context = RuntimeEnvironment.getApplication()
+    private val name = "sync-${UUID.randomUUID()}.db"
+
+    @After fun cleanup() { context.deleteDatabase(name) }
+
+    @Test fun `明示登録と学習を区別して再起動後も同期の対象を保持する`() {
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            repository.promotePersonalCandidate("とうろく", SkkDictionaryCandidate("登録"), explicitlyRegistered = true)
+            repository.promotePersonalCandidate("がくしゅう", SkkDictionaryCandidate("学習"))
+        }
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            val snapshot = repository.syncSnapshot()
+            assertEquals(setOf("登録", "学習"), snapshot.data.candidates.map { it.text }.toSet())
+            assertEquals(listOf("登録"), snapshot.changes.registered.map { it.text })
+            assertNull(snapshot.baseline)
+        }
+    }
+
+    @Test fun `削除した語の再登録と置換の後も削除履歴を保持する`() {
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            val candidate = SkkDictionaryCandidate("仮名")
+            fun register() = repository.promotePersonalCandidate("かな", candidate, explicitlyRegistered = true)
+            fun delete() {
+                val generation = repository.listSources().single().generation
+                repository.deleteCandidate(DeleteCandidateRequest(generation, listOf(
+                    StoredCandidateOriginRef("personal", generation, CandidateOriginKind.PERSONAL, "かな", "仮名", null),
+                )), emptyMap())
+            }
+            register()
+            assertTrue(repository.acknowledgeSyncSnapshot(repository.syncSnapshot().revision, "account", byteArrayOf(1)))
+            delete()
+            register()
+            assertEquals(listOf("仮名"), repository.syncSnapshot().changes.deleted.map { it.text })
+            assertEquals(listOf("仮名"), repository.syncSnapshot().changes.registered.map { it.text })
+            delete()
+            assertTrue(repository.syncSnapshot().changes.registered.isEmpty())
+            assertEquals(listOf("仮名"), repository.syncSnapshot().changes.deleted.map { it.text })
+            register()
+            repository.replacePersonal(se.haya.skk.core.dictionary.SkkDictionaryCodec.parseText("かな /仮名/"))
+        }
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            val snapshot = repository.syncSnapshot()
+            assertEquals(listOf("仮名"), snapshot.changes.deleted.map { it.text })
+            assertTrue(snapshot.changes.registered.isEmpty())
+            assertTrue(snapshot.changes.replaceDictionary)
+        }
+    }
+
+    @Test fun `削除送信後の通常学習に続く明示登録も記録する`() {
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            val candidate = SkkDictionaryCandidate("仮名")
+            val generation = repository.promotePersonalCandidate("かな", candidate, explicitlyRegistered = true).generation
+            assertTrue(repository.acknowledgeSyncSnapshot(repository.syncSnapshot().revision, "account", byteArrayOf(1)))
+            repository.deleteCandidate(DeleteCandidateRequest(generation, listOf(
+                StoredCandidateOriginRef("personal", generation, CandidateOriginKind.PERSONAL, "かな", "仮名", null),
+            )), emptyMap())
+            assertTrue(repository.acknowledgeSyncSnapshot(repository.syncSnapshot().revision, "account", byteArrayOf(2)))
+            repository.promotePersonalCandidate("かな", candidate)
+            assertTrue(repository.syncSnapshot().changes.registered.isEmpty())
+            repository.promotePersonalCandidate("かな", candidate, explicitlyRegistered = true)
+            assertEquals(listOf("仮名"), repository.syncSnapshot().changes.registered.map { it.text })
+        }
+    }
+
+    @Test fun `置換前と置換後の削除を区別し通常学習後も保持する`() {
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            fun delete(reading: String) {
+                val generation = repository.listSources().single().generation
+                repository.deleteCandidate(DeleteCandidateRequest(generation, listOf(
+                    StoredCandidateOriginRef("personal", generation, CandidateOriginKind.PERSONAL, reading, reading, null),
+                )), emptyMap())
+            }
+            repository.promotePersonalCandidate("まえ", SkkDictionaryCandidate("まえ"))
+            assertTrue(repository.acknowledgeSyncSnapshot(repository.syncSnapshot().revision, "account", byteArrayOf(1)))
+            val confirmedRevision = repository.syncSnapshot().revision
+            delete("まえ")
+            repository.replacePersonal(se.haya.skk.core.dictionary.SkkDictionaryCodec.parseText("まえ /まえ/\nあと /あと/"))
+            val replacementRevision = repository.syncSnapshot().revision
+            delete("あと")
+            repository.promotePersonalCandidate("あと", SkkDictionaryCandidate("あと"))
+            val snapshot = repository.syncSnapshot()
+            assertEquals(setOf("まえ", "あと"), snapshot.changes.deleted.map { it.text }.toSet())
+            assertEquals(listOf("あと"), snapshot.changes.deletedAfterReplace.map { it.text })
+            assertEquals(listOf("あと"), snapshot.changesSince(confirmedRevision).deletedAfterReplace.map { it.text })
+            val afterReplacement = snapshot.changesSince(replacementRevision)
+            assertFalse(afterReplacement.replaceDictionary)
+            assertEquals(listOf("あと"), afterReplacement.deleted.map { it.text })
+            assertTrue(afterReplacement.deletedAfterReplace.isEmpty())
+        }
+    }
+
+    @Test fun `確認後の操作だけを初回同期の変更として取得する`() {
+        var enabled = false
+        SQLiteDictionaryRepository(context, name, DictionaryWriteFailpoint { }, DictionaryDatabaseConfigurator { },
+            syncEnabled = { enabled }).use { repository ->
+            fun register(reading: String) = repository.promotePersonalCandidate(reading, SkkDictionaryCandidate(reading), explicitlyRegistered = true)
+            fun delete(reading: String) {
+                val generation = repository.listSources().single().generation
+                repository.deleteCandidate(DeleteCandidateRequest(generation, listOf(
+                    StoredCandidateOriginRef("personal", generation, CandidateOriginKind.PERSONAL, reading, reading, null),
+                )), emptyMap())
+            }
+            repository.replacePersonal(se.haya.skk.core.dictionary.SkkDictionaryCodec.parseText("まえ /まえ/"))
+            repository.clearPredictionHistory()
+            register("ふるい")
+            register("けす")
+            delete("けす")
+            assertTrue(repository.syncSnapshot().changes.deleted.isEmpty())
+            val confirmed = repository.syncSnapshot().revision
+            enabled = true
+            delete("まえ")
+            repository.promotePersonalCandidate("まえ", SkkDictionaryCandidate("まえ"))
+            register("まえ")
+            val after = repository.syncSnapshot().changesSince(confirmed)
+            assertEquals(listOf("まえ"), after.deleted.map { it.text })
+            assertEquals(listOf("まえ"), after.registered.map { it.text })
+            assertFalse(after.clearHistory)
+            assertFalse(after.replaceDictionary)
+            repository.clearPredictionHistory()
+            repository.replacePersonal(se.haya.skk.core.dictionary.SkkDictionaryCodec.parseText("まえ /まえ/"))
+            val replaced = repository.syncSnapshot().changesSince(confirmed)
+            assertTrue(replaced.clearHistory)
+            assertTrue(replaced.replaceDictionary)
+            assertTrue(replaced.registered.isEmpty())
+            assertEquals(listOf("まえ"), replaced.deleted.map { it.text })
+        }
+    }
+
+    @Test fun `同期中に新しい登録がされた場合は古い適用を拒否し送信済みだけ確定する`() {
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            repository.promotePersonalCandidate("ふるい", SkkDictionaryCandidate("古い"), explicitlyRegistered = true)
+            val sent = repository.syncSnapshot()
+            repository.promotePersonalCandidate("あたらしい", SkkDictionaryCandidate("新しい"), explicitlyRegistered = true)
+            assertFalse(repository.applySyncSnapshot(sent.revision, SyncData(), "account", byteArrayOf(1)))
+            assertEquals(setOf("古い", "新しい"), repository.syncSnapshot().changes.registered.map { it.text }.toSet())
+            assertTrue(repository.acknowledgeSyncSnapshot(sent.revision, "account", byteArrayOf(1)))
+            val current = repository.syncSnapshot()
+            assertEquals(listOf("新しい"), current.changes.registered.map { it.text })
+            assertEquals(setOf("古い", "新しい"), current.data.candidates.map { it.text }.toSet())
+            assertArrayEquals(byteArrayOf(1), current.baseline)
+        }
+    }
+
+    @Test fun `同期適用の失敗は候補と履歴と同期情報を同時に取り消す`() {
+        var fail = false
+        SQLiteDictionaryRepository(context, name) { point ->
+            if (fail && point == DictionaryWritePoint.BEFORE_PUBLICATION) error("試験用の失敗")
+        }.use { repository ->
+            repository.promotePersonalCandidate("かな", SkkDictionaryCandidate("仮名"), explicitlyRegistered = true)
+            repository.recordPredictionHistory("かな", "仮名", null, false) { true }
+            val before = repository.syncSnapshot()
+            fail = true
+            assertThrows(IllegalStateException::class.java) {
+                repository.applySyncSnapshot(before.revision, SyncData(), "account", byteArrayOf(2))
+            }
+            assertEquals(before, repository.syncSnapshot())
+            fail = false
+            assertTrue(repository.applySyncSnapshot(before.revision, SyncData(), "account", byteArrayOf(2)))
+            val after = repository.syncSnapshot()
+            assertTrue(after.data.candidates.isEmpty())
+            assertTrue(after.data.history.isEmpty())
+            assertTrue(after.changes.registered.isEmpty())
+            assertArrayEquals(byteArrayOf(2), after.baseline)
+        }
+    }
+
+    @Test fun `同期差分の適用は別の候補を維持し同一内容の適用で辞書世代を進めない`() {
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            repository.promotePersonalCandidate("かな", SkkDictionaryCandidate("仮名"))
+            repository.promotePersonalCandidate("べつ", SkkDictionaryCandidate("別"))
+            val initial = repository.syncSnapshot()
+            val revision = repository.dictionaryRevision()
+            val generation = repository.listSources().single().generation
+            assertTrue(repository.applySyncSnapshot(initial.revision, initial.data, "account", byteArrayOf(1), initial.data))
+            assertEquals(revision, repository.dictionaryRevision())
+            assertEquals(generation, repository.listSources().single().generation)
+            val current = repository.syncSnapshot()
+            val updated = current.data.copy(candidates = current.data.candidates.map {
+                if (it.entryKey == "かな") it.copy(annotation = "注釈") else it
+            })
+            assertTrue(repository.applySyncSnapshot(current.revision, updated, "account", byteArrayOf(2), current.data))
+            assertEquals(updated.candidates, repository.syncSnapshot().data.candidates)
+            assertEquals(generation + 1, repository.listSources().single().generation)
+        }
+    }
+
+    @Test fun `版9の辞書と予測履歴を保持して同期情報を追加する`() {
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            repository.promotePersonalCandidate("かな", SkkDictionaryCandidate("仮名"))
+            repository.recordPredictionHistory("かな", "仮名", "前", false) { true }
+        }
+        context.openOrCreateDatabase(name, android.content.Context.MODE_PRIVATE, null).use { db ->
+            db.execSQL("DROP TABLE sync_metadata")
+            db.execSQL("DROP TABLE sync_candidate_changes")
+            db.execSQL("DROP TABLE sync_baseline")
+            db.version = 9
+        }
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            val snapshot = repository.syncSnapshot()
+            assertEquals("仮名", snapshot.data.candidates.single().text)
+            assertEquals(setOf(null, "前"), snapshot.data.history.map { it.previousWord }.toSet())
+            assertTrue(snapshot.changes.registered.isEmpty())
+            assertNull(snapshot.baseline)
+            assertEquals(0L, snapshot.revision)
+        }
+    }
+
+    @Test fun `大きな同期情報を再起動後にも読み取る`() {
+        val baseline = ByteArray(3 * 1024 * 1024) { it.toByte() }
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            assertTrue(repository.acknowledgeSyncSnapshot(repository.syncSnapshot().revision, "account", baseline))
+        }
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            assertArrayEquals(baseline, repository.syncSnapshot().baseline)
+            assertEquals("account", repository.syncSnapshot().accountBinding)
+        }
+    }
+}
