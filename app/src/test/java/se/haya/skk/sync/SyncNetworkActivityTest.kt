@@ -62,6 +62,19 @@ class SyncNetworkActivityTest {
         }
     }
 
+    @Test fun driveRateLimitsAreRetryableUnlessStorageQuotaIsExceeded() {
+        fun classify(vararg reasons: String): SyncError {
+            val errors = reasons.joinToString(",") { """{"reason":"$it"}""" }
+            val body = """{"error":{"errors":[$errors]}}"""
+            return syncError(se.haya.skk.sync.drive.driveForbidden(body.byteInputStream()) {})
+        }
+        for (reason in listOf("rateLimitExceeded", "userRateLimitExceeded")) {
+            assertEquals(SyncError.NETWORK, classify(reason))
+            assertEquals(SyncError.CAPACITY, classify(reason, "storageQuotaExceeded"))
+            assertEquals(SyncError.CAPACITY, classify("storageQuotaExceeded", reason))
+        }
+    }
+
     @Test fun driveQuotaIsDistinctFromOtherForbiddenResponses() {
         fun classify(body: String) = syncError(se.haya.skk.sync.drive.driveForbidden(body.byteInputStream()) {})
         val quota = """{"error":{"errors":[{"reason":"storageQuotaExceeded"}]}}"""

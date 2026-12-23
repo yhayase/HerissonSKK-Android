@@ -31,9 +31,14 @@ internal fun driveForbidden(input: java.io.InputStream?, checkActive: () -> Unit
     } catch (_: JSONException) {
         return DriveAuthException()
     }
-    return if ((0 until errors.length()).any {
-            errors.optJSONObject(it)?.optString("reason") == "storageQuotaExceeded"
-        }) DriveCapacityException() else DriveAuthException()
+    var rateLimited = false
+    for (index in 0 until errors.length()) {
+        when (errors.optJSONObject(index)?.optString("reason")) {
+            "storageQuotaExceeded" -> return DriveCapacityException()
+            "rateLimitExceeded", "userRateLimitExceeded" -> rateLimited = true
+        }
+    }
+    return if (rateLimited) IOException() else DriveAuthException()
 }
 
 internal class GoogleDriveTransport(private val token: String, private val network: SyncNetwork) : DriveTransport {
