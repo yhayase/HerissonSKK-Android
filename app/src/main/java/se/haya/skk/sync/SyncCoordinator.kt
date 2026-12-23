@@ -100,6 +100,7 @@ internal class SyncCoordinator(
             remote, changes, replacing)
         validateSettings(settings, replica.data.settings)
         val encoded = SyncCodec.encode(replica)
+        val publish = if (ownBytes?.contentEquals(encoded) == true) null else session.preparePublish(device, encoded)
         val baseline = PendingBaseline(replica, encoded, pending + changes.registered, settings).encode()
         checkBinding()
         // 再確認の読み取り中や SQLite の確定直前に設定が保存された場合も競合として扱います。
@@ -113,7 +114,7 @@ internal class SyncCoordinator(
         }
         applySettings(settings, replica.data.settings)
         checkBinding()
-        if (ownBytes?.contentEquals(encoded) != true) session.publish(device, encoded)
+        publish?.invoke()
         return true
     }
 }

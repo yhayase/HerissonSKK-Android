@@ -1,6 +1,7 @@
 package se.haya.skk.sync.drive
 
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -89,6 +90,43 @@ class DriveSessionTest {
         assertTrue(session.readAll().size == 2)
         drive.files.values.first().apply { this[0] = (first().toInt() xor 1).toByte() }
         assertThrows(DriveKeyException::class.java) { session.readAll() }
+    }
+
+    @Test fun simultaneousCreatesCanExceedTotalAndFurtherReadsPreserveBothFiles() {
+        val peer = UUID.randomUUID().toString()
+        val limit = DriveCrypto.seal(key, "test", bytes).size
+        val first = DriveSession(drive, key, maxTotal = limit)
+        val second = DriveSession(drive, key, maxTotal = limit)
+        first.readAll()
+        second.readAll()
+        val createFirst = first.preparePublish(id, bytes)
+        val createSecond = second.preparePublish(peer, snapshot(peer))
+        // 両端末が空の一覧を再確認してから、両方の作成が完了します。
+        drive.beforeCreate = {
+            drive.beforeCreate = null
+            createSecond()
+        }
+        createFirst()
+        val saved = drive.files.toMap()
+        assertEquals(2, saved.size)
+        assertTrue(saved.values.sumOf { it.size } > limit)
+        for (reader in listOf(first, second)) {
+            assertThrows(DriveDataException::class.java) { reader.readAll() }
+            assertThrows(DriveDataException::class.java) { reader.publish(id, bytes) }
+        }
+        assertEquals(saved, drive.files)
+        assertEquals(2, drive.writes)
+    }
+
+    @Test fun preparedWriteRequiresTheSameReadAndCanOnlyRunOnce() {
+        session.readAll()
+        val stale = session.preparePublish(id, bytes)
+        session.readAll()
+        assertThrows(DriveDataException::class.java) { stale() }
+        val publish = session.preparePublish(id, bytes)
+        publish()
+        assertThrows(DriveDataException::class.java) { publish() }
+        assertEquals(1, drive.writes)
     }
 
     @Test fun competingFirstUploadAndAccountChangesBlockStaleWrites() {

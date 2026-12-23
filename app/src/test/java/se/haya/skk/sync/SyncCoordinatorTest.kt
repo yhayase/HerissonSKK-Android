@@ -10,6 +10,7 @@ import se.haya.skk.dictionary.LocalSyncSnapshot
 import se.haya.skk.dictionary.SyncChangeRevisions
 import se.haya.skk.sync.drive.DriveCrypto
 import se.haya.skk.sync.drive.DriveAuthException
+import se.haya.skk.sync.drive.DriveDataException
 import se.haya.skk.sync.drive.DriveFile
 import se.haya.skk.sync.drive.DriveSession
 import se.haya.skk.sync.drive.DriveTransport
@@ -84,6 +85,30 @@ class SyncCoordinatorTest {
 
     private fun word(text: String) = Candidate("personal", text, 0, text, null, null)
     private fun history(count: Int) = PredictionHistoryEntry("よみ", "語", null, count, 1, false)
+
+    @Test fun knownTotalOverflowStopsBeforeLocalApply() {
+        Device("a", SyncData(candidates = listOf(word("共有")))).sync(session())
+        val limit = drive.files.values.single().size
+        assertJoinRejectedBeforeApply(DriveSession(drive, key, maxTotal = limit))
+    }
+
+    @Test fun knownFileLimitIncludesOtherKeyGroupsBeforeLocalApply() {
+        Device("a", SyncData()).sync(session())
+        repeat(99) { index ->
+            val name = DriveSession.PREFIX + "x".repeat(43) + ".$index"
+            drive.files[DriveFile("z$index", name, "1")] = byteArrayOf()
+        }
+        assertJoinRejectedBeforeApply(session())
+    }
+
+    private fun assertJoinRejectedBeforeApply(session: DriveSession) {
+        val joining = Device("b", SyncData(candidates = listOf(word("端末"))))
+        val before = joining.snapshot
+        joining.race = { fail("上限超過時に同期結果を保存しようとしました") }
+        assertThrows(DriveDataException::class.java) { joining.sync(session) }
+        assertSame(before, joining.snapshot)
+        assertEquals(1, drive.writes)
+    }
 
     @Test fun clearAfterPublishedRegistrationRespectsPeerReplacement() = clearBeforeReplacement(true)
 
