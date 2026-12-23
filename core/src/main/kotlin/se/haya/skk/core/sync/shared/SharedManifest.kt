@@ -38,6 +38,7 @@ data class DownloadPlan(val checkpoint: Checkpoint?, val deltas: List<Delta>)
 @ConsistentCopyVisibility
 data class SharedManifest internal constructor(
     val group: String,
+    val rootId: String,
     val id: String,
     val nextId: String,
     val generation: Long,
@@ -56,7 +57,7 @@ data class SharedManifest internal constructor(
         fun initial(group: String, id: String, nextId: String, owner: String, name: String, file: SharedFile): SharedManifest {
             require(listOf(group, id, nextId, owner, name).none(String::isBlank))
             require(setOf(id, nextId, file.id).size == 3)
-            return SharedManifest(group, id, nextId, 0, id, null, 0, Checkpoint(file, 0, id), null,
+            return SharedManifest(group, id, id, nextId, 0, id, null, 0, Checkpoint(file, 0, id), null,
                 mapOf(owner to Member(name, id)))
         }
     }

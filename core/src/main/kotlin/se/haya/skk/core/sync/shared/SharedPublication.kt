@@ -9,7 +9,7 @@ data class VerifiedManifest(val manifest: SharedManifest, val digest: String) {
         actor: String, proposalId: String, nextId: String, time: SharedTime, change: SharedChange,
     ): SharedProposal? = with(manifest) {
         require(proposalId.isNotBlank() && proposalId != manifest.proposalId)
-        val reserved = liveFiles() + retiring.keys + id + manifest.nextId
+        val reserved = liveFiles() + retiring.keys + rootId + id + manifest.nextId
         require(nextId.isNotBlank() && nextId !in reserved)
         val changed = change(actor, change, time) ?: return null
         val newFile = when {
@@ -89,7 +89,7 @@ object SharedPublication {
                 val expected = proposal.candidate
                 when {
                     winner == expected -> PublicationResult.Confirmed(observed.value)
-                    winner.id != expected.id || winner.group != expected.group ||
+                    winner.id != expected.id || winner.group != expected.group || winner.rootId != expected.rootId ||
                         winner.generation != expected.generation || winner.parentDigest != expected.parentDigest ||
                         winner.proposalId == expected.proposalId -> PublicationResult.Stopped
                     else -> PublicationResult.Superseded(observed.value)

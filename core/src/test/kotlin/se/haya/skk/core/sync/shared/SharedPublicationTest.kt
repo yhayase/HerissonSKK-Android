@@ -98,6 +98,7 @@ class SharedPublicationTest {
         for (invalid in listOf(
             candidate.candidate.copy(proposalId = "other", parentDigest = "wrong"),
             candidate.candidate.copy(proposalId = "other", group = "other"),
+            candidate.candidate.copy(proposalId = "other", rootId = "other"),
             candidate.candidate.copy(proposalId = "other", generation = 2),
             candidate.candidate.copy(nextId = "altered"),
         )) {
