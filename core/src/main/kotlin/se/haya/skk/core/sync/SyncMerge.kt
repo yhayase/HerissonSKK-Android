@@ -186,8 +186,10 @@ object SyncMerge {
             uses.values.sortedWith(compareBy({ it.stamp }, { it.value.lastUsedSequence }, { it.value.readingKey },
                 { it.value.templateText }, { it.value.okuriCondition }, { it.value.committedText }, { it.value.dateExpression }))
                 .takeLast(100_000),
-            counts.values.sortedWith(compareBy({ it.stamp }, { it.value.lastUsedSequence }, { it.value.reading },
-                { it.value.surface }, { it.value.previousWord }, { it.value.suffix }, { it.value.opening }))
+            // 上限で同順位の履歴を切り詰めるときは、端末側と同様に単語の基本集計を優先します。
+            counts.values.sortedWith(compareBy({ it.stamp }, { it.value.lastUsedSequence },
+                { it.value.previousWord == null && it.value.suffix == null && !it.value.opening },
+                { it.value.reading }, { it.value.surface }, { it.value.previousWord }, { it.value.suffix }, { it.value.opening }))
                 .takeLast(PredictionHistoryEntry.MAX_ENTRIES),
             settings,
         )

@@ -36,6 +36,20 @@ class SyncMergeTest {
         assertEquals(listOf(1L, 1L, 1L, 2L, 3L), other.data.history.map { it.lastUsedSequence })
     }
 
+    @Test fun historyCapacityPrefersBaseEntryOverTiedContexts() {
+        val word = PredictionHistoryEntry("かな", "仮名", lastUsedSequence = 1)
+        val contexts = listOf(word.copy(previousWord = "前"), word.copy(suffix = "尾"), word.copy(opening = true))
+        val newer = List(PredictionHistoryEntry.MAX_ENTRIES - 1) { index ->
+            PredictionHistoryEntry("かな", "語$index", lastUsedSequence = index + 2L)
+        }
+        val olderReplica = merge("A", null, SyncData(history = listOf(word) + contexts), emptyList())
+        val newerReplica = merge("B", null, SyncData(history = newer), listOf(merge("A", null, SyncData(), emptyList())))
+        val peers = listOf(olderReplica, newerReplica)
+        val merged = merge("C", null, SyncData(), peers)
+        assertEquals(listOf(word) + newer, merged.data.history)
+        assertArrayEquals(SyncCodec.encode(merged), SyncCodec.encode(merge("C", null, SyncData(), peers.reversed())))
+    }
+
     @Test fun noChangesKeepIdenticalSnapshot() {
         val same = merge("A", first, initial, listOf(first))
         assertArrayEquals(SyncCodec.encode(first), SyncCodec.encode(same))
