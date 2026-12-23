@@ -1,0 +1,279 @@
+package se.haya.skk.core.sync
+
+import se.haya.skk.core.PredictionHistoryEntry
+import se.haya.skk.core.dictionary.BackupRecord.Candidate
+import se.haya.skk.core.dictionary.BackupRecord.Usage
+
+data class SyncData(
+    val candidates: List<Candidate> = emptyList(),
+    val usage: List<Usage> = emptyList(),
+    val history: List<PredictionHistoryEntry> = emptyList(),
+    val settings: Map<String, String> = emptyMap(),
+)
+
+data class SyncChanges(
+    val registered: List<Candidate> = emptyList(),
+    val replaceDictionary: Boolean = false,
+    val clearHistory: Boolean = false,
+    val restore: Boolean = false,
+    val deleted: List<Candidate> = emptyList(),
+)
+
+internal data class Stamp(val clock: Long = 0, val device: String = "") : Comparable<Stamp> {
+    override fun compareTo(other: Stamp) = compareValuesBy(this, other, Stamp::clock, Stamp::device)
+}
+
+internal data class Reset(
+    val epoch: Stamp, val generation: Long, val deleted: Boolean, val stamp: Stamp,
+) : Comparable<Reset> {
+    override fun compareTo(other: Reset) =
+        compareValuesBy(this, other, Reset::epoch, Reset::generation, Reset::deleted, Reset::stamp)
+}
+
+internal data class Word(val value: Candidate, val stamp: Stamp, val generation: Long, val deleted: Boolean)
+internal data class Setting(val value: String?, val stamp: Stamp)
+internal data class Use(val value: Usage, val stamp: Stamp)
+internal data class Count(
+    val value: PredictionHistoryEntry,
+    val stamp: Stamp,
+    val increments: Map<String, Int> = emptyMap(),
+) {
+    fun total() = increments.values.fold(value.count.toLong()) { sum, n -> sum + n }
+        .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+}
+
+internal fun Candidate.key() = Candidate("personal", entryKey, 0, text, null, okuriCondition, dateExpression = dateExpression)
+internal fun Usage.origin() = Candidate("personal", readingKey, 0, templateText, null, okuriCondition, dateExpression = dateExpression)
+internal fun PredictionHistoryEntry.origin() = Candidate("personal", reading, 0, surface, null, null)
+internal fun Usage.key() = copy(lastUsedSequence = 0)
+internal fun PredictionHistoryEntry.key() = copy(count = 1, lastUsedSequence = 0, katakana = false)
+
+class SyncReplica internal constructor(
+    val id: String,
+    internal val clock: Long,
+    internal val dictionaryEpoch: Stamp,
+    internal val usageEpoch: Stamp,
+    internal val historyEpoch: Stamp,
+    internal val resets: Map<Candidate, Reset>,
+    internal val words: List<Word>,
+    internal val uses: List<Use>,
+    internal val counts: List<Count>,
+    internal val preferences: Map<String, Setting>,
+) {
+    val data: SyncData by lazy {
+        val candidates = words.filterNot { it.deleted }.groupBy { it.value.entryKey }.values
+            .sortedWith(compareBy({ group -> group.maxOf { it.value.entryOrder } }, { it.first().value.entryKey }))
+            .flatMapIndexed { order, group ->
+                val section = group.maxBy { it.stamp }.value.section
+                group.sortedWith(compareBy<Word> { it.value.ordinal }.thenByDescending { it.stamp })
+                    .mapIndexed { index, word ->
+                        word.value.copy(entryOrder = order.toLong(), ordinal = index, section = section)
+                    }
+            }
+        SyncData(
+            candidates,
+            uses.mapIndexed { i, use -> use.value.copy(lastUsedSequence = i + 1L) },
+            counts.mapIndexed { i, count -> count.value.copy(count = count.total(), lastUsedSequence = i + 1L) },
+            preferences.mapNotNull { (key, setting) -> setting.value?.let { key to it } }.toMap(),
+        )
+    }
+}
+
+object SyncMerge {
+    fun hasNewDictionaryEpoch(previous: SyncReplica, remote: List<SyncReplica>): Boolean =
+        remote.any { it.dictionaryEpoch > previous.dictionaryEpoch }
+
+
+    fun merge(
+        id: String,
+        previous: SyncReplica?,
+        local: SyncData,
+        remote: List<SyncReplica>,
+        changes: SyncChanges = SyncChanges(),
+        takeShared: Boolean = false,
+    ): SyncReplica {
+        require(id.isNotBlank() && (previous == null || previous.id == id))
+        require(!takeShared || remote.isNotEmpty())
+        val peers = if (takeShared || previous == null) remote else remote + previous
+        val now = Stamp(Math.addExact(peers.maxOfOrNull { it.clock } ?: 0L, 1L), id)
+        fun epoch(reset: Boolean, select: (SyncReplica) -> Stamp) =
+            if (reset && !takeShared) now else peers.maxOfOrNull(select) ?: Stamp()
+        val dictionary = epoch(changes.replaceDictionary || changes.restore) { it.dictionaryEpoch }
+        val usage = epoch(changes.restore) { it.usageEpoch }
+        val history = epoch(changes.clearHistory || changes.restore) { it.historyEpoch }
+        // 候補の再登録や辞書の置換後も、削除前の展開結果と全予測文脈を除外します。
+        val resets = mutableMapOf<Candidate, Reset>()
+        for (peer in peers) if (peer.usageEpoch == usage) {
+            for ((key, stamp) in peer.resets) {
+                if (key !in resets || stamp > resets.getValue(key)) resets[key] = stamp
+            }
+        }
+        val words = mutableMapOf<Candidate, Word>()
+        val uses = mutableMapOf<Usage, Use>()
+        val counts = mutableMapOf<PredictionHistoryEntry, Count>()
+        val settings = sortedMapOf<String, Setting>()
+        for (peer in peers) {
+            if (peer.dictionaryEpoch == dictionary) for (word in peer.words) {
+                val key = word.value.key()
+                val old = words[key]
+                if (old == null || compareValuesBy(word, old, Word::generation, Word::deleted, Word::stamp) > 0) {
+                    words[key] = word
+                }
+            }
+        }
+        if (!takeShared) updateWords(words, previous, local, changes, dictionary, now, resets)
+        for (peer in peers) {
+            if (peer.usageEpoch == usage) for (use in peer.uses) {
+                val origin = use.value.origin()
+                if (peer.resets[origin]?.stamp != resets[origin]?.stamp) continue
+                val key = use.value.key()
+                if (use.stamp > (uses[key]?.stamp ?: Stamp())) uses[key] = use
+            }
+            if (peer.historyEpoch == history) for (count in peer.counts) {
+                val origin = count.value.origin()
+                if (peer.resets[origin]?.stamp != resets[origin]?.stamp) continue
+                val key = count.value.key()
+                counts[key] = combine(count, counts[key])
+            }
+            for ((key, setting) in peer.preferences) {
+                if (setting.stamp > (settings[key]?.stamp ?: Stamp())) settings[key] = setting
+            }
+        }
+        if (!takeShared) {
+            val old = previous?.data
+            if (usage == now || previous == null || previous.usageEpoch == usage) {
+                val before = old?.usage.orEmpty().associateBy { it.key() }
+                for (use in local.usage) {
+                    val origin = use.origin()
+                    if (resets[origin]?.stamp != now && resets[origin]?.stamp != previous?.resets?.get(origin)?.stamp) continue
+                    val key = use.key()
+                    if (usage == now || resets[origin]?.stamp == now || (previous == null && key !in uses) || (previous != null && before[key] != use)) {
+                        uses[key] = Use(use, now)
+                    }
+                }
+            }
+            if (history == now || previous == null || previous.historyEpoch == history) {
+                updateCounts(counts, previous, local, now, history == now, resets)
+            }
+            val prior = old?.settings.orEmpty()
+            for (key in local.settings.keys) {
+                if (previous == null && key in settings) continue
+                if (prior[key] != local.settings[key]) settings[key] = Setting(local.settings[key], now)
+            }
+        }
+        // 内容が変わらない同期では時計も進めず、同じファイルの再送を避けられるようにします。
+        val changed = resets.values.any { it.stamp == now } || dictionary == now || usage == now || history == now ||
+            words.values.any { it.stamp == now } || uses.values.any { it.stamp == now } ||
+            counts.values.any { it.stamp == now } || settings.values.any { it.stamp == now }
+        val clock = if (changed) now.clock else maxOf(1L, now.clock - 1)
+        return SyncReplica(
+            id, clock, dictionary, usage, history, resets,
+            words.values.sortedWith(compareBy({ it.value.entryKey }, { it.value.text }, { it.value.okuriCondition }, { it.value.dateExpression })),
+            uses.values.sortedWith(compareBy({ it.stamp }, { it.value.lastUsedSequence }, { it.value.readingKey },
+                { it.value.templateText }, { it.value.okuriCondition }, { it.value.committedText }, { it.value.dateExpression }))
+                .takeLast(100_000),
+            counts.values.sortedWith(compareBy({ it.stamp }, { it.value.lastUsedSequence }, { it.value.reading },
+                { it.value.surface }, { it.value.previousWord }, { it.value.suffix }, { it.value.opening }))
+                .takeLast(PredictionHistoryEntry.MAX_ENTRIES),
+            settings,
+        )
+    }
+
+    private fun updateWords(
+        words: MutableMap<Candidate, Word>, previous: SyncReplica?, local: SyncData,
+        changes: SyncChanges, epoch: Stamp, now: Stamp, resets: MutableMap<Candidate, Reset>,
+    ) {
+        val reset = epoch == now
+        val stale = previous != null && !reset && previous.dictionaryEpoch != epoch
+        val before = if (reset) emptyMap() else previous?.data?.candidates.orEmpty().associateBy { it.key() }
+        val generations = previous?.words.orEmpty().associate { it.value.key() to it.generation }
+        // 古い世代の削除で、再登録後の学習まで消さないようにします。
+        if (!stale) for (candidate in changes.deleted) {
+            val key = candidate.key()
+            val generation = words[key]?.generation ?: 0L
+            if (reset || generation == (generations[key] ?: 0L)) {
+                resets[key] = Reset(epoch, generation, true, now)
+            }
+        }
+        val registered = changes.registered.mapTo(hashSetOf()) { it.key() }
+        val joining = previous == null && !reset
+        val ordered = if (joining) local.candidates.sortedWith(compareBy(Candidate::entryOrder, Candidate::ordinal))
+            else local.candidates
+        val current = ordered.associateBy { it.key() }
+        val shared = if (joining) words.values.filterNot { it.deleted }.groupBy { it.value.entryKey } else emptyMap()
+        val nextOrdinal = shared.mapValues { (_, group) -> group.maxOf { it.value.ordinal } }.toMutableMap()
+        val orders = shared.mapValues { (_, group) -> group.maxOf { it.value.entryOrder } }.toMutableMap()
+        var lastOrder = orders.values.maxOrNull() ?: -1L
+        if (!stale && !reset) {
+            for (key in (before.keys + changes.deleted.map { it.key() }) - current.keys) {
+                val old = words[key]
+                if ((old?.generation ?: 0) <= (generations[key] ?: 0)) {
+                    words[key] = Word(key, now, old?.generation ?: 0, true)
+                }
+            }
+        }
+        for ((key, candidate) in current) {
+            val old = words[key]
+            val explicit = key in registered
+            if (stale && !explicit || old?.deleted == true && !explicit) continue
+            if (!explicit && (old?.generation ?: 0) > (generations[key] ?: 0)) continue
+            if (joining && old != null && !old.deleted || before[key] == candidate && !explicit) continue
+            val value = if (joining) {
+                val reading = candidate.entryKey
+                val ordinal = Math.addExact(nextOrdinal[reading] ?: -1, 1)
+                nextOrdinal[reading] = ordinal
+                val order = orders.getOrPut(reading) {
+                    lastOrder = Math.addExact(lastOrder, 1L)
+                    lastOrder
+                }
+                candidate.copy(ordinal = ordinal, entryOrder = order,
+                    section = shared[reading]?.first()?.value?.section ?: candidate.section)
+            } else candidate
+            // 削除を観測してからの明示登録だけが次の世代に進みます。
+            val prior = old?.generation ?: 0L
+            val generation = if (explicit && (old?.deleted == true || resets[key]?.stamp == now)) {
+                val next = Math.addExact(prior, 1L)
+                resets[key]?.let { resets[key] = Reset(epoch, next, false, it.stamp) }
+                next
+            } else prior
+            words[key] = Word(value, now, generation, false)
+        }
+    }
+
+    private fun updateCounts(
+        counts: MutableMap<PredictionHistoryEntry, Count>, previous: SyncReplica?, local: SyncData,
+        now: Stamp, reset: Boolean, resets: Map<Candidate, Reset>,
+    ) {
+        val baseline = previous?.counts.orEmpty().associateBy { it.value.key() }
+        for (entry in local.history) {
+            require(entry.isValid())
+            val origin = entry.origin()
+            if (!reset && resets[origin]?.stamp != now && resets[origin]?.stamp != previous?.resets?.get(origin)?.stamp) continue
+            val key = entry.key()
+            val old = baseline[key]
+            if (reset || resets[origin]?.stamp == now || previous == null) {
+                // 参加時の比較対象は既存の増分を含めた合計です。
+                val shared = counts[key]
+                val increase = (entry.count - (shared?.total() ?: 0)).coerceAtLeast(0)
+                val base = (shared?.value?.count ?: 0) + increase
+                counts[key] = combine(Count(entry.copy(count = base), now), shared)
+                continue
+            }
+            // 送信後に端末側の保存が競合しても、前回確定済みの値から同じ増分を再構成します。
+            val delta = entry.count - (old?.total() ?: 0)
+            if (delta <= 0) continue
+            val own = (old?.increments?.get(now.device) ?: 0) + delta
+            counts[key] = combine(Count(entry.copy(count = 0), now, mapOf(now.device to own)), counts[key])
+        }
+    }
+
+    private fun combine(a: Count, b: Count?): Count {
+        if (b == null) return a
+        val last = if (a.stamp > b.stamp) a else b
+        val totals = (a.increments.keys + b.increments.keys).associateWith {
+            maxOf(a.increments[it] ?: 0, b.increments[it] ?: 0)
+        }
+        return Count(last.value.copy(count = maxOf(a.value.count, b.value.count),
+            katakana = a.value.katakana || b.value.katakana), last.stamp, totals)
+    }
+}
