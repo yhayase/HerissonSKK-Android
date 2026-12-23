@@ -106,7 +106,9 @@ internal fun SQLiteDatabase.recordHistory(
     """.trimIndent())
 }
 
-internal fun SQLiteDatabase.readHistory(prefix: String, previousWord: String?, exact: Boolean): List<PredictionHistoryEntry> {
+internal fun SQLiteDatabase.readHistory(
+    prefix: String, previousWord: String?, exact: Boolean, excludeSuppressed: String,
+): List<PredictionHistoryEntry> {
     if (prefix.isEmpty() && previousWord.isNullOrEmpty()) return emptyList()
     val condition = when {
         prefix.isEmpty() -> """EXISTS (SELECT 1 FROM prediction_history p
@@ -116,7 +118,8 @@ internal fun SQLiteDatabase.readHistory(prefix: String, previousWord: String?, e
     }
     val args = arrayOf(previousWord.orEmpty(), prefix.ifEmpty { previousWord.orEmpty() })
     return rawQuery("""
-        SELECT * FROM prediction_history h WHERE suffix='' AND opening=0 AND previous_word IN ('',?) AND $condition
+        SELECT h.* FROM prediction_history h
+        WHERE suffix='' AND opening=0 AND previous_word IN ('',?) AND $condition AND $excludeSuppressed
         ORDER BY sequence DESC, reading, surface, previous_word
     """.trimIndent(), args).use { it.readHistoryEntries() }
 }

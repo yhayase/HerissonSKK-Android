@@ -436,15 +436,16 @@ diff --git a/app/src/main/java/se/haya/skk/dictionary/SQLiteDictionaryRepository
 diff --git a/app/src/main/java/se/haya/skk/dictionary/PredictionHistorySql.kt b/app/src/main/java/se/haya/skk/dictionary/PredictionHistorySql.kt
 --- a/app/src/main/java/se/haya/skk/dictionary/PredictionHistorySql.kt
 +++ b/app/src/main/java/se/haya/skk/dictionary/PredictionHistorySql.kt
-@@ -115,6 +115,7 @@
+@@ -117,7 +117,8 @@
          else -> "instr(reading,?)=1"
      }
      val args = arrayOf(previousWord.orEmpty(), prefix.ifEmpty { previousWord.orEmpty() })
 +    se.haya.skk.PredictionMeasurement.sqlRead()
      return rawQuery("""
-         SELECT * FROM prediction_history h WHERE suffix='' AND opening=0 AND previous_word IN ('',?) AND $condition
+         SELECT h.* FROM prediction_history h
+         WHERE suffix='' AND opening=0 AND previous_word IN ('',?) AND $condition AND $excludeSuppressed
          ORDER BY sequence DESC, reading, surface, previous_word
-@@ -122,7 +123,7 @@
+@@ -125,7 +126,7 @@
  }
  
  internal fun SQLiteDatabase.readAllHistory(excludeSuppressed: String): List<PredictionHistoryEntry> =
@@ -453,7 +454,7 @@ diff --git a/app/src/main/java/se/haya/skk/dictionary/PredictionHistorySql.kt b/
          SELECT h.* FROM prediction_history h WHERE $excludeSuppressed
          ORDER BY sequence DESC, reading, surface, previous_word, suffix, opening
          LIMIT ${PredictionHistoryEntry.MAX_ENTRIES}
-@@ -133,6 +134,7 @@
+@@ -136,6 +137,7 @@
  ): List<PredictionHistoryEntry> {
      if (prefix.isEmpty()) return emptyList()
      val readingCondition = if (exact) "reading=?" else "instr(reading,?)=1"

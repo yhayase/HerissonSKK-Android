@@ -889,7 +889,7 @@ class SQLiteDictionaryRepository internal constructor(
         val database = helper.readableDatabase
         return database.inReadTransaction {
             checkReadRevision(database, expectedRevision)
-            database.readHistory(prefix, previousWord, exact)
+            database.readHistory(prefix, previousWord, exact, UNSUPPRESSED_HISTORY)
         }
     }
 

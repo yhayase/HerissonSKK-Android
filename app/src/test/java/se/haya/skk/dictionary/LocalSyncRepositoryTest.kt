@@ -12,7 +12,16 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import se.haya.skk.core.PredictionHistoryTarget
+import se.haya.skk.core.PredictionQuery
+import se.haya.skk.core.PredictionSearchResult
+import se.haya.skk.core.dictionary.DeferredDictionaryReadException
 import se.haya.skk.core.dictionary.SkkDictionaryCandidate
+import se.haya.skk.core.dictionary.SkkDictionaryCodec
+import se.haya.skk.core.dictionary.SkkDictionaryDocument
+import se.haya.skk.core.dictionary.SkkDictionaryEncoding
+import se.haya.skk.core.sync.SyncCodec
+import se.haya.skk.core.sync.SyncMerge
 import se.haya.skk.core.sync.SyncData
 import java.util.UUID
 
@@ -144,6 +153,64 @@ class LocalSyncRepositoryTest {
             assertTrue(replaced.replaceDictionary)
             assertTrue(replaced.registered.isEmpty())
             assertEquals(listOf("まえ"), replaced.deleted.map { it.text })
+        }
+    }
+
+    @Test fun `システム候補の抑止は同期せず再受信した履歴を検索から除外する`() {
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            val system = repository.importSystem("system", "試験辞書", SkkDictionaryCodec.parseText("かな /カナ/"))
+            val target = PredictionHistoryTarget("かな", "カナ", null, "カナ")
+            repository.promotePersonalCandidate("かな", SkkDictionaryCandidate("カナ"), target)
+            repository.recordPredictionHistory("かな", "カナ", "前", true) { true }
+            repository.replacePersonal(SkkDictionaryDocument(emptyList(), SkkDictionaryEncoding.UTF8))
+            val initial = repository.syncSnapshot()
+            assertTrue(initial.data.candidates.isEmpty())
+            val previous = SyncMerge.merge("local", null, initial.data, emptyList(), initial.changes)
+            assertEquals(1, previous.data.usage.size)
+            assertEquals(2, previous.data.history.size)
+            assertTrue(repository.applySyncSnapshot(initial.revision, previous.data, "account", SyncCodec.encode(previous)))
+
+            val generation = repository.listSources().first { it.kind == DictionarySourceKind.PERSONAL }.generation
+            repository.deleteCandidate(DeleteCandidateRequest(generation, listOf(
+                StoredCandidateOriginRef(system.id, system.generation, CandidateOriginKind.STORED_SYSTEM, "かな", "カナ", null),
+            )), emptyMap())
+            val suppressed = repository.syncSnapshot()
+            assertTrue(suppressed.data.usage.isEmpty())
+            assertTrue(suppressed.data.history.isEmpty())
+            assertTrue(suppressed.changes.deleted.isEmpty())
+            assertFalse(suppressed.changes.replaceDictionary)
+
+            val peer = SyncMerge.merge("peer", null, SyncData(), listOf(previous), takeShared = true)
+            val merged = SyncMerge.merge("local", previous, suppressed.data, listOf(peer), suppressed.changes)
+            assertEquals(previous.data, merged.data)
+            assertTrue(repository.applySyncSnapshot(suppressed.revision, merged.data, "account", SyncCodec.encode(merged)))
+            assertEquals(1, repository.listCandidateSuppressions().suppressions.size)
+            assertEquals(merged.data, repository.syncSnapshot().data)
+
+            fun prefixHistory(): List<se.haya.skk.core.PredictionHistoryEntry> {
+                val dictionary = SQLiteSkkDictionary(repository, repository.loadMetadata(), emptyList())
+                val deferred = assertThrows(DeferredDictionaryReadException::class.java) {
+                    dictionary.predictionHistory("かな", "前", exact = true)
+                }
+                deferred.load()
+                return dictionary.predictionHistory("かな", "前", exact = true)
+            }
+            val hiddenHistory = prefixHistory()
+            val revision = repository.dictionaryRevision()
+            assertTrue(repository.allPredictionHistory(revision).isEmpty())
+            assertTrue(repository.katakanaPredictionHistory("かな", true, revision).isEmpty())
+            assertEquals(PredictionSearchResult.ConfirmedEmpty, repository.predict(PredictionQuery("かな"), revision))
+
+            val suppression = repository.listCandidateSuppressions()
+            repository.restoreCandidateSuppression(suppression.suppressions.single().key, suppression.personalGeneration)
+            val restoredRevision = repository.dictionaryRevision()
+            assertEquals(2, prefixHistory().size)
+            assertEquals(2, repository.allPredictionHistory(restoredRevision).size)
+            assertEquals(1, repository.katakanaPredictionHistory("かな", true, restoredRevision).size)
+            val prediction = repository.predict(PredictionQuery("かな"), restoredRevision) as PredictionSearchResult.Ready
+            assertEquals("カナ", prediction.items.single().committedText)
+            assertEquals(merged.data.usage.single().lastUsedSequence, prediction.items.single().lastUsedSequence)
+            assertTrue(hiddenHistory.isEmpty())
         }
     }
 
