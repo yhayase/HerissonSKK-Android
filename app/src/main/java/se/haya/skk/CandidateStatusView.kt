@@ -215,6 +215,13 @@ internal class CandidateStatusView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
 ) : ScrollView(context, attrs) {
+    override fun awakenScrollBars(startDelay: Int, invalidate: Boolean): Boolean {
+        // 初回レイアウトで描画されるため、候補の子窓では先行する無効化だけを省きます。
+        val beforeInitialLayout = reserveTouchViewport && !isLaidOut &&
+            !physicalPresentation && !modalPresentation
+        return super.awakenScrollBars(startDelay, invalidate && !beforeInitialLayout)
+    }
+
     internal var modalPresentation = false
     internal var annotationWindowParent: View? = null
     private var compactRegistration = false
