@@ -106,6 +106,35 @@ class SyncMergeTest {
         assertEquals(after.copy(candidates = listOf(b)), recovered.data)
     }
 
+    @Test fun deletionOrderRelativeToReplacementDeterminesWhetherCandidateSurvives() {
+        val local = initial.copy(history = history(1))
+        for (restore in listOf(false, true)) {
+            val before = SyncChanges(replaceDictionary = !restore, restore = restore, deleted = listOf(a))
+            val replaced = merge("A", first, local, emptyList(), before)
+            assertEquals(initial.copy(usage = emptyList(), history = emptyList()), replaced.data)
+
+            val after = before.copy(deletedAfterReplace = listOf(a))
+            val promoted = merge("A", first, local, emptyList(), after)
+            assertEquals(SyncData(settings = initial.settings), promoted.data)
+            assertTrue(merge("A", promoted, local, listOf(first)).data.candidates.isEmpty())
+
+            val registered = merge("A", first, local, emptyList(), after.copy(registered = listOf(a)))
+            assertEquals(local, registered.data)
+        }
+    }
+
+    @Test fun ordinaryLearningBeforeUploadCannotUndoPendingDeletion() {
+        val promoted = initial.copy(
+            candidates = listOf(a.copy(annotation = null, annotationIsPersonal = false)),
+            usage = listOf(use.copy(committedText = "展開")),
+            history = history(1) + history(1).single().copy(previousWord = "前"),
+        )
+        val deleted = merge("A", first, promoted, emptyList(), SyncChanges(deleted = listOf(a)))
+        val expected = SyncData(settings = initial.settings)
+        assertEquals(expected, deleted.data)
+        assertEquals(expected, merge("B", null, SyncData(), listOf(first, deleted)).data)
+    }
+
     @Test fun registrationAllowsFreshLearningWithoutRevivingStaleCounts() {
         val deleted = merge("A", first, SyncData(), emptyList(), SyncChanges(deleted = listOf(a)))
         val fresh = initial.copy(history = history(1))

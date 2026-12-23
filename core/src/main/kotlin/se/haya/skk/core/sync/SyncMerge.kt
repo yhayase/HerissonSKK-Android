@@ -17,6 +17,7 @@ data class SyncChanges(
     val clearHistory: Boolean = false,
     val restore: Boolean = false,
     val deleted: List<Candidate> = emptyList(),
+    val deletedAfterReplace: List<Candidate> = emptyList(),
 )
 
 internal data class Stamp(val clock: Long = 0, val device: String = "") : Comparable<Stamp> {
@@ -26,6 +27,8 @@ internal data class Stamp(val clock: Long = 0, val device: String = "") : Compar
 internal data class Reset(
     val epoch: Stamp, val generation: Long, val deleted: Boolean, val stamp: Stamp,
 ) : Comparable<Reset> {
+    fun isPendingDeletion(now: Stamp) = deleted && stamp == now
+
     override fun compareTo(other: Reset) =
         compareValuesBy(this, other, Reset::epoch, Reset::generation, Reset::deleted, Reset::stamp)
 }
@@ -145,6 +148,7 @@ object SyncMerge {
                 val before = old?.usage.orEmpty().associateBy { it.key() }
                 for (use in local.usage) {
                     val origin = use.origin()
+                    if (resets[origin]?.isPendingDeletion(now) == true) continue
                     if (resets[origin]?.stamp != now && resets[origin]?.stamp != previous?.resets?.get(origin)?.stamp) continue
                     val key = use.key()
                     if (usage == now || resets[origin]?.stamp == now || (previous == null && key !in uses) || (previous != null && before[key] != use)) {
@@ -204,8 +208,11 @@ object SyncMerge {
         val nextOrdinal = shared.mapValues { (_, group) -> group.maxOf { it.value.ordinal } }.toMutableMap()
         val orders = shared.mapValues { (_, group) -> group.maxOf { it.value.entryOrder } }.toMutableMap()
         var lastOrder = orders.values.maxOrNull() ?: -1L
-        if (!stale && !reset) {
-            for (key in (before.keys + changes.deleted.map { it.key() }) - current.keys) {
+        if (!stale) {
+            // 置換前の削除は履歴だけに適用し、置換後の削除は通常学習より優先します。
+            val pending = if (reset) changes.deletedAfterReplace else changes.deleted
+            val deleted = pending.map { it.key() }.filter { it !in registered || it !in current }
+            for (key in (before.keys - current.keys) + deleted) {
                 val old = words[key]
                 if ((old?.generation ?: 0) <= (generations[key] ?: 0)) {
                     words[key] = Word(key, now, old?.generation ?: 0, true)
@@ -248,6 +255,7 @@ object SyncMerge {
         for (entry in local.history) {
             require(entry.isValid())
             val origin = entry.origin()
+            if (resets[origin]?.isPendingDeletion(now) == true) continue
             if (!reset && resets[origin]?.stamp != now && resets[origin]?.stamp != previous?.resets?.get(origin)?.stamp) continue
             val key = entry.key()
             val old = baseline[key]
