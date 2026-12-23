@@ -1,0 +1,179 @@
+package se.haya.skk.sync
+
+import se.haya.skk.core.dictionary.BackupRecord.Candidate
+import se.haya.skk.core.sync.SyncChanges
+import se.haya.skk.core.sync.SyncCodec
+import se.haya.skk.core.sync.SyncData
+import se.haya.skk.core.sync.SyncMerge
+import se.haya.skk.core.sync.SyncReplica
+import se.haya.skk.dictionary.LocalSyncSnapshot
+import se.haya.skk.sync.drive.DriveAuthException
+import se.haya.skk.sync.drive.DriveDataException
+import se.haya.skk.sync.drive.DriveKeyException
+import se.haya.skk.sync.drive.DriveSession
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.concurrent.ExecutionException
+
+internal class SyncConflictException : Exception()
+
+/** DriveSession がファイル名順で返した復号済み内容を、境界が明確な形で照合します。 */
+internal fun remoteDigest(replicas: List<ByteArray>): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    for (replica in replicas) {
+        digest.update(ByteBuffer.allocate(Int.SIZE_BYTES).putInt(replica.size).array())
+        digest.update(replica)
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+internal fun syncError(error: Exception): SyncError = when (error) {
+    is DriveAuthException -> SyncError.AUTH
+    is DriveKeyException -> SyncError.KEY
+    is DriveDataException, is IllegalArgumentException, is ArithmeticException,
+    is NoSuchElementException -> SyncError.DATA
+    is SyncConflictException -> SyncError.CONFLICT
+    is ExecutionException -> (error.cause as? Exception)?.let(::syncError) ?: SyncError.LOCAL
+    is IOException -> SyncError.NETWORK
+    else -> SyncError.LOCAL
+}
+
+internal class SyncCoordinator(
+    private val snapshot: () -> LocalSyncSnapshot,
+    private val apply: (LocalSyncSnapshot, SyncData, String, ByteArray, Long?) -> Boolean,
+    private val settingsGeneration: () -> Long,
+    private val readSettings: () -> Map<String, String>,
+    private val applySettings: (Map<String, String>, Map<String, String>) -> Unit,
+    private val checkBinding: () -> Unit,
+    private val validateSettings: (Map<String, String>, Map<String, String>) -> Unit,
+) {
+    fun sync(
+        device: String,
+        binding: String,
+        takeShared: Boolean,
+        confirmedRevision: Long,
+        confirmedSettings: String?,
+        confirmedRemote: String?,
+        session: DriveSession,
+    ): Boolean {
+        val remoteBytes = session.readAll()
+        val remote = remoteBytes.map(SyncCodec::decode)
+        val ownBytes = remoteBytes.zip(remote).singleOrNull { it.second.id == device }?.first
+        val original = snapshot()
+        val prior = if (original.accountBinding == binding) {
+            PendingBaseline.decode(checkNotNull(original.baseline)).also {
+                if (it.replica.id != device) throw DriveDataException()
+            }
+        } else null
+        val joining = prior == null
+        val replacing = joining && takeShared
+        if (joining && confirmedRevision !in 0..original.revision) throw SyncConflictException()
+        val unpublished = prior != null && ownBytes?.contentEquals(prior.bytes) != true
+        checkBinding()
+        if (unpublished && prior != null) applySettings(prior.originalSettings, prior.replica.data.settings)
+        val settings = readSettings()
+        if (replacing && (original.revision != confirmedRevision ||
+                SyncScheduler.settingsDigest(settings) != confirmedSettings ||
+                remoteBytes.isEmpty() || remoteDigest(remoteBytes) != confirmedRemote)) throw SyncConflictException()
+
+        val pending = if (unpublished) prior?.registered.orEmpty() else emptyList()
+        val reapply = prior != null && SyncMerge.hasNewDictionaryEpoch(prior.replica, remote)
+        val changes = when {
+            replacing -> SyncChanges()
+            // 初回統合を確認した後の削除・置換・履歴消去も共有側へ反映します。
+            joining -> original.changesSince(confirmedRevision)
+            else -> original.changes.copy(
+                registered = (if (reapply) pending else emptyList()) + original.changes.registered,
+            )
+        }
+        val replica = SyncMerge.merge(device, prior?.replica, original.data.copy(settings = settings),
+            remote, changes, replacing)
+        validateSettings(settings, replica.data.settings)
+        val encoded = SyncCodec.encode(replica)
+        val baseline = PendingBaseline(replica, encoded, pending + changes.registered, settings).encode()
+        checkBinding()
+        // 再確認の読み取り中や SQLite の確定直前に設定が保存された場合も競合として扱います。
+        val expectedGeneration = if (replacing) settingsGeneration() else null
+        if (replacing && readSettings() != settings) throw SyncConflictException()
+        // 先に同期結果を SQLite へ確定します。通信中に入力があった場合は再計算し、
+        // 送信直後の終了でも同じ増分や削除世代を再生成しないようにします。
+        if (!apply(original, replica.data, binding, baseline, expectedGeneration)) {
+            if (replacing) throw SyncConflictException()
+            return false
+        }
+        applySettings(settings, replica.data.settings)
+        checkBinding()
+        if (ownBytes?.contentEquals(encoded) != true) session.publish(device, encoded)
+        return true
+    }
+}
+
+/**
+ * 送信が失敗しても確定済みの変更を再送できます。端末ファイルの内容と照合し、
+ * 未送信の明示登録だけは辞書の世代が変わった際にも保持します。
+ */
+private class PendingBaseline(
+    val replica: SyncReplica,
+    val bytes: ByteArray,
+    val registered: List<Candidate>,
+    val originalSettings: Map<String, String>,
+) {
+    fun encode(): ByteArray {
+        val indices = replica.data.candidates.mapIndexed { index, candidate -> candidate.identity() to index }.toMap()
+        return ByteArrayOutputStream().also { buffer ->
+            DataOutputStream(buffer).use { out ->
+                out.writeInt(bytes.size)
+                out.write(bytes)
+                val records = registered.mapNotNull { indices[it.identity()] }.distinct()
+                out.writeInt(records.size)
+                records.forEach(out::writeInt)
+                out.writeInt(originalSettings.size)
+                originalSettings.toSortedMap().forEach { (key, value) ->
+                    out.text(key)
+                    out.text(value)
+                }
+            }
+        }.toByteArray()
+    }
+
+    private fun Candidate.identity() = copy(sourceId = "personal", ordinal = 0, entryOrder = 0,
+        annotation = null, annotationIsPersonal = false, section = se.haya.skk.core.dictionary.SkkDictionarySection.OKURI_NASI)
+
+    companion object {
+        private fun DataOutputStream.text(value: String) {
+            val bytes = value.toByteArray()
+            require(bytes.size <= SyncCodec.MAX_BYTES)
+            writeInt(bytes.size)
+            write(bytes)
+        }
+
+        private fun DataInputStream.text(): String {
+            val size = readInt()
+            require(size in 0..minOf(available(), SyncCodec.MAX_BYTES))
+            return ByteArray(size).also(::readFully).decodeToString(throwOnInvalidSequence = true)
+        }
+
+        fun decode(baseline: ByteArray): PendingBaseline = try {
+            DataInputStream(baseline.inputStream()).use { input ->
+                val size = input.readInt()
+                require(size in 1..minOf(input.available(), SyncCodec.MAX_BYTES))
+                val bytes = ByteArray(size).also(input::readFully)
+                val replica = SyncCodec.decode(bytes)
+                val count = input.readInt()
+                require(count in 0..replica.data.candidates.size)
+                val candidates = List(count) { replica.data.candidates[input.readInt()] }
+                val settingsCount = input.readInt()
+                require(settingsCount in 0..4096)
+                val settings = List(settingsCount) { input.text() to input.text() }.toMap()
+                require(input.available() == 0)
+                PendingBaseline(replica, bytes, candidates, settings)
+            }
+        } catch (_: Exception) {
+            throw DriveDataException()
+        }
+    }
+}

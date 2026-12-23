@@ -1,0 +1,303 @@
+package se.haya.skk.sync
+
+import org.junit.Assert.*
+import org.junit.Test
+import se.haya.skk.core.PredictionHistoryEntry
+import se.haya.skk.core.dictionary.BackupRecord.Candidate
+import se.haya.skk.core.sync.SyncChanges
+import se.haya.skk.core.sync.SyncData
+import se.haya.skk.dictionary.LocalSyncSnapshot
+import se.haya.skk.dictionary.SyncChangeRevisions
+import se.haya.skk.sync.drive.DriveCrypto
+import se.haya.skk.sync.drive.DriveAuthException
+import se.haya.skk.sync.drive.DriveFile
+import se.haya.skk.sync.drive.DriveSession
+import se.haya.skk.sync.drive.DriveTransport
+import java.io.IOException
+
+class SyncCoordinatorTest {
+    private class MemoryDrive : DriveTransport {
+        val files = mutableMapOf<DriveFile, ByteArray>()
+        var writes = 0
+        var failAfterWrite = false
+        var failBeforeWrite = false
+        override fun list() = files.keys.toSet()
+        override fun read(file: DriveFile) = files.getValue(file)
+        override fun write(name: String, previous: DriveFile?, encrypted: ByteArray) {
+            if (failBeforeWrite) throw IOException()
+            if (previous != null) files.remove(previous)
+            files[DriveFile(name, name, (++writes).toString())] = encrypted
+            if (failAfterWrite) throw IOException()
+        }
+    }
+
+    private val drive = MemoryDrive()
+    private val key = DriveCrypto.generate().let { DriveCrypto.recoveryKey(it, it) }
+    private fun session() = DriveSession(drive, key)
+
+    private class Device(
+        val id: String,
+        data: SyncData,
+    ) {
+        var snapshot = LocalSyncSnapshot(data.copy(settings = emptyMap()), SyncChanges(), 0, null, null)
+        var settings = data.settings
+        var settingsGeneration = 0L
+        var settingsRace: (() -> Unit)? = null
+        var race: (() -> Unit)? = null
+        var authorized = true
+        fun edit(data: SyncData, changes: SyncChanges = SyncChanges()) {
+            snapshot = LocalSyncSnapshot(data, changes, snapshot.revision + 1,
+                snapshot.accountBinding, snapshot.baseline)
+        }
+        fun sync(
+            session: DriveSession,
+            binding: String = "account",
+            takeShared: Boolean = false,
+            confirmedRevision: Long = snapshot.revision,
+            confirmedRemote: String? = if (takeShared) remoteDigest(session.readAll()) else null,
+        ): Boolean = SyncCoordinator(
+            snapshot = { snapshot },
+            apply = { original, merged, bound, baseline, expectedGeneration ->
+                settingsRace?.invoke()
+                settingsRace = null
+                race?.invoke()
+                race = null
+                if (original.revision != snapshot.revision ||
+                    (expectedGeneration != null && expectedGeneration != settingsGeneration)) false else {
+                    snapshot = LocalSyncSnapshot(merged.copy(settings = emptyMap()),
+                        SyncChanges(), snapshot.revision + 1, bound, baseline)
+                    true
+                }
+            },
+            settingsGeneration = { settingsGeneration },
+            readSettings = { settings },
+            applySettings = { original, merged ->
+                settings = settings + merged.filter { (k, _) -> settings[k] == original[k] }
+            },
+            checkBinding = { if (!authorized) throw DriveAuthException() },
+            validateSettings = { _, _ -> },
+        ).sync(id, binding, takeShared, confirmedRevision, SyncScheduler.settingsDigest(settings), confirmedRemote, session)
+    }
+
+    private fun word(text: String) = Candidate("personal", text, 0, text, null, null)
+    private fun history(count: Int) = PredictionHistoryEntry("よみ", "語", null, count, 1, false)
+
+    @Test fun twoDevicesConvergeAndRetriesDoNotDuplicateCounts() {
+        val a = Device("a", SyncData(candidates = listOf(word("a")), history = listOf(history(1))))
+        val b = Device("b", SyncData(candidates = listOf(word("b"))))
+        assertTrue(a.sync(session()))
+        assertTrue(b.sync(session()))
+        assertTrue(a.sync(session()))
+        a.edit(a.snapshot.data.copy(history = listOf(history(2))))
+        drive.failAfterWrite = true
+        assertThrows(IOException::class.java) { a.sync(session()) }
+        drive.failAfterWrite = false
+        assertTrue(a.sync(session()))
+        assertTrue(b.sync(session()))
+        assertEquals(2, b.snapshot.data.history.single().count)
+        assertEquals(setOf("a", "b"), b.snapshot.data.candidates.map { it.text }.toSet())
+        assertEquals(2, drive.files.size)
+    }
+
+    @Test fun casConflictDoesNotPublishOrLoseNewRegistration() {
+        val a = Device("a", SyncData(candidates = listOf(word("a"))))
+        val b = Device("b", SyncData(candidates = listOf(word("b"))))
+        a.sync(session())
+        b.race = { b.edit(SyncData(candidates = listOf(word("b"), word("c")))) }
+        val priorWrites = drive.writes
+        assertFalse(b.sync(session()))
+        assertEquals(priorWrites, drive.writes)
+        assertTrue(b.sync(session()))
+        assertEquals(setOf("a", "b", "c"), b.snapshot.data.candidates.map { it.text }.toSet())
+    }
+
+
+    @Test fun firstMergePropagatesReplacementPerformedAfterConfirmation() {
+        val a = Device("a", SyncData(candidates = listOf(word("shared"))))
+        val b = Device("b", SyncData(candidates = listOf(word("local"))))
+        a.sync(session())
+        val confirmedRevision = b.snapshot.revision
+        b.edit(SyncData(candidates = listOf(word("replacement"))), SyncChanges(replaceDictionary = true))
+        assertTrue(b.sync(session(), confirmedRevision = confirmedRevision))
+        assertTrue(a.sync(session()))
+        assertEquals(listOf("replacement"), a.snapshot.data.candidates.map { it.text })
+        assertEquals(listOf("replacement"), b.snapshot.data.candidates.map { it.text })
+    }
+
+    @Test fun firstMergePropagatesHistoryClearPerformedAfterConfirmation() {
+        val a = Device("a", SyncData(candidates = listOf(word("shared")), history = listOf(history(2))))
+        val b = Device("b", SyncData(history = listOf(history(1))))
+        a.sync(session())
+        val confirmedRevision = b.snapshot.revision
+        b.edit(SyncData(), SyncChanges(clearHistory = true))
+        assertTrue(b.sync(session(), confirmedRevision = confirmedRevision))
+        assertTrue(a.sync(session()))
+        assertTrue(a.snapshot.data.history.isEmpty())
+        assertTrue(b.snapshot.data.history.isEmpty())
+        assertEquals(listOf("shared"), b.snapshot.data.candidates.map { it.text })
+    }
+
+    @Test fun firstMergePropagatesRestorePerformedAfterConfirmation() {
+        val a = Device("a", SyncData(candidates = listOf(word("shared")), history = listOf(history(2))))
+        val b = Device("b", SyncData())
+        a.sync(session())
+        val confirmedRevision = b.snapshot.revision
+        b.edit(SyncData(candidates = listOf(word("restored")), history = listOf(history(1))),
+            SyncChanges(restore = true))
+        assertTrue(b.sync(session(), confirmedRevision = confirmedRevision))
+        assertTrue(a.sync(session()))
+        assertEquals(listOf("restored"), a.snapshot.data.candidates.map { it.text })
+        assertEquals(1, a.snapshot.data.history.single().count)
+    }
+
+
+    @Test fun firstMergeIgnoresPreConfirmationRestoreButRetainsSubsequentHistoryClear() {
+        val a = Device("a", SyncData(candidates = listOf(word("shared")), history = listOf(history(2))))
+        val b = Device("b", SyncData())
+        a.sync(session())
+        b.edit(SyncData(candidates = listOf(word("restored")), history = listOf(history(1))),
+            SyncChanges(restore = true))
+        val confirmedRevision = b.snapshot.revision
+        b.edit(b.snapshot.data.copy(history = emptyList()), SyncChanges(restore = true, clearHistory = true))
+        b.snapshot = b.snapshot.copy(changeRevisions = SyncChangeRevisions(
+            restore = confirmedRevision, clearHistory = b.snapshot.revision))
+        assertTrue(b.sync(session(), confirmedRevision = confirmedRevision))
+        assertTrue(a.sync(session()))
+        assertEquals(setOf("shared", "restored"), a.snapshot.data.candidates.map { it.text }.toSet())
+        assertTrue(a.snapshot.data.history.isEmpty())
+    }
+
+    @Test fun takeSharedRequiresRevisionConfirmationAndRemote() {
+        val a = Device("a", SyncData(candidates = listOf(word("shared"))))
+        val b = Device("b", SyncData(candidates = listOf(word("local"))))
+        a.sync(session())
+        b.edit(SyncData(candidates = listOf(word("local"), word("new"))))
+        val writes = drive.writes
+        assertThrows(SyncConflictException::class.java) {
+            b.sync(session(), takeShared = true, confirmedRevision = 0)
+        }
+        assertEquals(writes, drive.writes)
+        assertEquals(2, b.snapshot.data.candidates.size)
+        assertTrue(b.sync(session(), takeShared = true))
+        assertEquals(listOf("shared"), b.snapshot.data.candidates.map { it.text })
+    }
+
+
+
+    @Test fun takeSharedCasConflictRequiresFreshConfirmation() {
+        val a = Device("a", SyncData(candidates = listOf(word("shared"))))
+        val b = Device("b", SyncData(candidates = listOf(word("local"))))
+        a.sync(session())
+        val confirmedRevision = b.snapshot.revision
+        val confirmedRemote = remoteDigest(session().readAll())
+        b.race = { b.edit(SyncData(candidates = listOf(word("local"), word("new")))) }
+        val writes = drive.writes
+        repeat(2) {
+            assertThrows(SyncConflictException::class.java) {
+                b.sync(session(), takeShared = true, confirmedRevision = confirmedRevision,
+                    confirmedRemote = confirmedRemote)
+            }
+        }
+        assertEquals(setOf("local", "new"), b.snapshot.data.candidates.map { it.text }.toSet())
+        assertEquals(writes, drive.writes)
+        assertTrue(b.sync(session(), takeShared = true))
+        assertEquals(listOf("shared"), b.snapshot.data.candidates.map { it.text })
+    }
+
+
+    @Test fun takeSharedRejectsSettingsSaveAfterFinalReadBeforeDictionaryCommit() {
+        val a = Device("a", SyncData(candidates = listOf(word("shared")), settings = mapOf("key" to "shared")))
+        val b = Device("b", SyncData(candidates = listOf(word("local")), settings = mapOf("key" to "local")))
+        a.sync(session())
+        val original = b.snapshot
+        val writes = drive.writes
+        b.settingsRace = {
+            b.settings = mapOf("key" to "concurrent")
+            b.settingsGeneration++
+        }
+        assertThrows(SyncConflictException::class.java) { b.sync(session(), takeShared = true) }
+        assertEquals(original, b.snapshot)
+        assertEquals(mapOf("key" to "concurrent"), b.settings)
+        assertEquals(writes, drive.writes)
+        assertTrue(b.sync(session(), takeShared = true))
+        assertEquals(listOf("shared"), b.snapshot.data.candidates.map { it.text })
+        assertEquals(mapOf("key" to "shared"), b.settings)
+    }
+
+    @Test fun takeSharedRejectsChangedOrRemovedRemoteAfterPreview() {
+        val a = Device("a", SyncData(candidates = listOf(word("shared"))))
+        val b = Device("b", SyncData(candidates = listOf(word("local"))))
+        a.sync(session())
+        val confirmedRemote = remoteDigest(session().readAll())
+        val original = b.snapshot
+        a.edit(SyncData(candidates = listOf(word("updated"))), SyncChanges(replaceDictionary = true))
+        a.sync(session())
+        val writes = drive.writes
+        assertThrows(SyncConflictException::class.java) {
+            b.sync(session(), takeShared = true, confirmedRemote = confirmedRemote)
+        }
+        assertEquals(original, b.snapshot)
+        assertEquals(writes, drive.writes)
+        drive.files.clear()
+        assertThrows(SyncConflictException::class.java) {
+            b.sync(session(), takeShared = true, confirmedRemote = confirmedRemote)
+        }
+        assertEquals(original, b.snapshot)
+        assertEquals(writes, drive.writes)
+    }
+
+    @Test fun unpublishedRegistrationSurvivesPeerReplacement() {
+        val a = Device("a", SyncData(candidates = listOf(word("old"))))
+        val b = Device("b", SyncData())
+        a.sync(session())
+        b.sync(session())
+        val added = word("new")
+        a.edit(a.snapshot.data.copy(candidates = a.snapshot.data.candidates + added),
+            SyncChanges(registered = listOf(added)))
+        drive.failBeforeWrite = true
+        assertThrows(IOException::class.java) { a.sync(session()) }
+        drive.failBeforeWrite = false
+        b.edit(SyncData(candidates = listOf(word("replacement"))), SyncChanges(replaceDictionary = true))
+        b.sync(session())
+        a.sync(session())
+        b.sync(session())
+        assertEquals(setOf("replacement", "new"), b.snapshot.data.candidates.map { it.text }.toSet())
+    }
+
+
+    @Test fun accountMismatchStopsLocalApplyAndRemotePublish() {
+        val a = Device("a", SyncData(candidates = listOf(word("a"))))
+        a.sync(session())
+        a.edit(a.snapshot.data.copy(candidates = a.snapshot.data.candidates + word("private")))
+        val original = a.snapshot
+        a.authorized = false
+        assertThrows(DriveAuthException::class.java) { a.sync(session()) }
+        assertEquals(original, a.snapshot)
+        assertEquals(1, drive.writes)
+    }
+
+    @Test fun explicitJoinToAnotherAccountIgnoresOldDestructiveMarkers() {
+        val a = Device("a", SyncData(candidates = listOf(word("a"))))
+        a.sync(session())
+        a.edit(SyncData(candidates = listOf(word("local"))), SyncChanges(replaceDictionary = true))
+        val old = drive.files.toMap()
+        drive.files.clear()
+        val b = Device("b", SyncData(candidates = listOf(word("shared"))))
+        b.sync(session(), binding = "other")
+        a.sync(session(), binding = "other")
+        b.sync(session(), binding = "other")
+        assertEquals(setOf("local", "shared"), b.snapshot.data.candidates.map { it.text }.toSet())
+        assertEquals(1, old.size)
+    }
+
+    @Test fun corruptReplicaCannotApplyOrPublish() {
+        val a = Device("a", SyncData(candidates = listOf(word("a"))))
+        a.sync(session())
+        drive.files.values.single().let { it[it.lastIndex] = (it.last().toInt() xor 1).toByte() }
+        val b = Device("b", SyncData())
+        val original = b.snapshot
+        assertThrows(Exception::class.java) { b.sync(session()) }
+        assertEquals(original, b.snapshot)
+        assertEquals(1, drive.writes)
+    }
+}

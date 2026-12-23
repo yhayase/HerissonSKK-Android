@@ -10,6 +10,7 @@ import java.io.IOException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executor
+import java.util.concurrent.FutureTask
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import se.haya.skk.core.CandidateDisplayConfig
@@ -51,6 +52,7 @@ class CustomizationStore internal constructor(
     private val serialExecutor: Executor,
     private val callbackExecutor: Executor,
     private val ownedExecutor: ExecutorService? = null,
+    private val onSaved: () -> Unit = {},
 ) : Closeable {
     @Volatile private var closed = false
     @Volatile private var published: CustomizationStoreStatus =
@@ -74,6 +76,29 @@ class CustomizationStore internal constructor(
 
     val status: CustomizationStoreStatus get() = published
     val snapshot: CustomizationSettings get() = published.settings
+
+    internal fun <T> syncTask(block: (CustomizationStoreStatus) -> T): T {
+        val task = FutureTask { block(published) }
+        synchronized(this) {
+            check(!closed)
+            serialExecutor.execute(task)
+        }
+        return awaitSyncStoreTask(task)
+    }
+
+    internal fun syncUpdate(transform: (CustomizationSettings) -> CustomizationSettings) {
+        syncTask { current ->
+            check(current is CustomizationStoreStatus.Ready)
+            val next = transform(current.settings)
+            if (next != current.settings) {
+                val validated = next.withGeneration(Math.addExact(current.settings.generation, 1))
+                val bytes = CustomizationJson.encode(validated)
+                require(bytes.size <= MAX_FILE_BYTES)
+                file.write(bytes)
+                publish(CustomizationStoreStatus.Ready(validated))
+            }
+        }
+    }
 
     @Synchronized
     fun loadAsync(callback: ((CustomizationStoreStatus) -> Unit)? = null) {
@@ -139,8 +164,11 @@ class CustomizationStore internal constructor(
                 val validated = requested.withGeneration(nextGeneration)
                 val bytes = CustomizationJson.encode(validated)
                 if (bytes.size > MAX_FILE_BYTES) throw InvalidCustomizationFileException()
-                file.write(bytes)
-                publish(CustomizationStoreStatus.Ready(validated))
+                SyncSettings.userMutation {
+                    file.write(bytes)
+                    publish(CustomizationStoreStatus.Ready(validated))
+                }
+                runCatching(onSaved)
                 CustomizationWriteResult.Applied(validated)
             } catch (_: InvalidCustomizationFileException) {
                 CustomizationWriteResult.Failed(CustomizationStoreFailure.INVALID_DATA)
@@ -184,6 +212,7 @@ class CustomizationStore internal constructor(
                 serial,
                 callbackExecutor,
                 serial,
+                { se.haya.skk.sync.SyncScheduler.changed(context.applicationContext) },
             )
         }
     }
@@ -238,7 +267,7 @@ private class AtomicCustomizationFile(path: File) : CustomizationFileAccess {
     }
 }
 
-private object CustomizationJson {
+internal object CustomizationJson {
     private const val SCHEMA_VERSION = 5
     private const val MAX_JSON_DEPTH = 16
     private val ROOT_FIELDS = setOf(

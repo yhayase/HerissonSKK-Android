@@ -13,6 +13,8 @@ import se.haya.skk.core.dictionary.CompleteDictionaryBackupCodec
 import se.haya.skk.core.dictionary.CompleteDictionaryBackupError
 import se.haya.skk.core.dictionary.CompleteDictionaryBackupException
 import java.util.concurrent.Executor
+import java.util.concurrent.FutureTask
+import se.haya.skk.core.sync.SyncData
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import se.haya.skk.core.DictionaryQuery
@@ -72,6 +74,60 @@ class DictionaryManager(
     private val dateZoneProvider: () -> ZoneId = { ZoneId.systemDefault() },
     private val includeBuiltinDates: Boolean = false,
 ) : Closeable, BasicSkkDictionary {
+    private val operations = DictionaryOperationGate(serialExecutor)
+    internal var beforeReplace: (() -> Boolean)? = null
+    internal var onLocalChange: () -> Unit = {}
+
+    private fun notifyLocalChange() {
+        // 同期予約の失敗で確定済みの保存結果を変更しません。
+        runCatching { onLocalChange() }
+    }
+
+    /** ワーカー専用です。通信中も入力由来の保存を受け付けます。 */
+    internal fun <T> withSync(block: () -> T): T = operations.withSync {
+        check(!closed)
+        block()
+    }
+
+    internal fun syncSnapshot(): LocalSyncSnapshot = repository.syncSnapshot()
+
+    internal fun acknowledgeSyncSnapshot(revision: Long, accountBinding: String, baseline: ByteArray): Boolean =
+        repository.acknowledgeSyncSnapshot(revision, accountBinding, baseline)
+
+    internal fun applySyncSnapshot(
+        original: LocalSyncSnapshot, data: SyncData, accountBinding: String, baseline: ByteArray,
+    ): Boolean = applySyncSnapshot(original, data, accountBinding, baseline) { it() }
+
+    internal fun applySyncSnapshot(
+        original: LocalSyncSnapshot, data: SyncData, accountBinding: String, baseline: ByteArray,
+        guard: (() -> Boolean) -> Boolean,
+    ): Boolean {
+        if (!guard {
+                repository.applySyncSnapshot(original.revision, data, accountBinding, baseline, original.data)
+            }) return false
+        // 差分計算はワーカーで完了し、公開だけを通常の保存と直列化します。
+        val reload = FutureTask {
+            val loaded = runCatching { buildPublished() }
+            if (loaded.isFailure) publishRefreshFailure()
+            publish(loaded.getOrThrow())
+        }
+        serialExecutor.execute(reload)
+        // コミット済みなのでキャンセルされても公開終了まで排他を保ちます。
+        var interrupted = false
+        try {
+            while (true) {
+                try {
+                    reload.get()
+                    return true
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
+    }
+
     private data class Published(
         val dictionary: BasicSkkDictionary?,
         val status: DictionaryManagerStatus,
@@ -211,13 +267,13 @@ class DictionaryManager(
         document: SkkDictionaryDocument,
         expectedGeneration: Long? = null,
         callback: (DictionaryManagerWriteResult<DictionarySourceInfo>) -> Unit,
-    ) = writeThenReload(callback) { repository.replacePersonal(document, expectedGeneration) }
+    ) = writeThenReload(callback, personal = true, replace = true) { repository.replacePersonal(document, expectedGeneration) }
 
     fun mergePersonal(
         document: SkkDictionaryDocument,
         expectedGeneration: Long? = null,
         callback: (DictionaryManagerWriteResult<DictionarySourceInfo>) -> Unit,
-    ) = writeThenReload(callback) { repository.mergePersonal(document, expectedGeneration) }
+    ) = writeThenReload(callback, personal = true) { repository.mergePersonal(document, expectedGeneration) }
 
     fun savePersonalCandidate(
         key: String,
@@ -281,13 +337,14 @@ class DictionaryManager(
                 deliver(callback, PersonalWriteResult.Failed(personalWriteFailure(it)))
                 return@execute
             }
+            notifyLocalChange()
             val loaded = runCatching { buildPublished() }
             if (loaded.isSuccess) publish(loaded.getOrThrow()) else publishRefreshFailure()
             deliver(callback, if (loaded.isSuccess) PersonalWriteResult.Applied else PersonalWriteResult.SavedButNotApplied)
         }
     }
 
-    fun clearPredictionHistory(callback: (DictionaryManagerWriteResult<Unit>) -> Unit) = writeThenReload(callback) {
+    fun clearPredictionHistory(callback: (DictionaryManagerWriteResult<Unit>) -> Unit) = writeThenReload(callback, personal = true) {
         repository.clearPredictionHistory()
         invalidateInputContexts()
     }
@@ -310,6 +367,7 @@ class DictionaryManager(
         inputContext: DictionaryInputWriteContext,
         historyTarget: PredictionHistoryTarget? = null,
         section: SkkDictionarySection? = null,
+        explicitlyRegistered: Boolean = false,
         callback: (PersonalWriteResult) -> Unit,
     ) {
         check(!closed) { "辞書管理器は閉じています" }
@@ -328,7 +386,8 @@ class DictionaryManager(
         serialExecutor.execute {
             val saved = runCatching {
                 requireInputWrite(inputContext)
-                repository.promotePersonalCandidate(key, candidate, historyTarget, section = section) {
+                repository.promotePersonalCandidate(key, candidate, historyTarget, section = section,
+                    explicitlyRegistered = explicitlyRegistered) {
                     requireInputWrite(inputContext)
                     personalDataPolicy.accepts(permit)
                 }
@@ -346,6 +405,7 @@ class DictionaryManager(
                 deliver(callback, PersonalWriteResult.Failed(reason))
                 return@execute
             }
+            notifyLocalChange()
             val loaded = runCatching { buildPublished() }
             synchronized(this) {
                 pendingPromotions.remove(promotionId)
@@ -393,6 +453,7 @@ class DictionaryManager(
                 deliver(callback, PersonalWriteResult.Failed(personalWriteFailure(error)))
                 return@execute
             }
+            notifyLocalChange()
             val loaded = runCatching { buildPublished() }
             if (loaded.isSuccess) {
                 publish(loaded.getOrThrow())
@@ -509,11 +570,13 @@ class DictionaryManager(
             finishSettingsDraftCallbacks(id, DictionaryManagerWriteResult.Applied(Unit))
             return
         }
-        serialExecutor.execute {
-            if (runCatching { repository.applySettingsEdits(edits, draft.baselineSystems) }.isFailure) {
+        val replace = edits.any { it is DictionarySettingsEdit.ReplacePersonal }
+        operations.execute(if (replace) beforeReplace else null) { allowed ->
+            if (!allowed || runCatching { repository.applySettingsEdits(edits, draft.baselineSystems) }.isFailure) {
                 finishSettingsDraftCallbacks(id, DictionaryManagerWriteResult.Failed)
                 return@execute
             }
+            if (replace || edits.any { it is DictionarySettingsEdit.MergePersonal }) notifyLocalChange()
             val loaded = runCatching { buildPublished() }
             if (loaded.isSuccess) {
                 publish(loaded.getOrThrow())
@@ -648,9 +711,13 @@ class DictionaryManager(
             return
         }
         try {
-            serialExecutor.execute {
+            operations.execute(beforeReplace) { allowed ->
                 try {
                     if (closed) return@execute
+                    if (!allowed) {
+                        deliver(callback, CompleteBackupResult.Failed(CompleteBackupFailure.IO))
+                        return@execute
+                    }
                     val saved = runCatching { repository.restoreComplete(validated, prepared.expectedRevision) }
                     if (saved.isFailure) {
                         deliver(callback, CompleteBackupResult.Failed(backupFailure(saved.exceptionOrNull()!!)))
@@ -658,6 +725,7 @@ class DictionaryManager(
                     }
                     // コミット直後に旧入力を失効させます。再公開できなくても元へ戻しません。
                     invalidateInputContexts()
+                    notifyLocalChange()
                     val summary = saved.getOrThrow()
                     val loaded = runCatching { buildPublished() }
                     if (loaded.isSuccess) {
@@ -726,7 +794,7 @@ class DictionaryManager(
         settingsDraftCallbacks.clear()
         completedSettingsDrafts.clear()
         published = Published(null, DictionaryManagerStatus.Unavailable(DictionaryUnavailableReason.FAILED))
-        serialExecutor.execute {
+        operations.execute {
             val handles = synchronized(this) { backupHandles.toList() }
             handles.forEach { runCatching { it.close() } }
             repository.close()
@@ -737,15 +805,22 @@ class DictionaryManager(
     @Synchronized
     private fun <T> writeThenReload(
         callback: (DictionaryManagerWriteResult<T>) -> Unit,
+        personal: Boolean = false,
+        replace: Boolean = false,
         write: () -> T,
     ) {
         check(!closed) { "辞書管理器は閉じています" }
-        serialExecutor.execute {
+        operations.execute(if (replace) beforeReplace else null) { allowed ->
+            if (!allowed) {
+                deliver(callback, DictionaryManagerWriteResult.Failed)
+                return@execute
+            }
             val saved = runCatching(write)
             if (saved.isFailure) {
                 deliver(callback, DictionaryManagerWriteResult.Failed)
                 return@execute
             }
+            if (personal) notifyLocalChange()
             val value = saved.getOrThrow()
             val loaded = runCatching { buildPublished() }
             if (loaded.isSuccess) {
@@ -871,7 +946,9 @@ class DictionaryManager(
         ): DictionaryManager {
             val serial = Executors.newSingleThreadExecutor()
             return DictionaryManager(
-                SQLiteDictionaryRepository(context.applicationContext),
+                SQLiteDictionaryRepository(context.applicationContext,
+                    failpoint = DictionaryWriteFailpoint { }, databaseConfigurator = DictionaryDatabaseConfigurator { },
+                    syncEnabled = { se.haya.skk.sync.SyncScheduler.isEnabled(context.applicationContext) }),
                 serial,
                 callbackExecutor,
                 fallbackSystems,

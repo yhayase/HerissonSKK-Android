@@ -1,0 +1,259 @@
+package se.haya.skk.sync
+
+import android.content.Context
+import android.content.SharedPreferences
+import androidx.work.Constraints
+import androidx.work.Data
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.ListenableWorker.Result as WorkResult
+import androidx.work.WorkerParameters
+import se.haya.skk.dictionary.DictionaryRuntime
+import se.haya.skk.settings.SyncSettings
+import se.haya.skk.sync.drive.DriveAccess
+import se.haya.skk.sync.drive.DriveAuthException
+import java.io.IOException
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+enum class SyncError { AUTH, KEY, DATA, NETWORK, LOCAL, CONFLICT }
+
+data class SyncStatus(
+    val enabled: Boolean,
+    val running: Boolean,
+    val lastSuccess: Long?,
+    val error: SyncError?,
+    val account: String?,
+)
+
+@ConsistentCopyVisibility
+data class SyncConfirmation internal constructor(
+    val revision: Long,
+    val settingsDigest: String,
+    val remoteDigest: String,
+    internal val attempt: SyncSetup.Attempt,
+)
+
+/** 画面の再作成後に古い通信が完了しても、別の設定や停止を取り消せないようにします。 */
+internal class SyncSetup {
+    class Attempt(val binding: String)
+    private var current: Attempt? = null
+
+    @Synchronized fun begin(binding: String, enabled: () -> Boolean): Attempt? {
+        if (enabled()) return null
+        return Attempt(binding).also { current = it }
+    }
+
+    @Synchronized fun finish(attempt: Attempt, binding: String, enabled: () -> Boolean, commit: () -> Unit) {
+        if (attempt !== current || attempt.binding != binding || enabled()) throw DriveAuthException()
+        current = null
+        commit()
+    }
+
+    @Synchronized fun disable(stop: () -> Unit) {
+        current = null
+        stop()
+    }
+}
+
+object SyncScheduler {
+    private const val PERIODIC = "drive-sync-periodic"
+    private const val CHANGED = "drive-sync-changed"
+    private const val MANUAL = "drive-sync-manual"
+    private const val GENERATION = "generation"
+    private val lock = SyncSetup()
+    private val workerLock = Any()
+    private val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
+    @Volatile private var running: String? = null
+
+    private fun prefs(context: Context) = context.getSharedPreferences("sync_scheduler", Context.MODE_PRIVATE)
+
+    internal fun isEnabled(context: Context): Boolean = prefs(context).getString(GENERATION, null) != null
+
+    fun status(context: Context): SyncStatus {
+        val prefs = prefs(context)
+        return SyncStatus(
+            enabled = prefs.getString(GENERATION, null) != null,
+            running = running != null && running == prefs.getString(GENERATION, null),
+            lastSuccess = prefs.getLong("lastSuccess", 0).takeIf { it > 0 },
+            error = prefs.getString("error", null)?.let(SyncError::valueOf),
+            account = DriveAccess(context).account(),
+        )
+    }
+
+    fun isLinked(context: Context, binding: String? = DriveAccess(context).binding()): Boolean =
+        binding != null && DictionaryRuntime.get(context).syncSnapshot().accountBinding == binding
+
+    internal fun beginSetup(context: Context, binding: String) =
+        lock.begin(binding) { isEnabled(context) }
+
+    internal fun connect(
+        context: Context,
+        account: String,
+        generated: String?,
+        entered: String,
+        takeShared: Boolean,
+        confirmation: SyncConfirmation,
+    ) {
+        val access = DriveAccess(context)
+        // 通信中にも停止や新しい設定を開始できます。
+        access.preview(account, generated, entered)
+        val binding = access.previewBinding(account, generated, entered)
+        lock.finish(confirmation.attempt, binding, { isEnabled(context) }) {
+            access.storeCredentials(account, generated, entered)
+            enable(context, binding, takeShared, confirmation)
+        }
+    }
+
+    /** 参加方法の確認時点を保存し、未確定のまま入力された変更を上書きしないようにします。 */
+    private fun enable(context: Context, binding: String, takeShared: Boolean, confirmation: SyncConfirmation) {
+        val snapshot = DictionaryRuntime.get(context).syncSnapshot()
+        val prefs = prefs(context)
+        val generation = UUID.randomUUID().toString()
+        val sameBinding = prefs.getString("binding", null) == binding
+        val edit = prefs.edit().putString(GENERATION, generation)
+            .putString("binding", binding)
+            .putBoolean("takeShared", takeShared && snapshot.accountBinding != binding)
+            .putLong("confirmedRevision", confirmation.revision)
+            .putString("confirmedSettings", confirmation.settingsDigest)
+            .putString("confirmedRemote", confirmation.remoteDigest)
+            .remove("error")
+        if (!sameBinding) edit.remove("lastSuccess")
+        if (!prefs.contains("device")) edit.putString("device", UUID.randomUUID().toString())
+        save(edit)
+        val work = WorkManager.getInstance(context)
+        work.enqueueUniquePeriodicWork(PERIODIC, ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE,
+            PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES)
+                .setConstraints(constraints).setInputData(input(generation)).build())
+        manual(context)
+    }
+
+    fun disable(context: Context) = lock.disable {
+        save(prefs(context).edit().remove(GENERATION).remove("error"))
+        val work = WorkManager.getInstance(context)
+        work.cancelUniqueWork(PERIODIC)
+        work.cancelUniqueWork(CHANGED)
+        work.cancelUniqueWork(MANUAL)
+        DriveAccess(context).disconnect()
+    }
+
+    fun changed(context: Context) {
+        val generation = prefs(context).getString(GENERATION, null) ?: return
+        enqueue(context, CHANGED, generation, 30)
+    }
+
+    fun manual(context: Context) {
+        val generation = prefs(context).getString(GENERATION, null) ?: return
+        enqueue(context, MANUAL, generation, 0)
+    }
+
+    private fun input(generation: String): Data = Data.Builder().putString(GENERATION, generation).build()
+
+    private fun enqueue(context: Context, name: String, generation: String, seconds: Long) {
+        WorkManager.getInstance(context).enqueueUniqueWork(name, if (name == MANUAL) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
+            OneTimeWorkRequestBuilder<SyncWorker>().setConstraints(constraints)
+                .setInitialDelay(seconds, TimeUnit.SECONDS).setInputData(input(generation)).build())
+    }
+
+    // 辞書の一括操作と同じゲート内で、共有データが読み取り可能であることを確認します。
+    internal fun validateOnline(context: Context) {
+        val prefs = prefs(context)
+        if (prefs.getString(GENERATION, null) == null) return
+        val access = DriveAccess(context)
+        if (access.binding() != prefs.getString("binding", null)) throw DriveAuthException()
+        access.open().readAll()
+    }
+
+    internal fun run(context: Context, generation: String?): WorkResult = synchronized(workerLock) {
+        val prefs = prefs(context)
+        if (generation == null || generation != prefs.getString(GENERATION, null)) return WorkResult.success()
+        if (prefs.getString("error", null) == SyncError.CONFLICT.name) return WorkResult.failure()
+        running = generation
+        try {
+            val access = DriveAccess(context)
+            val binding = prefs.getString("binding", null) ?: throw DriveAuthException()
+            fun checkCurrent() {
+                if (generation != prefs.getString(GENERATION, null) ||
+                    access.binding() != binding) throw DriveAuthException()
+            }
+            checkCurrent()
+            val device = prefs.getString("device", null) ?: throw IllegalStateException()
+            val manager = DictionaryRuntime.get(context)
+            val completed = manager.withSync {
+                val coordinator = SyncCoordinator(
+                    snapshot = manager::syncSnapshot,
+                    apply = { original, data, account, baseline, expectedGeneration ->
+                        synchronized(lock) {
+                            checkCurrent()
+                            manager.applySyncSnapshot(original, data, account, baseline) { commit ->
+                                if (expectedGeneration == null) commit()
+                                else SyncSettings.withGeneration(expectedGeneration, commit)
+                            }
+                        }
+                    },
+                    settingsGeneration = SyncSettings::generation,
+                    readSettings = { SyncSettings.read(context) },
+                    applySettings = { original, merged ->
+                        synchronized(lock) {
+                            checkCurrent()
+                            SyncSettings.apply(context, original, merged)
+                        }
+                    },
+                    validateSettings = { original, merged -> SyncSettings.validate(context, original, merged) },
+                    checkBinding = ::checkCurrent,
+                )
+                coordinator.sync(
+                    device, binding, prefs.getBoolean("takeShared", false),
+                    prefs.getLong("confirmedRevision", -1),
+                    prefs.getString("confirmedSettings", null),
+                    prefs.getString("confirmedRemote", null),
+                    access.open(),
+                )
+            }
+            if (!completed) return WorkResult.retry()
+            synchronized(lock) {
+                if (generation == prefs.getString(GENERATION, null)) {
+                    save(prefs.edit().remove("error").putLong("lastSuccess", System.currentTimeMillis()))
+                }
+            }
+            WorkResult.success()
+        } catch (error: Exception) {
+            val kind = syncError(error)
+            synchronized(lock) {
+                if (generation != prefs.getString(GENERATION, null)) return WorkResult.success()
+                save(prefs.edit().putString("error", kind.name))
+            }
+            if (kind == SyncError.NETWORK || kind == SyncError.LOCAL) WorkResult.retry()
+            else WorkResult.failure()
+        } finally {
+            running = null
+        }
+    }
+
+    private fun save(edit: SharedPreferences.Editor) {
+        if (!edit.commit()) throw IOException()
+    }
+
+    internal fun settingsDigest(settings: Map<String, String>): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        for ((key, value) in settings.toSortedMap()) {
+            digest.update(key.length.toString().toByteArray())
+            digest.update(0)
+            digest.update(key.toByteArray())
+            digest.update(value.length.toString().toByteArray())
+            digest.update(0)
+            digest.update(value.toByteArray())
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+}
+
+class SyncWorker(context: Context, parameters: WorkerParameters) : Worker(context, parameters) {
+    override fun doWork(): Result = SyncScheduler.run(applicationContext, inputData.getString("generation"))
+}

@@ -77,8 +77,7 @@ class DriveAccess(context: Context) {
         }
     }
 
-    fun connect(account: String, generated: String?, entered: String) {
-        preview(account, generated, entered)
+    internal fun storeCredentials(account: String, generated: String?, entered: String) {
         val key = DriveCrypto.recoveryKey(generated, entered)
         synchronized(lock) {
             val sealed = DriveCrypto.seal(localKey(), account, key.encoded)
