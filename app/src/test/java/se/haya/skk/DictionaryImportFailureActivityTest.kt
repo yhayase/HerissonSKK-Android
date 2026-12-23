@@ -422,6 +422,50 @@ class DictionaryImportFailureActivityTest {
         } finally { controller.destroy() }
     }
 
+    @Test fun `全置換の確定後ゲート待機中に同期が有効になると再確認が必要になる`() {
+        val controller = Robolectric.buildActivity(DictionarySettingsActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            val draft = ReflectionHelpers.getField<DictionarySettingsDraft>(activity, "draft")
+            draft.stagePersonal(se.haya.skk.core.dictionary.SkkDictionaryCodec.parseText("かな /仮名/"), 0, merge = false)
+            val revision = repository.dictionaryRevision()
+            manager.withSync {
+                activity.saveAndClose()
+                activity.getSharedPreferences("sync_scheduler", Activity.MODE_PRIVATE).edit()
+                    .putString("generation", "test").apply()
+            }
+            manager.withSync { }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(revision, repository.dictionaryRevision())
+            assertTrue(status(activity).contains("同期設定が変更"))
+            assertTrue(draft.hasChanges)
+            assertFalse(activity.isFinishing)
+            activity.saveAndClose()
+            assertTrue(checkNotNull(latestMaterialDialog().findViewById<TextView>(android.R.id.message)).text.contains("全端末"))
+        } finally { controller.destroy() }
+    }
+
+    @Test fun `予測履歴の消去確定後ゲート待機中に同期世代が変わると消去しない`() {
+        val controller = Robolectric.buildActivity(DictionarySettingsActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            val prefs = activity.getSharedPreferences("sync_scheduler", Activity.MODE_PRIVATE)
+            prefs.edit().putString("generation", "first").apply()
+            val revision = repository.dictionaryRevision()
+            manager.withSync {
+                activity.confirmClearPredictionHistory()
+                latestMaterialDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                prefs.edit().putString("generation", "second").apply()
+            }
+            manager.withSync { }
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(revision, repository.dictionaryRevision())
+            assertTrue(status(activity).contains("同期設定が変更"))
+        } finally { controller.destroy() }
+    }
+
     private fun status(activity: DictionarySettingsActivity): String =
         activity.findViewById<TextView>(R.id.settings_status).text.toString()
 

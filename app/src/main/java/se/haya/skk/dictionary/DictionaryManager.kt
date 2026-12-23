@@ -267,7 +267,16 @@ class DictionaryManager(
         document: SkkDictionaryDocument,
         expectedGeneration: Long? = null,
         callback: (DictionaryManagerWriteResult<DictionarySourceInfo>) -> Unit,
-    ) = writeThenReload(callback, personal = true, replace = true) { repository.replacePersonal(document, expectedGeneration) }
+    ) = replacePersonal(document, expectedGeneration, { true }, callback)
+
+    internal fun replacePersonal(
+        document: SkkDictionaryDocument,
+        expectedGeneration: Long? = null,
+        consentCurrent: () -> Boolean,
+        callback: (DictionaryManagerWriteResult<DictionarySourceInfo>) -> Unit,
+    ) = writeThenReload(callback, personal = true, replace = true, consentCurrent = consentCurrent) {
+        repository.replacePersonal(document, expectedGeneration)
+    }
 
     fun mergePersonal(
         document: SkkDictionaryDocument,
@@ -344,7 +353,13 @@ class DictionaryManager(
         }
     }
 
-    fun clearPredictionHistory(callback: (DictionaryManagerWriteResult<Unit>) -> Unit) = writeThenReload(callback, personal = true) {
+    fun clearPredictionHistory(callback: (DictionaryManagerWriteResult<Unit>) -> Unit) =
+        clearPredictionHistory({ true }, callback)
+
+    internal fun clearPredictionHistory(
+        consentCurrent: () -> Boolean,
+        callback: (DictionaryManagerWriteResult<Unit>) -> Unit,
+    ) = writeThenReload(callback, personal = true, consentCurrent = consentCurrent) {
         repository.clearPredictionHistory()
         invalidateInputContexts()
     }
@@ -552,8 +567,15 @@ class DictionaryManager(
     }
 
     /** 一回の保存と一回のメタデータ公開を直列化します。公開失敗でも保存済み編集は再実行しません。 */
+    fun applySettingsDraft(id: String, callback: (DictionaryManagerWriteResult<Unit>) -> Unit) =
+        applySettingsDraft(id, { true }, callback)
+
     @Synchronized
-    fun applySettingsDraft(id: String, callback: (DictionaryManagerWriteResult<Unit>) -> Unit) {
+    internal fun applySettingsDraft(
+        id: String,
+        consentCurrent: () -> Boolean,
+        callback: (DictionaryManagerWriteResult<Unit>) -> Unit,
+    ) {
         check(!closed)
         completedSettingsDrafts[id]?.let { result ->
             deliver(callback, result)
@@ -571,8 +593,9 @@ class DictionaryManager(
             return
         }
         val replace = edits.any { it is DictionarySettingsEdit.ReplacePersonal }
-        operations.execute(if (replace) beforeReplace else null) { allowed ->
-            if (!allowed || runCatching { repository.applySettingsEdits(edits, draft.baselineSystems) }.isFailure) {
+        operations.execute(if (replace) replacementCheck(consentCurrent) else null) { allowed ->
+            if (!allowed || (replace && !runCatching(consentCurrent).getOrDefault(false)) ||
+                runCatching { repository.applySettingsEdits(edits, draft.baselineSystems) }.isFailure) {
                 finishSettingsDraftCallbacks(id, DictionaryManagerWriteResult.Failed)
                 return@execute
             }
@@ -586,6 +609,14 @@ class DictionaryManager(
                 finishSettingsDraftCallbacks(id, DictionaryManagerWriteResult.SavedButNotApplied(Unit))
             }
         }
+    }
+
+    /** 再生成した画面の通知先だけを追加し、失敗済みの保存を再実行しません。 */
+    @Synchronized
+    internal fun reattachSettingsDraft(id: String, callback: (DictionaryManagerWriteResult<Unit>) -> Unit) {
+        val pending = settingsDraftCallbacks[id]
+        if (pending != null) pending += callback
+        else deliver(callback, completedSettingsDrafts.remove(id) ?: DictionaryManagerWriteResult.Failed)
     }
 
     private fun finishSettingsDraftCallbacks(id: String, result: DictionaryManagerWriteResult<Unit>) {
@@ -699,9 +730,15 @@ class DictionaryManager(
     }
 
     /** 確認済み候補を一度だけ消費します。保存済みの再試行は loadAsync で行います。 */
-    @Synchronized
     fun restoreComplete(
         prepared: PreparedDictionaryRestore,
+        callback: (CompleteBackupResult<RestoreSummary>) -> Unit,
+    ) = restoreComplete(prepared, { true }, callback)
+
+    @Synchronized
+    internal fun restoreComplete(
+        prepared: PreparedDictionaryRestore,
+        consentCurrent: () -> Boolean,
         callback: (CompleteBackupResult<RestoreSummary>) -> Unit,
     ) {
         check(!closed) { "辞書管理器は閉じています" }
@@ -711,9 +748,13 @@ class DictionaryManager(
             return
         }
         try {
-            operations.execute(beforeReplace) { allowed ->
+            operations.execute(replacementCheck(consentCurrent)) { allowed ->
                 try {
                     if (closed) return@execute
+                    if (!runCatching(consentCurrent).getOrDefault(false)) {
+                        deliver(callback, CompleteBackupResult.Failed(CompleteBackupFailure.CONFLICT))
+                        return@execute
+                    }
                     if (!allowed) {
                         deliver(callback, CompleteBackupResult.Failed(CompleteBackupFailure.IO))
                         return@execute
@@ -802,16 +843,21 @@ class DictionaryManager(
         }
     }
 
+    // 待機中に同期設定が変わったら通信を省き、通信後にも保存直前に再確認します。
+    private fun replacementCheck(consentCurrent: () -> Boolean): (() -> Boolean)? =
+        beforeReplace?.let { checkOnline -> { consentCurrent() && checkOnline() } }
+
     @Synchronized
     private fun <T> writeThenReload(
         callback: (DictionaryManagerWriteResult<T>) -> Unit,
         personal: Boolean = false,
         replace: Boolean = false,
+        consentCurrent: () -> Boolean = { true },
         write: () -> T,
     ) {
         check(!closed) { "辞書管理器は閉じています" }
-        operations.execute(if (replace) beforeReplace else null) { allowed ->
-            if (!allowed) {
+        operations.execute(if (replace) replacementCheck(consentCurrent) else null) { allowed ->
+            if (!allowed || !runCatching(consentCurrent).getOrDefault(false)) {
                 deliver(callback, DictionaryManagerWriteResult.Failed)
                 return@execute
             }

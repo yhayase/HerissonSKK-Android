@@ -151,7 +151,7 @@ class CompleteDictionaryBackupActivityTest {
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertEquals(revision + 1, repository.dictionaryRevision())
         assertTrue(status(activity).contains("復元し、入力へ反映"))
-        ReflectionHelpers.callInstanceMethod<Unit>(activity, "applyRestore")
+        ReflectionHelpers.callInstanceMethod<Unit>(activity, "applyRestore", ReflectionHelpers.ClassParameter.from(String::class.java, null))
         assertEquals(revision + 1, repository.dictionaryRevision())
     }
 
@@ -193,6 +193,25 @@ class CompleteDictionaryBackupActivityTest {
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertEquals(revision, repository.dictionaryRevision())
         assertTrue(status(activity).contains("Google Drive"))
+        assertTrue(action(activity, CompleteDictionaryBackupFragment.KEY_RESTORE).isEnabled)
+    }
+
+    @Test fun `復元を確定してゲートを待つ間に同期が有効になると復元しない`() {
+        val activity = start()
+        val prepared = prepare()
+        val revision = repository.dictionaryRevision()
+        manager.withSync {
+            showPreview(activity, prepared)
+            val warning = org.robolectric.shadows.ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
+            warning.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            context.getSharedPreferences("sync_scheduler", Activity.MODE_PRIVATE).edit()
+                .putString("generation", "test").apply()
+        }
+        manager.withSync { }
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(revision, repository.dictionaryRevision())
+        assertTrue(status(activity).contains("同期設定が変更"))
         assertTrue(action(activity, CompleteDictionaryBackupFragment.KEY_RESTORE).isEnabled)
     }
 

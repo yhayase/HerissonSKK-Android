@@ -149,8 +149,8 @@ class CompleteDictionaryBackupActivity : SettingsPageActivity() {
         if (!active) { value.close(); return }
         prepared = value
         val summary = value.summary
-        val syncEnabled = SyncScheduler.status(this).enabled
-        val syncWarning = if (syncEnabled)
+        val syncGeneration = SyncScheduler.generation(this)
+        val syncWarning = if (syncGeneration != null)
             "\n\n同期する全端末の個人辞書、候補順、使用履歴と予測履歴が置き換わります。追加のシステム辞書とその設定、非表示指定の復元はこの端末だけに反映されます。復元には Google Drive への接続が必要です。"
         else ""
         preview = MaterialAlertDialogBuilder(this)
@@ -159,8 +159,8 @@ class CompleteDictionaryBackupActivity : SettingsPageActivity() {
             .setNegativeButton(android.R.string.cancel) { _, _ -> cancelPreview() }
             .setOnCancelListener { cancelPreview() }
             .setPositiveButton("辞書全体を置き換える") { _, _ ->
-                if (!syncEnabled && SyncScheduler.status(this).enabled) showPreview(value)
-                else applyRestore()
+                if (SyncScheduler.generation(this) != syncGeneration) showPreview(value)
+                else applyRestore(syncGeneration)
             }
             .show()
     }
@@ -173,20 +173,24 @@ class CompleteDictionaryBackupActivity : SettingsPageActivity() {
         showStatus("復元を取り消しました。辞書は変更していません。")
     }
 
-    private fun applyRestore() {
+    private fun applyRestore(syncGeneration: String?) {
         val value = prepared ?: return
         prepared = null
         preview = null
         showStatus("辞書全体を復元しています。")
-        val syncEnabled = SyncScheduler.status(this).enabled
-        manager.restoreComplete(value) { result ->
+        val app = applicationContext
+        manager.restoreComplete(value, consentCurrent = { SyncScheduler.generation(app) == syncGeneration }) { result ->
             if (active) {
                 setBusy(false)
                 showStatus(when (result) {
                     is CompleteBackupResult.Applied -> "辞書全体を復元し、入力へ反映しました。"
                     is CompleteBackupResult.SavedButNotApplied -> "復元は保存済みですが、入力への反映に失敗しました。「保存済みの辞書を入力へ再反映」を選択してください。復元の再適用は不要です。"
                     is CompleteBackupResult.Failed -> failureMessage(result.reason) +
-                        (if (syncEnabled) " 復元には Google Drive への接続が必要です。同期の設定と接続状態を確認してください。" else "") +
+                        (when {
+                            SyncScheduler.generation(this) != syncGeneration -> " 同期設定が変更されました。復元の影響をもう一度確認してください。"
+                            syncGeneration != null -> " 復元には Google Drive への接続が必要です。同期の設定と接続状態を確認してください。"
+                            else -> ""
+                        }) +
                         " 復元元を選択し直してください。"
                 })
             }

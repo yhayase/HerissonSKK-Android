@@ -70,6 +70,9 @@ class DictionarySettingsActivity : SettingsPageActivity() {
     private var importFailureMessage: String? = null
     private var importInProgress = false
     private var draft: DictionarySettingsDraft? = null
+    private var submittedSyncGeneration: String? = null
+    private var draftSubmissionPending = false
+    private var requiresDraftReconfirmation = false
     private var networkCancellation: NetworkDictionaryCancellation? = null
     private var suppressions: CandidateSuppressionSnapshot? = null
 
@@ -82,6 +85,8 @@ class DictionarySettingsActivity : SettingsPageActivity() {
             ?: SkkDictionaryEncoding.AUTO
         val restoredDraftId = savedInstanceState?.getString(STATE_DRAFT)
         draft = restoredDraftId?.let(manager::settingsDraft)
+        submittedSyncGeneration = savedInstanceState?.getString(STATE_SYNC_GENERATION)
+        requiresDraftReconfirmation = savedInstanceState?.getBoolean(STATE_DRAFT_RECONFIRMATION) == true
         val restoredCompletion = if (draft == null) restoredDraftId?.let(manager::consumeSettingsDraftCompletion) else null
         pickerState = DictionaryPickerState.restore(savedInstanceState?.getString(STATE_PICKER))
         restorePendingImport(savedInstanceState)
@@ -105,8 +110,13 @@ class DictionarySettingsActivity : SettingsPageActivity() {
 
         setBusy(pickerState.isPending)
         subscription = manager.observe { status -> if (active) handleManagerStatus(status) }
-        if (draft?.id?.let(manager::isSettingsDraftApplying) == true) {
-            applyDraft()
+        if (restoredDraftId != null && restoredCompletion == null &&
+            (savedInstanceState?.getBoolean(STATE_DRAFT_SUBMISSION_PENDING) == true || manager.isSettingsDraftApplying(restoredDraftId))
+        ) {
+            draftSubmissionPending = true
+            setBusy(true)
+            setStatus(R.string.dictionary_applying)
+            manager.reattachSettingsDraft(restoredDraftId, ::onDraftApplied)
         } else {
             (restoredCompletion ?: restoredDraftId?.let(manager::consumeSettingsDraftCompletion))?.let(::onDraftApplied)
         }
@@ -126,6 +136,9 @@ class DictionarySettingsActivity : SettingsPageActivity() {
         outState.putBoolean(STATE_IMPORT_IN_PROGRESS, importInProgress)
         outState.putString(STATE_ENCODING_SELECTION, encodingSelection.name)
         draft?.id?.let { outState.putString(STATE_DRAFT, it) }
+        outState.putString(STATE_SYNC_GENERATION, submittedSyncGeneration)
+        outState.putBoolean(STATE_DRAFT_SUBMISSION_PENDING, draftSubmissionPending)
+        outState.putBoolean(STATE_DRAFT_RECONFIRMATION, requiresDraftReconfirmation)
         super.onSaveInstanceState(outState)
     }
 
@@ -146,25 +159,36 @@ class DictionarySettingsActivity : SettingsPageActivity() {
         if (busy) return
         val current = draft ?: run { finish(); return }
         if (!current.hasChanges) { finish(); return }
-        if (!manager.isSettingsDraftApplying(current.id) &&
-            current.snapshot().any { it is DictionarySettingsEdit.ReplacePersonal } &&
-            SyncScheduler.status(this).enabled
+        val syncGeneration = SyncScheduler.generation(this)
+        if (current.snapshot().any { it is DictionarySettingsEdit.ReplacePersonal } &&
+            (syncGeneration != null || requiresDraftReconfirmation)
         ) {
             MaterialAlertDialogBuilder(this)
-                .setTitle("同期する個人辞書を全置換しますか？")
-                .setMessage("同期する全端末の個人辞書と候補順が置き換わります。従来の候補使用履歴と予測履歴は保持されます。オフラインの端末で未同期の変更がある場合、明示的に新規登録した候補だけが引き継がれます。既存の候補を残したい場合はマージを選んでください。全置換には Google Drive への接続が必要です。")
+                .setTitle(if (syncGeneration != null) "同期する個人辞書を全置換しますか？" else "個人辞書を全置換しますか？")
+                .setMessage(if (syncGeneration != null)
+                    "同期する全端末の個人辞書と候補順が置き換わります。従来の候補使用履歴と予測履歴は保持されます。オフラインの端末で未同期の変更がある場合、明示的に新規登録した候補だけが引き継がれます。既存の候補を残したい場合はマージを選んでください。全置換には Google Drive への接続が必要です。"
+                else "同期設定が変更されました。この端末の個人辞書を全置換します。")
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton("全置換する") { _, _ -> submitDraft(current) }
+                .setPositiveButton("全置換する") { _, _ ->
+                    if (SyncScheduler.generation(this) != syncGeneration) {
+                        requiresDraftReconfirmation = true
+                        applyDraft()
+                    } else submitDraft(current, syncGeneration)
+                }
                 .show()
             return
         }
-        submitDraft(current)
+        submitDraft(current, syncGeneration)
     }
 
-    private fun submitDraft(current: DictionarySettingsDraft) {
+    private fun submitDraft(current: DictionarySettingsDraft, syncGeneration: String?) {
+        submittedSyncGeneration = syncGeneration
+        draftSubmissionPending = true
+        requiresDraftReconfirmation = false
+        val app = applicationContext
         setBusy(true)
         setStatus(R.string.dictionary_applying)
-        manager.applySettingsDraft(current.id, ::onDraftApplied)
+        manager.applySettingsDraft(current.id, consentCurrent = { SyncScheduler.generation(app) == syncGeneration }, callback = ::onDraftApplied)
     }
 
     public override fun discardAndClose() {
@@ -175,6 +199,7 @@ class DictionarySettingsActivity : SettingsPageActivity() {
 
     private fun onDraftApplied(result: DictionaryManagerWriteResult<Unit>) {
         if (!active) return
+        draftSubmissionPending = false
         setBusy(false)
         showWriteResult(result)
         when (result) {
@@ -194,12 +219,20 @@ class DictionarySettingsActivity : SettingsPageActivity() {
                     .show()
             }
             DictionaryManagerWriteResult.Failed -> {
-                if (draft?.snapshot()?.any { it is DictionarySettingsEdit.ReplacePersonal } == true &&
-                    SyncScheduler.status(this).enabled
-                ) {
-                    importFailureMessage = getString(R.string.dictionary_apply_failed) +
-                        " 全置換には Google Drive への接続が必要です。同期の設定と接続状態を確認してください。"
-                    setStatusText(importFailureMessage)
+                if (draft?.snapshot()?.any { it is DictionarySettingsEdit.ReplacePersonal } == true) {
+                    val currentGeneration = SyncScheduler.generation(this)
+                    requiresDraftReconfirmation = currentGeneration != submittedSyncGeneration
+                    val guidance = when {
+                        requiresDraftReconfirmation ->
+                            " 同期設定が変更されました。置換の影響を確認して、もう一度適用してください。"
+                        currentGeneration != null ->
+                            " 全置換には Google Drive への接続が必要です。同期の設定と接続状態を確認してください。"
+                        else -> ""
+                    }
+                    if (guidance.isNotEmpty()) {
+                        importFailureMessage = getString(R.string.dictionary_apply_failed) + guidance
+                        setStatusText(importFailureMessage)
+                    }
                 }
             }
         }
@@ -534,26 +567,30 @@ class DictionarySettingsActivity : SettingsPageActivity() {
 
     internal fun confirmClearPredictionHistory() {
         if (busy) return
-        val syncEnabled = SyncScheduler.status(this).enabled
+        val syncGeneration = SyncScheduler.generation(this)
+        val app = applicationContext
         MaterialAlertDialogBuilder(this)
             .setTitle("予測履歴を消去しますか？")
-            .setMessage(if (syncEnabled)
+            .setMessage(if (syncGeneration != null)
                 "同期する全端末の予測履歴が消去され、元に戻せません。他の端末が消去の指示を受け取るまでに記録した予測履歴も消去されます。個人辞書と従来の変換候補の使用履歴は残ります。"
             else "すぐに消去され、元に戻せません。個人辞書と従来の変換候補の使用履歴は残ります。")
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton("消去する") { _, _ ->
-                if (!syncEnabled && SyncScheduler.status(this).enabled) {
+                if (SyncScheduler.generation(this) != syncGeneration) {
                     confirmClearPredictionHistory()
                     return@setPositiveButton
                 }
                 setBusy(true)
-                manager.clearPredictionHistory { result ->
+                manager.clearPredictionHistory(consentCurrent = { SyncScheduler.generation(app) == syncGeneration }) { result ->
                     if (!active) return@clearPredictionHistory
                     setBusy(false)
                     setStatusText(when (result) {
                         is DictionaryManagerWriteResult.Applied -> "予測履歴を消去しました。"
                         is DictionaryManagerWriteResult.SavedButNotApplied -> "消去しましたが、辞書を再読み込みできませんでした。"
-                        DictionaryManagerWriteResult.Failed -> "予測履歴を消去できませんでした。"
+                        DictionaryManagerWriteResult.Failed ->
+                            if (SyncScheduler.generation(this) != syncGeneration)
+                                "同期設定が変更されたため予測履歴を消去できませんでした。もう一度消去の影響を確認してください。"
+                            else "予測履歴を消去できませんでした。"
                     })
                 }
             }
@@ -992,6 +1029,9 @@ class DictionarySettingsActivity : SettingsPageActivity() {
         private const val STATE_IMPORT_ERROR = "dictionary.import.error"
         private const val STATE_IMPORT_IN_PROGRESS = "dictionary.import.in_progress"
         private const val STATE_ENCODING_SELECTION = "dictionary.encoding.selection"
+        private const val STATE_DRAFT_RECONFIRMATION = "dictionary.draft.reconfirmation"
+        private const val STATE_DRAFT_SUBMISSION_PENDING = "dictionary.draft.submission.pending"
+        private const val STATE_SYNC_GENERATION = "dictionary.sync.generation"
         private const val STATE_DRAFT = "dictionary.settings.draft"
         const val EXTRA_INITIAL_S_DICTIONARY = "se.haya.skk.extra.INITIAL_S_DICTIONARY"
         internal var managerFactoryForTest: ((DictionarySettingsActivity) -> DictionaryManager)? = null

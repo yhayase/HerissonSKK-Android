@@ -105,4 +105,95 @@ class DictionarySyncGateTest {
         sync.get(5, SECONDS)
         assertEquals(0L, entered.count)
     }
+
+    @Test fun `同期設定の変更前に確認した消去と置換と復元を待機解除後に実行しない`() {
+        val restore = prepareRestore()
+        val before = manager.syncSnapshot()
+        val input = manager.captureInputWriteContext()
+        val draft = manager.createSettingsDraft(emptyList())
+        val document = SkkDictionaryCodec.parseText("こ /子/")
+        draft.stagePersonal(document, 0, merge = false)
+        var generation: Long? = null
+        val confirmed = generation
+        val consentCurrent = { generation == confirmed }
+        val failures = CountDownLatch(5)
+        var checks = 0
+        manager.beforeReplace = { checks++; true }
+        manager.withSync {
+            manager.clearPredictionHistory(consentCurrent) {
+                if (it == DictionaryManagerWriteResult.Failed) failures.countDown()
+            }
+            manager.replacePersonal(document, 0, consentCurrent) {
+                if (it == DictionaryManagerWriteResult.Failed) failures.countDown()
+            }
+            manager.applySettingsDraft(draft.id, consentCurrent) {
+                if (it == DictionaryManagerWriteResult.Failed) failures.countDown()
+            }
+            manager.reattachSettingsDraft(draft.id) {
+                if (it == DictionaryManagerWriteResult.Failed) failures.countDown()
+            }
+            manager.restoreComplete(restore, consentCurrent) {
+                if (it == CompleteBackupResult.Failed(CompleteBackupFailure.CONFLICT)) failures.countDown()
+            }
+            generation = 1L
+        }
+        assertTrue(failures.await(5, SECONDS))
+        assertEquals(0, checks)
+        assertEquals(before.revision, manager.syncSnapshot().revision)
+        assertTrue(manager.isInputWriteContextCurrent(input))
+        val reattached = CountDownLatch(1)
+        manager.reattachSettingsDraft(draft.id) {
+            if (it == DictionaryManagerWriteResult.Failed) reattached.countDown()
+        }
+        assertTrue(reattached.await(5, SECONDS))
+        assertEquals(0, checks)
+    }
+
+    @Test fun `通信確認に成功してもその間に同期設定が変われば置換と復元を拒否する`() {
+        val restore = prepareRestore()
+        val revision = manager.syncSnapshot().revision
+        val input = manager.captureInputWriteContext()
+        val document = SkkDictionaryCodec.parseText("こ /子/")
+        val draft = manager.createSettingsDraft(emptyList())
+        draft.stagePersonal(document, 0, merge = false)
+        val generation = java.util.concurrent.atomic.AtomicInteger()
+        manager.beforeReplace = { generation.incrementAndGet(); true }
+
+        fun verify(write: (() -> Boolean, () -> Unit) -> Unit) {
+            val confirmed = generation.get()
+            val rejected = CountDownLatch(1)
+            write({ generation.get() == confirmed }, { rejected.countDown() })
+            assertTrue(rejected.await(5, SECONDS))
+            assertEquals(confirmed + 1, generation.get())
+            assertEquals(revision, manager.syncSnapshot().revision)
+            assertTrue(manager.isInputWriteContextCurrent(input))
+        }
+
+        verify { consent, rejected ->
+            manager.replacePersonal(document, 0, consent) {
+                if (it == DictionaryManagerWriteResult.Failed) rejected()
+            }
+        }
+        verify { consent, rejected ->
+            manager.applySettingsDraft(draft.id, consent) {
+                if (it == DictionaryManagerWriteResult.Failed) rejected()
+            }
+        }
+        verify { consent, rejected ->
+            manager.restoreComplete(restore, consent) {
+                if (it == CompleteBackupResult.Failed(CompleteBackupFailure.CONFLICT)) rejected()
+            }
+        }
+    }
+
+    private fun prepareRestore(): PreparedDictionaryRestore {
+        val backup = java.io.ByteArrayOutputStream()
+        repository.writeCompleteBackup(backup, emptyList(), "test")
+        val prepared = java.util.concurrent.CompletableFuture<PreparedDictionaryRestore>()
+        manager.prepareCompleteRestore(context, { backup.toByteArray().inputStream() }) {
+            if (it is CompleteBackupResult.Applied) prepared.complete(it.value)
+            else prepared.completeExceptionally(IllegalStateException(it.toString()))
+        }
+        return prepared.get(5, SECONDS)
+    }
 }
