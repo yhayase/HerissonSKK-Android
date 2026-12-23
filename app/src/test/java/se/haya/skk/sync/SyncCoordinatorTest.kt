@@ -85,6 +85,34 @@ class SyncCoordinatorTest {
     private fun word(text: String) = Candidate("personal", text, 0, text, null, null)
     private fun history(count: Int) = PredictionHistoryEntry("よみ", "語", null, count, 1, false)
 
+    @Test fun clearAfterPublishedRegistrationRespectsPeerReplacement() = clearBeforeReplacement(true)
+
+    @Test fun clearAfterFailedUploadPreservesPendingRegistration() = clearBeforeReplacement(false)
+
+    private fun clearBeforeReplacement(published: Boolean) {
+        val a = Device("a", SyncData(history = listOf(history(1))))
+        val b = Device("b", SyncData())
+        a.sync(session())
+        b.sync(session())
+        val added = word("new")
+        a.edit(a.snapshot.data.copy(candidates = listOf(added)), SyncChanges(registered = listOf(added)))
+        drive.failBeforeWrite = !published
+        if (published) a.sync(session()) else assertThrows(IOException::class.java) { a.sync(session()) }
+        drive.failBeforeWrite = false
+        repeat(2) {
+            a.edit(a.snapshot.data.copy(history = emptyList()), SyncChanges(clearHistory = true))
+            a.snapshot = a.snapshot.copy(baseline = PendingBaseline.decode(a.snapshot.baseline!!).withoutHistory())
+        }
+        b.edit(b.snapshot.data.copy(candidates = listOf(word("replacement"))), SyncChanges(replaceDictionary = true))
+        b.sync(session())
+        assertTrue(b.snapshot.data.history.isNotEmpty())
+        a.sync(session())
+        b.sync(session())
+        assertTrue(b.snapshot.data.history.isEmpty())
+        val expected = if (published) setOf("replacement") else setOf("replacement", "new")
+        assertEquals(expected, b.snapshot.data.candidates.map { it.text }.toSet())
+    }
+
     @Test fun twoDevicesConvergeAndRetriesDoNotDuplicateCounts() {
         val a = Device("a", SyncData(candidates = listOf(word("a")), history = listOf(history(1))))
         val b = Device("b", SyncData(candidates = listOf(word("b"))))

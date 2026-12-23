@@ -72,9 +72,9 @@ internal class SyncCoordinator(
         val joining = prior == null
         val replacing = joining && takeShared
         if (joining && confirmedRevision !in 0..original.revision) throw SyncConflictException()
-        val unpublished = prior != null && ownBytes?.contentEquals(prior.bytes) != true
+        val unpublished = prior != null && !prior.matches(ownBytes)
         checkBinding()
-        if (unpublished && prior != null) applySettings(prior.originalSettings, prior.replica.data.settings)
+        if (unpublished) applySettings(prior.originalSettings, prior.replica.data.settings)
         val settings = readSettings()
         if (replacing && (original.revision != confirmedRevision ||
                 SyncScheduler.settingsDigest(settings) != confirmedSettings ||
@@ -84,7 +84,7 @@ internal class SyncCoordinator(
         // 削除後の新たな明示登録は今回の変更に含まれるため、そのまま保持します。
         val pending = if (unpublished && !original.changes.replaceDictionary && !original.changes.restore) {
             val deleted = original.changes.deleted.mapTo(hashSetOf()) { it.identity() }
-            prior?.registered.orEmpty().filterNot { it.identity() in deleted }
+            prior.registered.filterNot { it.identity() in deleted }
         } else emptyList()
         val reapply = prior != null && SyncMerge.hasNewDictionaryEpoch(prior.replica, remote)
         val changes = when {
@@ -121,16 +121,31 @@ internal class SyncCoordinator(
  * 送信が失敗しても確定済みの変更を再送できます。端末ファイルの内容と照合し、
  * 未送信の明示登録だけは辞書の世代が変わった際にも保持します。
  */
-private class PendingBaseline(
+internal class PendingBaseline(
     val replica: SyncReplica,
-    val bytes: ByteArray,
+    private val bytes: ByteArray,
     val registered: List<Candidate>,
     val originalSettings: Map<String, String>,
+    private val originalDigest: ByteArray? = null,
 ) {
+    fun matches(remote: ByteArray?): Boolean = remote != null &&
+        if (originalDigest == null) bytes.contentEquals(remote) else originalDigest.contentEquals(digest(remote))
+
+    // 消去を繰り返しても、送信の成否は消去前に送信を試みた内容で判定します。
+    fun withoutHistory(): ByteArray {
+        val cleared = replica.withoutHistory()
+        return PendingBaseline(cleared, SyncCodec.encode(cleared), registered, originalSettings,
+            originalDigest ?: digest(bytes)).encode()
+    }
+
     fun encode(): ByteArray {
         val indices = replica.data.candidates.mapIndexed { index, candidate -> candidate.identity() to index }.toMap()
         return ByteArrayOutputStream().also { buffer ->
             DataOutputStream(buffer).use { out ->
+                if (originalDigest != null) {
+                    out.writeInt(CLEARED)
+                    out.write(originalDigest)
+                }
                 out.writeInt(bytes.size)
                 out.write(bytes)
                 val records = registered.mapNotNull { indices[it.identity()] }.distinct()
@@ -146,6 +161,10 @@ private class PendingBaseline(
     }
 
     companion object {
+        // 通常形式は正のバイト数で始まるため、履歴消去済みのローカル形式だけを識別できます。
+        private const val CLEARED = -1
+        private fun digest(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
+
         private fun DataOutputStream.text(value: String) {
             val bytes = value.toByteArray()
             require(bytes.size <= SyncCodec.MAX_BYTES)
@@ -161,7 +180,9 @@ private class PendingBaseline(
 
         fun decode(baseline: ByteArray): PendingBaseline = try {
             DataInputStream(baseline.inputStream()).use { input ->
-                val size = input.readInt()
+                val header = input.readInt()
+                val digest = if (header == CLEARED) ByteArray(32).also(input::readFully) else null
+                val size = if (digest == null) header else input.readInt()
                 require(size in 1..minOf(input.available(), SyncCodec.MAX_BYTES))
                 val bytes = ByteArray(size).also(input::readFully)
                 val replica = SyncCodec.decode(bytes)
@@ -172,7 +193,7 @@ private class PendingBaseline(
                 require(settingsCount in 0..4096)
                 val settings = List(settingsCount) { input.text() to input.text() }.toMap()
                 require(input.available() == 0)
-                PendingBaseline(replica, bytes, candidates, settings)
+                PendingBaseline(replica, bytes, candidates, settings, digest)
             }
         } catch (_: Exception) {
             throw DriveDataException()

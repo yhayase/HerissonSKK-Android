@@ -25,6 +25,8 @@ import se.haya.skk.core.dictionary.SkkDictionaryEncoding
 import se.haya.skk.core.sync.SyncCodec
 import se.haya.skk.core.sync.SyncMerge
 import se.haya.skk.core.sync.SyncData
+import se.haya.skk.sync.PendingBaseline
+import se.haya.skk.sync.drive.DriveDataException
 import java.util.UUID
 
 @RunWith(RobolectricTestRunner::class)
@@ -34,6 +36,46 @@ class LocalSyncRepositoryTest {
     private val name = "sync-${UUID.randomUUID()}.db"
 
     @After fun cleanup() { context.deleteDatabase(name) }
+
+    @Test fun `同期用の履歴を消去できないときは消去全体を取り消す`() {
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            repository.recordPredictionHistory("かな", "カナ", null, true) { true }
+            val initial = repository.syncSnapshot()
+            assertTrue(repository.applySyncSnapshot(initial.revision, initial.data, "account", byteArrayOf(1)))
+            val before = repository.syncSnapshot()
+            assertThrows(DriveDataException::class.java) { repository.clearPredictionHistory() }
+            val after = repository.syncSnapshot()
+            assertEquals(before.data.history, after.data.history)
+            assertEquals(before.revision, after.revision)
+            assertFalse(after.changes.clearHistory)
+        }
+    }
+
+    @Test fun `同期停止中でも消去後の再起動時には同期用の履歴と接尾辞も残らない`() {
+        val uploaded = SQLiteDictionaryRepository(context, name).use { repository ->
+            repository.recordPredictionHistory("かな", "カナ", "前", true, suffix = "甲😀乙") { true }
+            val snapshot = repository.syncSnapshot()
+            val replica = SyncMerge.merge("local", null, snapshot.data, emptyList(), snapshot.changes)
+            val bytes = SyncCodec.encode(replica)
+            val baseline = PendingBaseline(replica, bytes, emptyList(), mapOf("key" to "value")).encode()
+            assertTrue(baseline.decodeToString().contains("甲😀乙"))
+            assertTrue(repository.applySyncSnapshot(snapshot.revision, replica.data, "account", baseline))
+            repeat(2) { repository.clearPredictionHistory() }
+            bytes
+        }
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            val snapshot = repository.syncSnapshot()
+            assertEquals("account", snapshot.accountBinding)
+            assertTrue(snapshot.changes.clearHistory)
+            assertTrue(snapshot.data.history.isEmpty())
+            val bytes = checkNotNull(snapshot.baseline)
+            assertFalse(bytes.decodeToString().contains("甲😀乙"))
+            val baseline = PendingBaseline.decode(bytes)
+            assertTrue(baseline.replica.data.history.isEmpty())
+            assertTrue(baseline.matches(uploaded))
+            assertEquals(mapOf("key" to "value"), baseline.originalSettings)
+        }
+    }
 
     @Test fun `明示登録と学習を区別して再起動後も同期の対象を保持する`() {
         SQLiteDictionaryRepository(context, name).use { repository ->

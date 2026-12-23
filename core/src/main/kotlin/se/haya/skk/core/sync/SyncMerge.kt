@@ -64,6 +64,11 @@ class SyncReplica internal constructor(
     internal val counts: List<Count>,
     internal val preferences: Map<String, Setting>,
 ) {
+    /** 履歴消去の送信待ちでも、同期世代とほかの変更は保持します。 */
+    fun withoutHistory() = SyncReplica(
+        id, clock, dictionaryEpoch, usageEpoch, historyEpoch, resets, words, uses, emptyList(), preferences,
+    )
+
     val data: SyncData by lazy {
         val candidates = words.filterNot { it.deleted }.groupBy { it.value.entryKey }.values
             .sortedWith(compareBy({ group -> group.maxOf { it.value.entryOrder } }, { it.first().value.entryKey }))

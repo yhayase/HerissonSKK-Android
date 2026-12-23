@@ -12,6 +12,7 @@ import java.io.OutputStream
 import java.net.URI
 import se.haya.skk.core.sync.SyncChanges
 import se.haya.skk.core.sync.SyncData
+import se.haya.skk.sync.PendingBaseline
 import se.haya.skk.core.dictionary.BackupRecord
 import se.haya.skk.core.dictionary.BackupSummary
 import se.haya.skk.core.dictionary.CompleteDictionaryBackupCodec
@@ -877,6 +878,10 @@ class SQLiteDictionaryRepository internal constructor(
         val database = helper.writableDatabase
         database.inTransaction {
             database.delete("prediction_history", null, null)
+            val baseline = database.readSyncBaseline()
+            if (baseline.isNotEmpty()) {
+                database.writeSyncBaseline(PendingBaseline.decode(baseline).withoutHistory())
+            }
             database.execSQL("UPDATE sync_metadata SET clear_revision=?", arrayOf(database.advanceSyncRevision()))
         }
     }

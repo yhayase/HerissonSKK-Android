@@ -22,6 +22,9 @@ import se.haya.skk.core.DictionaryQuery
 import se.haya.skk.core.dictionary.SkkDictionaryCandidate
 import se.haya.skk.core.dictionary.SkkDictionaryCodec
 import se.haya.skk.core.sync.SyncData
+import se.haya.skk.core.sync.SyncMerge
+import se.haya.skk.core.sync.SyncCodec
+import se.haya.skk.sync.PendingBaseline
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30])
@@ -104,7 +107,9 @@ class DictionarySyncGateTest {
                 assertFalse(manager.applySyncSnapshot(original, SyncData(), "a", byteArrayOf(1)))
                 val latest = manager.syncSnapshot()
                 assertEquals(setOf("子", "親"), latest.changes.registered.map { it.text }.toSet())
-                assertTrue(manager.applySyncSnapshot(latest, latest.data, "a", byteArrayOf(2)))
+                val replica = SyncMerge.merge("a", null, latest.data, emptyList(), latest.changes)
+                val baseline = PendingBaseline(replica, SyncCodec.encode(replica), latest.changes.registered, emptyMap())
+                assertTrue(manager.applySyncSnapshot(latest, latest.data, "a", baseline.encode()))
                 assertTrue(manager.isInputWriteContextCurrent(context))
                 assertEquals(1L, cleared.count)
             }

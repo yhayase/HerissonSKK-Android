@@ -119,6 +119,10 @@ internal fun SQLiteDatabase.acknowledgeSyncChanges(
             clear_revision=CASE WHEN clear_revision<=? THEN 0 ELSE clear_revision END,
             restore_revision=CASE WHEN restore_revision<=? THEN 0 ELSE restore_revision END
     """.trimIndent(), arrayOf<Any>(revision, accountBinding, revision, revision, revision))
+    writeSyncBaseline(baseline)
+}
+
+internal fun SQLiteDatabase.writeSyncBaseline(baseline: ByteArray) {
     delete("sync_baseline", null, null)
     // CursorWindow の上限より十分小さい行に分割して保存します。
     val chunkSize = 256 * 1024
