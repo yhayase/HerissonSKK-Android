@@ -198,7 +198,12 @@ class SyncSettingsActivity : SettingsPageActivity() {
 
     private fun consent(requiredAccount: String? = null) {
         MaterialAlertDialogBuilder(this).setTitle("個人データを同期しますか？")
-            .setMessage("個人辞書、候補の使用履歴、予測用の個人統計（直接入力した末尾1〜3文字を含みます）、入力規則・句読点・キー・補完／予測・候補表示の設定を同期します。入力内容に由来する情報が含まれます。Google Drive に暗号化して保存し、同じ Google アカウントと復旧キーを使う端末で共有します。")
+            .setMessage(
+                "個人辞書、候補の使用履歴、予測用の個人統計（直接入力した末尾1〜3文字を含みます）、入力規則・句読点・キー・補完／予測・候補表示の設定を同期します。入力内容に由来する情報が含まれます。Google Drive に暗号化して保存し、同じ Google アカウントと復旧キーを使う端末で共有します。\n\n" +
+                    "同期を有効にすると、初回の統合が終わる前でも、他の端末で行った次の操作がこの端末に反映されます。\n" +
+                    "・個人辞書の全置換で候補と候補順が置き換わります。完全復元では候補使用履歴と予測履歴も置き換わります。同期の確認後に手動で登録した未送信の候補は残ります。\n" +
+                    "・予測履歴の消去で、この端末が消去を受信するまでに学習した予測履歴も失われます。"
+            )
             .setPositiveButton("同意して続ける") { _, _ ->
                 if (requiredAccount != null) authorize(requiredAccount, false)
                 else runCatching { accountPicker.launch(drive.chooseAccount()) }.onFailure {
@@ -293,7 +298,8 @@ class SyncSettingsActivity : SettingsPageActivity() {
             val confirmation = SyncConfirmation(snapshot.revision, SyncScheduler.settingsDigest(local.settings),
                 remoteDigest(remoteBytes), attempt, join = join)
             val changes = join?.let { it.evidence.filter(remote, snapshot.changesSince(it.revision)) } ?: SyncChanges()
-            val merged = SyncMerge.merge("preview", null, local, remote, changes, confirmedJoin = !linked).data
+            val merged = SyncMerge.merge("preview", null, local, remote, changes,
+                confirmedJoin = !linked, joinEvidence = join?.evidence).data
             val shared = if (remote.isEmpty()) null else
                 SyncMerge.merge("preview", null, SyncData(), remote, takeShared = true).data
             if (!linked) SyncSettings.validate(applicationContext, local.settings, merged.settings)
@@ -330,7 +336,9 @@ class SyncSettingsActivity : SettingsPageActivity() {
     // 端末内で確定後に送信だけ失敗した場合、操作記録が消えていても未送信の置換が残ります。
     internal fun confirmResume(selected: String, missingEvidence: Boolean = false, resume: () -> Unit) {
         val warning = if (missingEvidence) {
-            "前回確認した共有候補の記録を読み取れません。前回の確認後にこの端末で削除した候補は、" +
+            "前回の確認記録を読み取れないため、今回の共有内容を基準に統合します。" +
+                "他の端末で履歴を消去したり辞書を置換・復元したりしていても、この端末に残る古い候補や履歴が全端末に戻ることがあります。" +
+                "前回の確認後にこの端末で削除した候補は、" +
                 "他の端末でその後に再登録された場合も、今回確認した共有データから削除されることがあります。\n\n"
         } else ""
         MaterialAlertDialogBuilder(this)

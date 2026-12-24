@@ -107,7 +107,7 @@ internal class SyncCoordinator(
             throw SyncConflictException()
         }
         val replica = SyncMerge.merge(device, prior?.replica, original.data.copy(settings = settings),
-            remote, changes, replacing, confirmedJoin = confirmedJoin)
+            remote, changes, replacing, confirmedJoin = confirmedJoin, joinEvidence = evidence)
         validateSettings(settings, replica.data.settings)
         val encoded = SyncCodec.encode(replica)
         val publish = if (ownBytes?.contentEquals(encoded) == true) null else session.preparePublish(device, encoded)
@@ -118,7 +118,8 @@ internal class SyncCoordinator(
         if (replacing && readSettings() != settings) throw SyncConflictException()
         // 先に同期結果を SQLite へ確定します。通信中に入力があった場合は再計算し、
         // 送信直後の終了でも同じ増分や削除世代を再生成しないようにします。
-        val resetPredictionHistory = replacing || SyncMerge.discardsLocalHistory(prior?.replica, remote, changes)
+        val resetPredictionHistory = replacing ||
+            SyncMerge.discardsLocalHistory(prior?.replica, remote, changes, joinEvidence = evidence)
         if (!apply(original, replica.data, binding, baseline, expectedGeneration, resetPredictionHistory)) {
             if (replacing) throw SyncConflictException()
             return false

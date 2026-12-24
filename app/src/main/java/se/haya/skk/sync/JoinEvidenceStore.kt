@@ -26,7 +26,7 @@ internal class JoinEvidenceStore(private val directory: File, private val prefs:
         val resuming = pendingBinding(prefs) == binding
         val original = if (resuming) prefs.getLong("confirmedRevision", -1) else revision
         if (original !in 0..revision) throw SyncConflictException()
-        // 旧版や記録の破損時は、今回の共有内容に対する削除を改めて確認した場合だけ再開できます。
+        // 旧版や記録の破損時は、今回の共有内容を基準に統合する影響を改めて確認します。
         val previous = if (resuming) try {
             read(binding, original)
         } catch (_: SyncConflictException) {
@@ -35,8 +35,8 @@ internal class JoinEvidenceStore(private val directory: File, private val prefs:
         return JoinPreview(original, previous ?: JoinEvidence.capture(remote), resuming, resuming && previous == null)
     }
 
-    fun read(binding: String, revision: Long): JoinEvidence? {
-        val token = prefs.getString(TOKEN, null) ?: return null
+    fun read(binding: String, revision: Long): JoinEvidence {
+        val token = prefs.getString(TOKEN, null) ?: throw SyncConflictException()
         try {
             require(prefs.getString("binding", null) == binding && prefs.getLong("confirmedRevision", -1) == revision)
             file(token).inputStream().use { stream ->

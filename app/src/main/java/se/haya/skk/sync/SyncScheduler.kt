@@ -51,8 +51,8 @@ data class SyncConfirmation internal constructor(
         linked: Boolean, currentRevision: Long, currentRemote: String, takeShared: Boolean = false, commit: () -> Unit,
     ) {
         val resuming = linked || (!takeShared && join?.resuming == true)
-        if (revision != currentRevision || linked && (join != null || takeShared) || resuming != resumeConfirmed ||
-            (resuming || takeShared) && remoteDigest != currentRemote
+        if (revision != currentRevision || remoteDigest != currentRemote ||
+            linked && (join != null || takeShared) || resuming != resumeConfirmed
         ) throw SyncConflictException()
         commit()
     }

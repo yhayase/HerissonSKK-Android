@@ -136,22 +136,98 @@ class SyncCoordinatorTest {
         assertEquals(expected, a.snapshot.data)
     }
 
+    // 確認時点の記録だけを保存し、ワーカーの再試行ごとに読み直します。
+    private fun Device.pendingJoin(): () -> Boolean {
+        val revision = snapshot.revision
+        val preview = session().readAll()
+        val saved = JoinEvidence.capture(preview.map(SyncCodec::decode)).encode()
+        return { sync(session(), confirmedRevision = revision, confirmedRemote = remoteDigest(preview)) {
+            JoinEvidence.decode(saved)
+        } }
+    }
+
+    @Test fun clearDuringFirstJoinDiscardsLearningThroughRetryAndInvalidatesQueuedHistoryOnce() {
+        val a = Device("a", SyncData())
+        val b = Device("b", learned)
+        assertTrue(a.sync(session()))
+        val join = b.pendingJoin()
+        a.edit(SyncData(), SyncChanges(clearHistory = true))
+        assertTrue(a.sync(session()))
+        b.race = { b.edit(learned.copy(history = listOf(history(4)))) }
+        assertFalse(join())
+        assertFalse(b.resetPredictionHistory)
+
+        drive.failBeforeWrite = true
+        assertThrows(IOException::class.java) { join() }
+        assertTrue(b.resetPredictionHistory)
+        assertEquals(learned.copy(history = emptyList()), b.snapshot.data)
+        drive.failBeforeWrite = false
+        assertTrue(join())
+        assertFalse(b.resetPredictionHistory)
+        assertTrue(a.sync(session()))
+        assertEquals(learned.copy(history = emptyList()), a.snapshot.data)
+
+        b.edit(b.snapshot.data.copy(history = listOf(history(1))))
+        assertTrue(b.sync(session()))
+        assertTrue(a.sync(session()))
+        assertEquals(listOf(history(1)), a.snapshot.data.history)
+    }
+
+    @Test fun replacementDuringFirstJoinKeepsBothHistoriesAndUnsentRegistration() = checkJoinReplacement(false)
+
+    @Test fun restoreDuringFirstJoinReplacesBothHistoriesAndKeepsUnsentRegistration() = checkJoinReplacement(true)
+
+    private fun checkJoinReplacement(restore: Boolean) {
+        val a = Device("a", SyncData())
+        val b = Device("b", learned)
+        assertTrue(a.sync(session()))
+        val join = b.pendingJoin()
+        val explicit = word("登録")
+        b.edit(learned.copy(candidates = listOf(candidate, word("通常学習"), explicit)),
+            SyncChanges(registered = listOf(explicit)))
+        val shared = SyncData(listOf(word("共有")),
+            usage = if (restore) listOf(Usage("共有", "共有", null, "共有", 1)) else emptyList(),
+            history = if (restore) listOf(history(1).copy(reading = "共有", surface = "共有")) else emptyList())
+        a.edit(shared, SyncChanges(replaceDictionary = !restore, restore = restore))
+        assertTrue(a.sync(session()))
+        assertTrue(join())
+        assertEquals(restore, b.resetPredictionHistory)
+        assertTrue(a.sync(session()))
+        for (device in listOf(a, b)) {
+            assertEquals(setOf("共有", "登録"), device.snapshot.data.candidates.map { it.text }.toSet())
+            assertEquals(if (restore) shared.usage else learned.usage, device.snapshot.data.usage)
+            assertEquals(if (restore) shared.history else learned.history, device.snapshot.data.history)
+        }
+    }
+
+    @Test fun restoreAndClearAlreadySeenAtConfirmationAllowOrdinaryInitialMerge() {
+        val a = Device("a", SyncData())
+        assertTrue(a.sync(session()))
+        a.edit(SyncData(), SyncChanges(restore = true))
+        assertTrue(a.sync(session()))
+        a.edit(SyncData(), SyncChanges(clearHistory = true))
+        assertTrue(a.sync(session()))
+        val b = Device("b", learned)
+        val join = b.pendingJoin()
+        assertTrue(join())
+        assertFalse(b.resetPredictionHistory)
+        assertTrue(a.sync(session()))
+        assertEquals(learned, b.snapshot.data)
+        assertEquals(learned, a.snapshot.data)
+    }
+
     @Test fun joinRetryKeepsDeletionAndHistoryClearAcrossUnrelatedSharedEdit() {
         val a = sharedDevice()
         val b = Device("b", learned)
-        val preview = session().readAll()
-        val saved = JoinEvidence.capture(preview.map(SyncCodec::decode)).encode()
+        val join = b.pendingJoin()
         b.edit(SyncData(), SyncChanges(deleted = listOf(candidate), clearHistory = true))
         val other = word("別")
         a.edit(learned.copy(candidates = listOf(candidate, other),
             history = learned.history + history(1).copy(reading = "別", surface = "別", lastUsedSequence = 2)))
         assertTrue(a.sync(session()))
-        fun attempt() = b.sync(session(), confirmedRevision = 0, confirmedRemote = remoteDigest(preview)) {
-            JoinEvidence.decode(saved)
-        }
         b.race = { b.snapshot = b.snapshot.copy(revision = b.snapshot.revision + 1) }
-        assertFalse(attempt())
-        assertTrue(attempt())
+        assertFalse(join())
+        assertTrue(join())
         assertTrue(a.sync(session()))
         for (device in listOf(a, b)) {
             assertEquals(listOf("別"), device.snapshot.data.candidates.map { it.text })
@@ -163,13 +239,10 @@ class SyncCoordinatorTest {
     @Test fun joinPreservesLaterReregistrationAndStillPropagatesHistoryClear() {
         val a = sharedDevice()
         val b = Device("b", learned)
-        val preview = session().readAll()
-        val saved = JoinEvidence.capture(preview.map(SyncCodec::decode)).encode()
+        val join = b.pendingJoin()
         b.edit(SyncData(), SyncChanges(deleted = listOf(candidate), clearHistory = true))
         a.reregister()
-        assertTrue(b.sync(session(), confirmedRevision = 0, confirmedRemote = remoteDigest(preview)) {
-            JoinEvidence.decode(saved)
-        })
+        assertTrue(join())
         assertTrue(a.sync(session()))
         assertEquals(learned.copy(history = emptyList()), a.snapshot.data)
         assertEquals(a.snapshot.data, b.snapshot.data)

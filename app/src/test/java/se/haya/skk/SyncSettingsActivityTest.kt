@@ -55,7 +55,9 @@ class SyncSettingsActivityTest {
             val dialog = ShadowDialog.getLatestDialog()
             assertNotNull(dialog)
             val consent = dialog.window!!.decorView.descendants().filterIsInstance<TextView>()
-            assertTrue(consent.any { it.text.contains("末尾1〜3文字") })
+            val message = consent.single { it.text.contains("末尾1〜3文字") }.text
+            listOf("初回の統合が終わる前", "他の端末", "全置換", "完全復元", "候補使用履歴と予測履歴",
+                "未送信の候補", "消去を受信するまで").forEach { assertTrue(it, message.contains(it)) }
             consent.single { it.text == "キャンセル" }.performClick()
             assertFalse(SyncScheduler.status(activity).enabled)
             assertEquals(null, SyncScheduler.status(activity).account)
@@ -132,6 +134,8 @@ class SyncSettingsActivityTest {
             controller.get().confirmResume("user@example.invalid", missingEvidence = true) { resumed = true }
             val views = ShadowDialog.getLatestDialog().window!!.decorView.descendants().filterIsInstance<TextView>()
             val message = views.single { it.text.contains("user@example.invalid") }.text
+            assertTrue(message.contains("今回の共有内容を基準"))
+            assertTrue(message.contains("古い候補や履歴が全端末に戻る"))
             assertTrue(message.contains("再登録された場合"))
             assertTrue(message.contains("今回確認した共有データから削除"))
             views.single { it.text == "キャンセル" }.performClick()

@@ -129,10 +129,14 @@ object SyncMerge {
 
     // 自端末の消去を送信する場合も、他端末の消去を受け取るまでの学習は残しません。
     // 完全復元は使用履歴と予測履歴を同じ世代に置き換えるため、予測だけの消去と区別します。
-    fun discardsLocalHistory(previous: SyncReplica?, remote: List<SyncReplica>, changes: SyncChanges): Boolean =
-        previous != null && !changes.restore && remote.any {
-            it.historyEpoch > previous.historyEpoch && (!changes.clearHistory || it.historyEpoch > it.usageEpoch)
+    fun discardsLocalHistory(
+        previous: SyncReplica?, remote: List<SyncReplica>, changes: SyncChanges, joinEvidence: JoinEvidence? = null,
+    ): Boolean {
+        val observed = previous?.historyEpoch ?: joinEvidence?.historyEpoch ?: return false
+        return !changes.restore && remote.any {
+            it.historyEpoch > observed && (!changes.clearHistory || it.historyEpoch > it.usageEpoch)
         }
+    }
 
     fun merge(
         id: String,
@@ -142,6 +146,7 @@ object SyncMerge {
         changes: SyncChanges = SyncChanges(),
         takeShared: Boolean = false,
         confirmedJoin: Boolean = false,
+        joinEvidence: JoinEvidence? = null,
     ): SyncReplica {
         require(id.isNotBlank() && (previous == null || previous.id == id))
         require(!takeShared || remote.isNotEmpty())
@@ -164,7 +169,9 @@ object SyncMerge {
         val counts = mutableMapOf<PredictionHistoryEntry, Count>()
         val uploadedHistory = hashSetOf<PredictionHistoryEntry>()
         val settings = sortedMapOf<String, Setting>()
-        if (!takeShared) updateWords(words, previous, local, changes, dictionary, now, resets, confirmedJoin)
+        // 初回統合でも、参加を確認した後の全置換・復元・履歴消去を既存端末と同じように扱います。
+        if (!takeShared) updateWords(words, previous, local, changes, dictionary, now, resets, confirmedJoin,
+            previous?.dictionaryEpoch ?: joinEvidence?.dictionaryEpoch)
         for (peer in peers) {
             if (peer.usageEpoch == usage) for (use in peer.uses) {
                 val origin = use.value.origin()
@@ -187,7 +194,8 @@ object SyncMerge {
         }
         if (!takeShared) {
             val old = previous?.data
-            if (usage == now || previous == null || previous.usageEpoch == usage) {
+            val observedUsage = previous?.usageEpoch ?: joinEvidence?.usageEpoch
+            if (usage == now || observedUsage == null || usage <= observedUsage) {
                 val before = old?.usage.orEmpty().associateBy { it.key() }
                 for (use in local.usage) {
                     val origin = use.origin()
@@ -199,7 +207,7 @@ object SyncMerge {
                     }
                 }
             }
-            if (!discardsLocalHistory(previous, remote, changes)) {
+            if (!discardsLocalHistory(previous, remote, changes, joinEvidence)) {
                 updateCounts(counts, previous, local, now, history == now, resets, changes.insertedHistory, uploadedHistory)
             }
             val prior = old?.settings.orEmpty()
@@ -231,10 +239,10 @@ object SyncMerge {
     private fun updateWords(
         words: MutableMap<Candidate, Word>, previous: SyncReplica?, local: SyncData,
         changes: SyncChanges, epoch: Stamp, now: Stamp, resets: MutableMap<Candidate, Reset>,
-        confirmedJoin: Boolean,
+        confirmedJoin: Boolean, observedEpoch: Stamp?,
     ) {
         val reset = epoch == now
-        val stale = previous != null && !reset && previous.dictionaryEpoch != epoch
+        val stale = !reset && observedEpoch != null && epoch > observedEpoch
         val before = if (reset) emptyMap() else previous?.data?.candidates.orEmpty().associateBy { it.key() }
         val generations = previous?.words.orEmpty().associate { it.value.key() to it.generation }
         // 初回統合では、確認した世代に対する削除だけが呼び出し側で選別されています。

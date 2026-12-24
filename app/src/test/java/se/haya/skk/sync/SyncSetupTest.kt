@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
+import se.haya.skk.core.sync.JoinEvidence
 import se.haya.skk.sync.drive.DriveAuthException
 
 class SyncSetupTest {
@@ -47,6 +48,17 @@ class SyncSetupTest {
         preview.commitIfCurrent(false, 7, digest) { commit(attempt, "A") }
         assertEquals("A", credentials)
         assertEquals("A", enabledBinding)
+    }
+
+    @Test fun firstMergeRejectsRemoteChangesBeforeStoringCredentials() {
+        val attempt = checkNotNull(setup.begin("A", ::enabled))
+        val join = JoinPreview(7, JoinEvidence.capture(emptyList()), resuming = false, missingEvidence = false)
+        val preview = SyncConfirmation(7, "settings", remoteDigest(emptyList()), attempt, join = join)
+        assertThrows(SyncConflictException::class.java) {
+            preview.commitIfCurrent(false, 7, remoteDigest(listOf(byteArrayOf(1)))) { commit(attempt, "A") }
+        }
+        assertNull(credentials)
+        assertNull(enabledBinding)
     }
 
     @Test fun unlinkedSetupRejectsLocalChangesBeforeStoringCredentials() {

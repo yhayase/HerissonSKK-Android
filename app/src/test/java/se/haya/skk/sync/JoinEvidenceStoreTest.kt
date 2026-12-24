@@ -54,7 +54,7 @@ class JoinEvidenceStoreTest {
         accepted.commitIfCurrent(false, 9, "latest") { save(accepted) }
         assertFalse(first.exists())
         assertEquals(7L, prefs.getLong("confirmedRevision", -1))
-        assertEquals(pending.copy(deleted = emptyList()), store.read("A", 7)!!.filter(newer, pending))
+        assertEquals(pending.copy(deleted = emptyList()), store.read("A", 7).filter(newer, pending))
     }
 
     @Test fun cancelledOrInterruptedSetupCannotReplacePriorEvidenceAndOtherBindingsStartFresh() {
@@ -64,12 +64,12 @@ class JoinEvidenceStoreTest {
         assertEquals(9L, different.join.revision)
         store.stage(prefs.edit(), UUID.randomUUID().toString(), different, false)
         assertTrue(first.exists())
-        assertEquals(pending.copy(deleted = emptyList()), store.read("A", 7)!!.filter(newer, pending))
+        assertEquals(pending.copy(deleted = emptyList()), store.read("A", 7).filter(newer, pending))
         assertThrows(SyncConflictException::class.java) { store.read("B", 7) }
         assertThrows(SyncConflictException::class.java) { store.read("A", 9) }
         save(different)
         assertFalse(first.exists())
-        assertEquals(pending, store.read("B", 9)!!.filter(newer, pending))
+        assertEquals(pending, store.read("B", 9).filter(newer, pending))
     }
 
     @Test fun tokenCollisionCannotOverwriteOrRemoveTheConfirmedFile() {
@@ -82,7 +82,7 @@ class JoinEvidenceStoreTest {
         assertEquals(SyncError.LOCAL, syncError(failure))
         assertEquals(originalPrefs, prefs.all)
         assertArrayEquals(originalBytes, first.readBytes())
-        assertEquals(pending.copy(deleted = emptyList()), store.read("A", 7)!!.filter(newer, pending))
+        assertEquals(pending.copy(deleted = emptyList()), store.read("A", 7).filter(newer, pending))
     }
 
     @Test fun evidenceDirectoryFailureIsLocalAndPreservesEarlierSetup() {
@@ -104,7 +104,7 @@ class JoinEvidenceStoreTest {
         val next = preview(revision = 9)
         next.commitIfCurrent(false, 9, "latest", takeShared = true) { save(next, takeShared = true) }
         assertEquals(9L, prefs.getLong("confirmedRevision", -1))
-        assertNull(store.read("A", 9))
+        assertFalse(prefs.contains(JoinEvidenceStore.TOKEN))
         assertFalse(preview(revision = 10).join!!.resuming)
     }
 
@@ -119,12 +119,13 @@ class JoinEvidenceStoreTest {
         assertThrows(SyncConflictException::class.java) { store.read("A", 7) }
         assertTrue(prefs.edit().remove(JoinEvidenceStore.TOKEN).commit())
         assertTrue(SyncScheduler.hasPendingMerge(context))
+        assertThrows(SyncConflictException::class.java) { store.read("A", 7) }
         val legacy = preview(revision = 9)
         assertTrue(legacy.join!!.missingEvidence)
         assertThrows(SyncConflictException::class.java) { legacy.commitIfCurrent(false, 9, "latest") {} }
         val accepted = legacy.copy(resumeConfirmed = true)
         accepted.commitIfCurrent(false, 9, "latest") { save(accepted) }
         assertEquals(7L, prefs.getLong("confirmedRevision", -1))
-        assertEquals(pending, store.read("A", 7)!!.filter(newer, pending))
+        assertEquals(pending, store.read("A", 7).filter(newer, pending))
     }
 }

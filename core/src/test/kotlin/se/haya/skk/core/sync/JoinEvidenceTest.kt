@@ -22,6 +22,59 @@ class JoinEvidenceTest {
 
     private fun evidence(vararg peers: SyncReplica) = JoinEvidence.decode(JoinEvidence.capture(peers.toList()).encode())
 
+    private fun JoinEvidence.join(remote: List<SyncReplica>, changes: SyncChanges = SyncChanges()) =
+        merge("B", null, data, remote, filter(remote, changes), confirmedJoin = true, joinEvidence = this)
+
+    @Test fun laterDictionaryReplacementKeepsLearningButOnlyReappliesExplicitRegistrations() {
+        val shared = a.copy(text = "仮な")
+        val replacement = merge("A", null, SyncData(listOf(shared)), emptyList(), SyncChanges(replaceDictionary = true))
+        val preview = evidence()
+        val peers = listOf(replacement)
+        val joined = preview.join(peers, SyncChanges(registered = listOf(b)))
+        assertEquals(data.copy(candidates = listOf(shared, b)), joined.data)
+        assertEquals(joined.data, merge("A", replacement, replacement.data, listOf(joined)).data)
+        assertEquals(data, preview.join(peers, SyncChanges(replaceDictionary = true)).data)
+    }
+
+    @Test fun laterRestoreReplacesUsageAndHistoryUnlessLocallyReset() {
+        val shared = a.copy(text = "仮な")
+        val restored = SyncData(listOf(shared), listOf(use.copy(templateText = shared.text, committedText = shared.text)),
+            listOf(history.copy(surface = shared.text)))
+        val peers = listOf(merge("A", first, restored, emptyList(), SyncChanges(restore = true)))
+        val preview = evidence(first)
+        val registration = SyncChanges(registered = listOf(b))
+        assertEquals(restored.copy(candidates = listOf(shared, b)), preview.join(peers, registration).data)
+        assertTrue(SyncMerge.discardsLocalHistory(null, peers, registration, preview))
+        assertEquals(restored.copy(candidates = data.candidates),
+            preview.join(peers, SyncChanges(replaceDictionary = true)).data)
+        assertEquals(restored.copy(history = data.history), preview.join(peers, SyncChanges(clearHistory = true)).data)
+        assertEquals(data, preview.join(peers, SyncChanges(restore = true)).data)
+    }
+
+    @Test fun laterHistoryClearDropsPreReceiptLearningEvenWhenLocalClearIsPending() {
+        val preview = evidence(first)
+        val clear = SyncChanges(clearHistory = true)
+        val fresh = data.copy(history = listOf(history.copy(count = 1)))
+        val peers = listOf(merge("A", first, fresh, emptyList(), clear), first)
+        assertTrue(SyncMerge.discardsLocalHistory(null, peers, SyncChanges(), preview))
+        assertEquals(fresh, preview.join(peers).data)
+        assertTrue(SyncMerge.discardsLocalHistory(null, peers, clear, preview))
+        assertEquals(data.copy(history = emptyList()), preview.join(peers, clear).data)
+        assertFalse(SyncMerge.discardsLocalHistory(null, peers, SyncChanges(restore = true), preview))
+        assertEquals(data, preview.join(peers, SyncChanges(restore = true)).data)
+    }
+
+    @Test fun bulkOperationsAlreadyVisibleAtConfirmationDoNotDiscardLocalData() {
+        val restored = merge("A", first, SyncData(), emptyList(), SyncChanges(restore = true))
+        val replaced = merge("C", null, SyncData(), listOf(restored), SyncChanges(replaceDictionary = true))
+        val cleared = merge("D", null, SyncData(), listOf(restored), SyncChanges(clearHistory = true))
+        val preview = evidence(replaced, cleared, restored)
+        val peers = listOf(restored, cleared, replaced)
+        assertArrayEquals(preview.encode(), JoinEvidence.capture(peers).encode())
+        assertFalse(SyncMerge.discardsLocalHistory(null, peers, SyncChanges(), preview))
+        assertEquals(data, preview.join(peers).data)
+    }
+
     @Test fun unrelatedRemoteEditsStillAllowDeletionOfConfirmedGeneration() {
         val changed = merge("A", confirmed, data.copy(settings = mapOf("色" to "白")), emptyList())
         val peers = listOf(first, changed)
@@ -100,9 +153,14 @@ class JoinEvidenceTest {
         reject(bytes + 0.toByte())
         reject(bytes.copyOf(bytes.size - 1))
         reject(ByteArray(JoinEvidence.MAX_BYTES + 1))
-        reject(bytes.clone().apply { ByteBuffer.wrap(this).putInt(0, 2) })
-        reject(bytes.clone().apply { ByteBuffer.wrap(this).putLong(4, 1L) })
-        reject(bytes.clone().apply { ByteBuffer.wrap(this).putInt(16, Int.MAX_VALUE) })
+        reject(bytes.clone().apply { ByteBuffer.wrap(this).putInt(0, 3) })
+        // 使用履歴・予測履歴の世代を持たない旧版です。
+        reject(bytes.copyOfRange(24, bytes.size).apply { ByteBuffer.wrap(this).putInt(0, 1) })
+        for (offset in listOf(4, 16, 28)) {
+            reject(bytes.clone().apply { ByteBuffer.wrap(this).putLong(offset, 1L) })
+            reject(bytes.clone().apply { ByteBuffer.wrap(this).putInt(offset + 8, Int.MAX_VALUE) })
+        }
+        reject(bytes.clone().apply { ByteBuffer.wrap(this).putInt(40, Int.MAX_VALUE) })
         reject(bytes.clone().apply { ByteBuffer.wrap(this).putLong(size - 8, 0L) })
         reject(bytes.clone().apply { copyInto(this, size - 40, size - 80, size - 40) })
     }
