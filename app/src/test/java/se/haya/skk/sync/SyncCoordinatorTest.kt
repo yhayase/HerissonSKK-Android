@@ -106,6 +106,24 @@ class SyncCoordinatorTest {
         }
     }
 
+    @Test fun incomingClearCancelsQueuedLearningEvenWithLocalClearPending() {
+        val a = Device("a", SyncData())
+        val b = Device("b", SyncData())
+        a.sync(session())
+        b.sync(session())
+        val clear = SyncChanges(clearHistory = true)
+        b.edit(SyncData(history = listOf(history(1))), clear)
+        a.edit(SyncData(), clear)
+        a.sync(session())
+        b.sync(session())
+        assertTrue(b.resetPredictionHistory)
+        assertTrue(b.snapshot.data.history.isEmpty())
+        b.edit(SyncData(history = listOf(history(1))))
+        b.sync(session())
+        assertFalse(b.resetPredictionHistory)
+        assertEquals(listOf(history(1)), b.snapshot.data.history)
+    }
+
     @Test fun knownTotalOverflowStopsBeforeLocalApply() {
         Device("a", SyncData(candidates = listOf(word("共有")))).sync(session())
         val limit = drive.files.values.single().size

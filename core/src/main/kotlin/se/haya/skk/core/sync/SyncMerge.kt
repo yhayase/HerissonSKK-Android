@@ -102,8 +102,12 @@ object SyncMerge {
     fun hasNewDictionaryEpoch(previous: SyncReplica, remote: List<SyncReplica>): Boolean =
         remote.any { it.dictionaryEpoch > previous.dictionaryEpoch }
 
-    fun hasNewHistoryEpoch(previous: SyncReplica, remote: List<SyncReplica>): Boolean =
-        remote.any { it.historyEpoch > previous.historyEpoch }
+    // 自端末の消去を送信する場合も、他端末の消去を受け取るまでの学習は残しません。
+    // 完全復元は使用履歴と予測履歴を同じ世代に置き換えるため、予測だけの消去と区別します。
+    fun discardsLocalHistory(previous: SyncReplica?, remote: List<SyncReplica>, changes: SyncChanges): Boolean =
+        previous != null && !changes.restore && remote.any {
+            it.historyEpoch > previous.historyEpoch && (!changes.clearHistory || it.historyEpoch > it.usageEpoch)
+        }
 
     fun merge(
         id: String,
@@ -178,7 +182,7 @@ object SyncMerge {
                     }
                 }
             }
-            if (history == now || previous == null || previous.historyEpoch == history) {
+            if (!discardsLocalHistory(previous, remote, changes)) {
                 updateCounts(counts, previous, local, now, history == now, resets, changes.insertedHistory, uploadedHistory)
             }
             val prior = old?.settings.orEmpty()

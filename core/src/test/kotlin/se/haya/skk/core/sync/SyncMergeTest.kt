@@ -18,6 +18,23 @@ class SyncMergeTest {
     private fun history(n: Int) = listOf(PredictionHistoryEntry("かな", "仮名", count = n, lastUsedSequence = 1))
     private fun SyncReplica.increment(n: Int) = data.copy(history = history(data.history.single().count + n))
 
+    @Test fun concurrentPendingClearDropsLearningBeforeReceiptButStillClearsRemoteLearning() {
+        val b = merge("B", null, initial, listOf(first))
+        val clear = SyncChanges(clearHistory = true)
+        val restore = SyncChanges(restore = true)
+        val a = merge("A", first, initial.copy(history = history(2)), emptyList(), clear)
+        val learned = initial.copy(history = history(1))
+        val applied = merge("B", b, learned, listOf(a), clear)
+        assertTrue(applied.historyEpoch > a.historyEpoch)
+        assertTrue(applied.data.history.isEmpty())
+        assertTrue(merge("A", a, a.data, listOf(applied)).data.history.isEmpty())
+        assertEquals(history(1), merge("B", applied, learned, listOf(a)).data.history)
+        assertEquals(history(1), merge("B", b, learned, listOf(first), clear).data.history)
+        assertEquals(history(1), merge("B", b, learned, listOf(a), restore).data.history)
+        val restored = merge("A", first, initial, emptyList(), restore)
+        assertEquals(history(1), merge("B", b, learned, listOf(restored), clear).data.history)
+    }
+
     @Test fun relearningAfterEvictionAddsAllUsesOnceEvenWhenLocalCountMatchesOrExceedsBaseline() {
         val previous = merge("A", first, first.increment(2), emptyList())
         for (n in listOf(1, 5, 6, Int.MAX_VALUE)) {
