@@ -26,6 +26,7 @@ import se.haya.skk.dictionary.DictionaryRuntime
 import se.haya.skk.settings.SyncSettings
 import se.haya.skk.sync.SyncConfirmation
 import se.haya.skk.sync.SyncConflictException
+import se.haya.skk.sync.SyncDisableException
 import se.haya.skk.sync.SyncError
 import se.haya.skk.sync.SyncScheduler
 import se.haya.skk.sync.SyncStatus
@@ -367,6 +368,7 @@ class SyncSettingsActivity : SettingsPageActivity() {
                 result.fold(next) { error ->
                     reset()
                     val message = when (error) {
+                        is SyncDisableException -> "この端末で同期の停止処理を完了できませんでした。アプリを再起動して同期の状態を確認してください。"
                         is SyncConflictException -> "確認後にデータが更新されました。同期を有効にする前に、もう一度内容を確認してください。"
                         is se.haya.skk.sync.drive.DriveCapacityException -> errorText(SyncError.CAPACITY)
                         is DriveAuthException -> errorText(SyncError.AUTH)

@@ -74,6 +74,8 @@ internal class SyncSetup {
     }
 }
 
+internal class SyncDisableException(cause: Exception) : IOException(cause)
+
 object SyncScheduler {
     private const val PERIODIC = "drive-sync-periodic"
     internal const val CHANGED = "drive-sync-changed"
@@ -179,16 +181,25 @@ object SyncScheduler {
     }
 
     fun disable(context: Context) = lock.disable {
-        save(prefs(context).edit().remove(GENERATION).remove("error"))
+        // 世代の削除に失敗しても、再起動後に古い予約と認証情報が揃わないよう両方を破棄します。
+        var failure: SyncDisableException? = null
+        fun attempt(action: () -> Unit) {
+            try {
+                action()
+            } catch (error: Exception) {
+                failure?.addSuppressed(error) ?: run { failure = SyncDisableException(error) }
+            }
+        }
+        attempt { save(prefs(context).edit().remove(GENERATION).remove("error")) }
         synchronized(scheduleLock) {
             reserved = null
-            val work = WorkManager.getInstance(context)
-            work.cancelUniqueWork(PERIODIC)
-            work.cancelUniqueWork(CHANGED)
-            work.cancelAllWorkByTag(CHANGED)
-            work.cancelUniqueWork(MANUAL)
+            attempt { WorkManager.getInstance(context).cancelUniqueWork(PERIODIC) }
+            attempt { WorkManager.getInstance(context).cancelUniqueWork(CHANGED) }
+            attempt { WorkManager.getInstance(context).cancelAllWorkByTag(CHANGED) }
+            attempt { WorkManager.getInstance(context).cancelUniqueWork(MANUAL) }
         }
-        DriveAccess(context).disconnect()
+        attempt { DriveAccess(context).disconnect() }
+        failure?.let { throw it }
     }
 
     /** 共有設定の保存。送信中に再度保存された場合は完了時に期限を消しません。 */
@@ -297,6 +308,7 @@ object SyncScheduler {
         if (prefs.getString("error", null) == SyncError.CONFLICT.name) return WorkResult.failure()
         running = generation
         try {
+            if (DriveAccess(context).account() == null) throw DriveAuthException()
             val manager = DictionaryRuntime.get(context)
             val settingsRevision = synchronized(scheduleLock) {
                 if (changed) {

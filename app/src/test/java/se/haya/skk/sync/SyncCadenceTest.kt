@@ -21,7 +21,7 @@ class SyncCadenceTest {
         val context = RuntimeEnvironment.getApplication()
         val prefs = context.getSharedPreferences("sync_scheduler", Context.MODE_PRIVATE)
         prefs.edit().putString("generation", UUID.randomUUID().toString()).commit()
-        WorkManager.initialize(context, androidx.work.Configuration.Builder().build())
+        if (!WorkManager.isInitialized()) WorkManager.initialize(context, androidx.work.Configuration.Builder().build())
         val work = WorkManager.getInstance(context)
         val start = System.currentTimeMillis()
         val stored = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -31,9 +31,9 @@ class SyncCadenceTest {
         val pending = SyncSchedule(start + 3600000, 1, 60)
         SyncScheduler.recover(context, pending)
         SyncScheduler.schedule(context, pending.copy(earliest = start + 3601000))
-        val periodic = work.getWorkInfosForUniqueWork("drive-sync-periodic").get(5, TimeUnit.SECONDS).single()
+        val periodic = work.getWorkInfosForUniqueWork("drive-sync-periodic").get(5, TimeUnit.SECONDS).single { !it.state.isFinished }
         assertEquals(TimeUnit.HOURS.toMillis(6), periodic.periodicityInfo!!.repeatIntervalMillis)
-        fun reservations() = work.getWorkInfosByTag(SyncScheduler.CHANGED).get(5, TimeUnit.SECONDS)
+        fun reservations() = work.getWorkInfosByTag(SyncScheduler.CHANGED).get(5, TimeUnit.SECONDS).filterNot { it.state.isFinished }
         assertEquals(1, reservations().size)
         // 設定保存直後のプロセス終了を再現するため保存通知は呼びません。
         stored.edit().putBoolean("confirm_only_enter", !acknowledged.getValue("basic.confirm_only_enter").toBoolean()).commit()
