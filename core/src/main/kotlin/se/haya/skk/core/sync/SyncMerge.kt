@@ -108,7 +108,7 @@ object SyncMerge {
         }
     }
 
-    private fun sharedWords(peers: List<SyncReplica>, dictionary: Stamp): MutableMap<Candidate, Word> {
+    internal fun sharedWords(peers: List<SyncReplica>, dictionary: Stamp): MutableMap<Candidate, Word> {
         val words = mutableMapOf<Candidate, Word>()
         for (peer in peers) {
             if (peer.dictionaryEpoch == dictionary) for (word in peer.words) {
@@ -237,7 +237,7 @@ object SyncMerge {
         val stale = previous != null && !reset && previous.dictionaryEpoch != epoch
         val before = if (reset) emptyMap() else previous?.data?.candidates.orEmpty().associateBy { it.key() }
         val generations = previous?.words.orEmpty().associate { it.value.key() to it.generation }
-        // 初回確認時から共有内容が変わっていなければ、明示削除の対象は確認した世代です。
+        // 初回統合では、確認した世代に対する削除だけが呼び出し側で選別されています。
         fun deletionGeneration(key: Candidate) =
             if (previous == null && confirmedJoin) words[key]?.generation ?: 0L else generations[key] ?: 0L
         // 古い世代の削除で、再登録後の学習まで消さないようにします。
