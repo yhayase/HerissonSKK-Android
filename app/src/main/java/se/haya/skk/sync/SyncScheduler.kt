@@ -14,12 +14,14 @@ import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.ListenableWorker.Result as WorkResult
 import androidx.work.WorkerParameters
+import se.haya.skk.dictionary.DictionaryManager
 import se.haya.skk.dictionary.DictionaryRuntime
 import se.haya.skk.dictionary.EXPLICIT_DELAY
 import se.haya.skk.dictionary.SyncSchedule
 import se.haya.skk.settings.SyncSettings
 import se.haya.skk.sync.drive.DriveAccess
 import se.haya.skk.sync.drive.DriveAuthException
+import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
@@ -43,10 +45,14 @@ data class SyncConfirmation internal constructor(
     val remoteDigest: String,
     internal val attempt: SyncSetup.Attempt,
     internal val resumeConfirmed: Boolean = false,
+    internal val join: JoinPreview? = null,
 ) {
-    internal fun commitIfCurrent(linked: Boolean, currentRevision: Long, currentRemote: String, commit: () -> Unit) {
-        if (revision != currentRevision || linked != resumeConfirmed ||
-            linked && remoteDigest != currentRemote
+    internal fun commitIfCurrent(
+        linked: Boolean, currentRevision: Long, currentRemote: String, takeShared: Boolean = false, commit: () -> Unit,
+    ) {
+        val resuming = linked || (!takeShared && join?.resuming == true)
+        if (revision != currentRevision || linked && (join != null || takeShared) || resuming != resumeConfirmed ||
+            (resuming || takeShared) && remoteDigest != currentRemote
         ) throw SyncConflictException()
         commit()
     }
@@ -105,9 +111,17 @@ object SyncScheduler {
 
     private fun prefs(context: Context) = context.getSharedPreferences("sync_scheduler", Context.MODE_PRIVATE)
 
+    internal fun joinStore(context: Context) =
+        JoinEvidenceStore(File(context.noBackupFilesDir, "sync-join"), prefs(context))
+
     internal fun generation(context: Context): String? = prefs(context).getString(GENERATION, null)
 
     internal fun isEnabled(context: Context): Boolean = generation(context) != null
+
+    internal fun hasPendingMerge(context: Context): Boolean {
+        val prefs = prefs(context)
+        return JoinEvidenceStore.pendingBinding(prefs) != null && prefs.getLong("confirmedRevision", -1) >= 0
+    }
 
     fun status(context: Context): SyncStatus {
         val prefs = prefs(context)
@@ -142,35 +156,50 @@ object SyncScheduler {
         manager.withSync {
             // 通信中にも停止や新しい設定を開始できます。
             val currentRemote = remoteDigest(access.preview(account, generated, entered))
-            lock.finish(confirmation.attempt, binding, { isEnabled(context) }) {
-                val snapshot = manager.syncSnapshot()
-                val linked = snapshot.accountBinding == binding
-                confirmation.commitIfCurrent(linked, snapshot.revision, currentRemote) {
-                    access.storeCredentials(account, generated, entered)
-                    enable(context, binding, takeShared && !linked, confirmation)
+            val enabled = commitSetup(context, manager, binding, takeShared, confirmation, currentRemote) {
+                access.storeCredentials(account, generated, entered)
+            }
+            synchronized(lock) {
+                if (generation(context) == enabled) {
+                    periodic(context, enabled, ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE)
+                    manual(context)
                 }
             }
         }
     }
 
-    /** 参加方法の確認時点を保存し、未確定のまま入力された変更を上書きしないようにします。 */
-    private fun enable(context: Context, binding: String, takeShared: Boolean, confirmation: SyncConfirmation) {
+    /** withSync の中で、通信と確認記録の保存を終えてから入力キューに確定処理だけを積みます。 */
+    internal fun commitSetup(
+        context: Context, manager: DictionaryManager, binding: String, takeShared: Boolean,
+        confirmation: SyncConfirmation, currentRemote: String, storeCredentials: () -> Unit,
+    ): String {
         val prefs = prefs(context)
         val generation = UUID.randomUUID().toString()
         val sameBinding = prefs.getString("binding", null) == binding
+        val store = joinStore(context)
         val edit = prefs.edit().putString(GENERATION, generation)
-            .putString("binding", binding)
-            .putBoolean("takeShared", takeShared)
-            .putLong("confirmedRevision", confirmation.revision)
             .putString("confirmedSettings", confirmation.settingsDigest)
             .putString("confirmedRemote", confirmation.remoteDigest)
             .remove("error")
-        edit.remove("settingsDeadline").remove("acknowledgedSettings").remove("lastStart").putBoolean("publishing", true)
+        edit.remove("settingsDeadline").remove("acknowledgedSettings").remove("lastStart")
         if (!sameBinding) edit.remove("lastSuccess")
         if (!prefs.contains("device")) edit.putString("device", UUID.randomUUID().toString())
-        save(edit)
-        periodic(context, generation, ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE)
-        manual(context)
+        store.stage(edit, generation, confirmation, takeShared)
+        try {
+            manager.commitSyncSetup { revision, accountBinding ->
+                lock.finish(confirmation.attempt, binding, { isEnabled(context) }) {
+                    confirmation.commitIfCurrent(accountBinding == binding, revision, currentRemote, takeShared) {
+                        storeCredentials()
+                        save(edit)
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            if (!takeShared && confirmation.join != null) store.discard(generation)
+            throw error
+        }
+        store.removeUnused()
+        return generation
     }
 
     private fun periodic(context: Context, generation: String, policy: ExistingPeriodicWorkPolicy) {
@@ -360,24 +389,29 @@ object SyncScheduler {
                     validateSettings = { original, merged -> SyncSettings.validate(context, original, merged) },
                     checkBinding = ::checkCurrent,
                 )
+                val confirmedRevision = prefs.getLong("confirmedRevision", -1)
                 coordinator.sync(
                     device, binding, prefs.getBoolean("takeShared", false),
-                    prefs.getLong("confirmedRevision", -1),
+                    confirmedRevision,
                     prefs.getString("confirmedSettings", null),
                     prefs.getString("confirmedRemote", null),
                     access.open(),
+                    joinEvidence = { joinStore(context).read(binding, confirmedRevision) },
                 )
             }
             if (!completed) return WorkResult.retry()
             synchronized(lock) {
                 if (generation == prefs.getString(GENERATION, null)) {
                     synchronized(scheduleLock) {
-                        val edit = prefs.edit().remove("error").remove("publishing")
+                        val hasEvidence = prefs.getString(JoinEvidenceStore.TOKEN, null) == generation
+                        val edit = prefs.edit().remove("error").remove("publishing").remove(JoinEvidenceStore.TOKEN)
                             .putString("acknowledgedSettings", checkNotNull(publishedSettings))
                             .putLong("cycle", prefs.getLong("cycle", 0) + 1)
                             .putLong("lastSuccess", System.currentTimeMillis())
                         if (prefs.getLong("settingsRevision", 0) == settingsRevision) edit.remove("settingsDeadline")
                         save(edit)
+                        // 次の設定が確認記録を準備している場合も、この世代のファイルだけを片付けます。
+                        if (hasEvidence) joinStore(context).discard(generation)
                         manager.finishPublication()
                         reserved = null
                         schedule(context, manager.syncSchedule())

@@ -89,7 +89,7 @@ internal fun SQLiteDatabase.trackSyncCandidate(
     reading: String,
     candidate: SkkDictionaryCandidate,
     section: SkkDictionarySection,
-    syncEnabled: Boolean = false,
+    trackDeletion: Boolean = false,
 ) {
     // 登録後に削除した場合は未送信登録を取り消します。再登録時も削除履歴は残します。
     if (!registered) {
@@ -99,7 +99,7 @@ internal fun SQLiteDatabase.trackSyncCandidate(
         val bound = rawQuery("SELECT account_binding IS NOT NULL FROM sync_metadata", null).use {
             check(it.moveToFirst()); it.getInt(0) != 0
         }
-        if (!bound && !syncEnabled) return
+        if (!bound && !trackDeletion) return
     }
     execSQL("INSERT OR REPLACE INTO sync_candidate_changes VALUES(?,?,?,?,?,?,?,?,?)", arrayOf<Any?>(
         reading, candidate.text, candidate.okuriCondition.orEmpty(), if (candidate.dateExpression) 1 else 0,

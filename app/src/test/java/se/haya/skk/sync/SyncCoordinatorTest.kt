@@ -5,7 +5,9 @@ import org.junit.Test
 import se.haya.skk.core.PredictionHistoryEntry
 import se.haya.skk.core.dictionary.BackupRecord.Candidate
 import se.haya.skk.core.dictionary.BackupRecord.Usage
+import se.haya.skk.core.sync.JoinEvidence
 import se.haya.skk.core.sync.SyncChanges
+import se.haya.skk.core.sync.SyncCodec
 import se.haya.skk.core.sync.SyncData
 import se.haya.skk.dictionary.LocalSyncSnapshot
 import se.haya.skk.dictionary.SyncChangeRevisions
@@ -61,6 +63,7 @@ class SyncCoordinatorTest {
             takeShared: Boolean = false,
             confirmedRevision: Long = snapshot.revision,
             confirmedRemote: String? = if (takeShared) remoteDigest(session.readAll()) else null,
+            evidence: () -> JoinEvidence? = { null },
         ): Boolean = SyncCoordinator(
             snapshot = { snapshot },
             apply = { original, merged, bound, baseline, expectedGeneration, reset ->
@@ -83,7 +86,7 @@ class SyncCoordinatorTest {
             },
             checkBinding = { if (!authorized) throw DriveAuthException() },
             validateSettings = { _, _ -> },
-        ).sync(id, binding, takeShared, confirmedRevision, SyncScheduler.settingsDigest(settings), confirmedRemote, session)
+        ).sync(id, binding, takeShared, confirmedRevision, SyncScheduler.settingsDigest(settings), confirmedRemote, session, evidence)
     }
 
     private fun word(text: String) = Candidate("personal", text, 0, text, null, null)
@@ -133,11 +136,69 @@ class SyncCoordinatorTest {
         assertEquals(expected, a.snapshot.data)
     }
 
-    @Test fun initialDeletionRequiresConfirmationAfterRemoteReregistration() {
+    @Test fun joinRetryKeepsDeletionAndHistoryClearAcrossUnrelatedSharedEdit() {
+        val a = sharedDevice()
+        val b = Device("b", learned)
+        val preview = session().readAll()
+        val saved = JoinEvidence.capture(preview.map(SyncCodec::decode)).encode()
+        b.edit(SyncData(), SyncChanges(deleted = listOf(candidate), clearHistory = true))
+        val other = word("別")
+        a.edit(learned.copy(candidates = listOf(candidate, other),
+            history = learned.history + history(1).copy(reading = "別", surface = "別", lastUsedSequence = 2)))
+        assertTrue(a.sync(session()))
+        fun attempt() = b.sync(session(), confirmedRevision = 0, confirmedRemote = remoteDigest(preview)) {
+            JoinEvidence.decode(saved)
+        }
+        b.race = { b.snapshot = b.snapshot.copy(revision = b.snapshot.revision + 1) }
+        assertFalse(attempt())
+        assertTrue(attempt())
+        assertTrue(a.sync(session()))
+        for (device in listOf(a, b)) {
+            assertEquals(listOf("別"), device.snapshot.data.candidates.map { it.text })
+            assertTrue(device.snapshot.data.history.isEmpty())
+            assertTrue(device.snapshot.data.usage.isEmpty())
+        }
+    }
+
+    @Test fun joinPreservesLaterReregistrationAndStillPropagatesHistoryClear() {
+        val a = sharedDevice()
+        val b = Device("b", learned)
+        val preview = session().readAll()
+        val saved = JoinEvidence.capture(preview.map(SyncCodec::decode)).encode()
+        b.edit(SyncData(), SyncChanges(deleted = listOf(candidate), clearHistory = true))
+        a.reregister()
+        assertTrue(b.sync(session(), confirmedRevision = 0, confirmedRemote = remoteDigest(preview)) {
+            JoinEvidence.decode(saved)
+        })
+        assertTrue(a.sync(session()))
+        assertEquals(learned.copy(history = emptyList()), a.snapshot.data)
+        assertEquals(a.snapshot.data, b.snapshot.data)
+    }
+
+    @Test fun brokenJoinEvidenceStopsBeforeApplyButIsNotNeededAfterLocalCommit() {
+        sharedDevice()
+        val b = Device("b", learned)
+        b.edit(SyncData(), SyncChanges(deleted = listOf(candidate)))
+        val before = b.snapshot
+        val writes = drive.writes
+        assertThrows(SyncConflictException::class.java) {
+            b.sync(session(), confirmedRevision = 0) { throw SyncConflictException() }
+        }
+        assertEquals(before, b.snapshot)
+        assertEquals(writes, drive.writes)
+        val evidence = JoinEvidence.capture(session().readAll().map(SyncCodec::decode))
+        drive.failBeforeWrite = true
+        assertThrows(IOException::class.java) { b.sync(session(), confirmedRevision = 0) { evidence } }
+        drive.failBeforeWrite = false
+        assertTrue(b.sync(session()) { error("端末で確定した後は基準データを使います") })
+        assertEquals(SyncData(), b.snapshot.data)
+    }
+
+    @Test fun legacyInitialDeletionRequiresConfirmationAfterRemoteReregistration() {
         checkChangedPreview { it.reregister() }
     }
 
-    @Test fun initialDeletionRequiresConfirmationAfterUnrelatedRemoteEdit() {
+    @Test fun legacyInitialDeletionRequiresConfirmationAfterUnrelatedRemoteEdit() {
         checkChangedPreview {
             it.edit(learned.copy(candidates = listOf(candidate, word("別"))))
             assertTrue(it.sync(session()))

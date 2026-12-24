@@ -19,11 +19,13 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import se.haya.skk.core.sync.SyncChanges
 import se.haya.skk.core.sync.SyncCodec
 import se.haya.skk.core.sync.SyncData
 import se.haya.skk.core.sync.SyncMerge
 import se.haya.skk.dictionary.DictionaryRuntime
 import se.haya.skk.settings.SyncSettings
+import se.haya.skk.sync.JoinEvidenceWriteException
 import se.haya.skk.sync.SyncConfirmation
 import se.haya.skk.sync.SyncConflictException
 import se.haya.skk.sync.SyncDisableException
@@ -31,6 +33,7 @@ import se.haya.skk.sync.SyncError
 import se.haya.skk.sync.SyncScheduler
 import se.haya.skk.sync.SyncStatus
 import se.haya.skk.sync.remoteDigest
+import se.haya.skk.sync.syncError
 import se.haya.skk.sync.drive.DriveAccess
 import se.haya.skk.sync.drive.DriveAuthException
 import se.haya.skk.sync.drive.DriveDataException
@@ -284,26 +287,31 @@ class SyncSettingsActivity : SettingsPageActivity() {
             val remote = remoteBytes.map(SyncCodec::decode)
             val snapshot = DictionaryRuntime.get(applicationContext).syncSnapshot()
             val local = snapshot.data.copy(settings = SyncSettings.read(applicationContext))
-            val confirmation = SyncConfirmation(snapshot.revision, SyncScheduler.settingsDigest(local.settings),
-                remoteDigest(remoteBytes), attempt)
             val linked = snapshot.accountBinding == attempt.binding
-            val merged = SyncMerge.merge("preview", null, local, remote).data
+            val join = if (linked) null else SyncScheduler.joinStore(applicationContext)
+                .preview(binding, snapshot.revision, remote)
+            val confirmation = SyncConfirmation(snapshot.revision, SyncScheduler.settingsDigest(local.settings),
+                remoteDigest(remoteBytes), attempt, join = join)
+            val changes = join?.let { it.evidence.filter(remote, snapshot.changesSince(it.revision)) } ?: SyncChanges()
+            val merged = SyncMerge.merge("preview", null, local, remote, changes, confirmedJoin = !linked).data
             val shared = if (remote.isEmpty()) null else
                 SyncMerge.merge("preview", null, SyncData(), remote, takeShared = true).data
             if (!linked) SyncSettings.validate(applicationContext, local.settings, merged.settings)
             Preview(local, merged, shared, confirmation, linked)
         }) { (local, merged, shared, confirmation, linked) ->
+            val resuming = linked || confirmation.join?.resuming == true
             val summary = buildString {
                 append("Google アカウント　$selected\n\nこの端末　${counts(local)}")
                 if (!linked) append("\n統合後　${counts(merged)}")
                 if (shared != null) append("\n共有データ　${counts(shared)}")
                 if (linked) append("\n前回の同期からの変更を反映します。")
+                else if (resuming) append("\n最初の統合確認後に行った未送信の操作を反映します。")
                 else if (shared != null) append("\n初回の統合では設定は共有側を優先し、重複する予測統計は大きい方の件数を使います。")
             }
             val dialog = MaterialAlertDialogBuilder(this).setTitle("同期内容を確認")
                 .setMessage(summary)
-                .setPositiveButton(when { linked -> "再開時の影響を確認"; shared == null -> "同期を開始"; else -> "統合して開始" }) { _, _ ->
-                    if (linked) confirmResume(selected) {
+                .setPositiveButton(when { resuming -> "再開時の影響を確認"; shared == null -> "同期を開始"; else -> "統合して開始" }) { _, _ ->
+                    if (resuming) confirmResume(selected, confirmation.join?.missingEvidence == true) {
                         connect(selected, generated, entered, false, confirmation.copy(resumeConfirmed = true))
                     } else connect(selected, generated, entered, false, confirmation)
                 }.setNegativeButton("キャンセル") { _, _ -> reset() }
@@ -320,12 +328,17 @@ class SyncSettingsActivity : SettingsPageActivity() {
     }
 
     // 端末内で確定後に送信だけ失敗した場合、操作記録が消えていても未送信の置換が残ります。
-    internal fun confirmResume(selected: String, resume: () -> Unit) {
+    internal fun confirmResume(selected: String, missingEvidence: Boolean = false, resume: () -> Unit) {
+        val warning = if (missingEvidence) {
+            "前回確認した共有候補の記録を読み取れません。前回の確認後にこの端末で削除した候補は、" +
+                "他の端末でその後に再登録された場合も、今回確認した共有データから削除されることがあります。\n\n"
+        } else ""
         MaterialAlertDialogBuilder(this)
             .setTitle("全端末への変更を確認して再開しますか？")
             .setMessage(
-                "Google アカウント　$selected\n\n" +
+                "Google アカウント　$selected\n\n" + warning +
                     "停止前に送信待ちだった操作や停止中の操作は、再開すると同期する全端末に反映されます。端末に保存した後で送信に失敗した操作も対象です。\n\n" +
+                    "・候補の削除は、候補と関連する学習履歴を削除します。\n" +
                     "・個人辞書の全置換は個人辞書と候補順を置き換えます。\n" +
                     "・完全辞書バックアップの復元は個人辞書と候補順に加え、候補使用履歴と予測履歴も置き換えます。\n" +
                     "・予測履歴の消去は、他の端末が消去を受信するまでに学習した内容も消去します。\n\n" +
@@ -375,7 +388,7 @@ class SyncSettingsActivity : SettingsPageActivity() {
                         is DriveKeyException -> errorText(SyncError.KEY)
                         is DriveDataException, is IllegalArgumentException -> errorText(SyncError.DATA)
                         is NetworkWaitException -> waitText(error.reason)
-                        is java.io.IOException -> errorText(SyncError.NETWORK)
+                        is JoinEvidenceWriteException, is java.io.IOException -> errorText(syncError(error))
                         else -> errorText(SyncError.LOCAL)
                     }
                     MaterialAlertDialogBuilder(this).setMessage(message).setPositiveButton("閉じる", null).show()

@@ -134,6 +134,7 @@ class SQLiteDictionaryRepository internal constructor(
     private val failpoint: DictionaryWriteFailpoint,
     databaseConfigurator: DictionaryDatabaseConfigurator,
     private val syncEnabled: () -> Boolean = { false },
+    private val pendingMerge: () -> Boolean = { false },
 ) : Closeable {
     constructor(
         context: Context,
@@ -340,8 +341,10 @@ class SQLiteDictionaryRepository internal constructor(
             validateDeletionOrigins(database, request.origins, immutableApprovals)
 
             val syncRevision = database.advanceSyncRevision()
-            val trackingEnabled = syncEnabled()
-            if (trackingEnabled) {
+            val enabled = syncEnabled()
+            // 初回統合を確認した後の停止中も、送信を予約せずに削除だけを記録します。
+            val trackDeletion = enabled || pendingMerge()
+            if (enabled) {
                 val batch = SyncBatch(database, syncRevision, EXPLICIT_DELAY)
                 for (origin in request.origins) {
                     batch.record("candidate", origin.entryKey, origin.templateText, origin.okuriCondition,
@@ -362,7 +365,7 @@ class SQLiteDictionaryRepository internal constructor(
                     }
                     previous.candidates.filter {
                         CandidateIdentity(it.text, it.okuriCondition, it.dateExpression) in removed
-                    }.forEach { database.trackSyncCandidate(syncRevision, false, entryKey, it, previous.section, trackingEnabled) }
+                    }.forEach { database.trackSyncCandidate(syncRevision, false, entryKey, it, previous.section, trackDeletion) }
                     val rank = entryRank(database, PERSONAL_SOURCE_ID, entryKey) ?: throw CandidateOriginMismatchException()
                     database.delete(
                         TABLE_CANDIDATES,
@@ -970,6 +973,12 @@ class SQLiteDictionaryRepository internal constructor(
     }
 
     @Synchronized internal fun syncSchedule() = helper.readableDatabase.syncSchedule()
+
+    @Synchronized internal fun syncSetupState(): Pair<Long, String?> =
+        helper.readableDatabase.rawQuery("SELECT revision,account_binding FROM sync_metadata", null).use {
+            check(it.moveToFirst())
+            it.getLong(0) to it.nullableString(1)
+        }
 
     @Synchronized internal fun finishPublication() {
         helper.writableDatabase.delete("sync_schedule", "identity=X'01'", null)

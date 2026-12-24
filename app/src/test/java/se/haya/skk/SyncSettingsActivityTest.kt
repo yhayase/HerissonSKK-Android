@@ -125,6 +125,23 @@ class SyncSettingsActivityTest {
         }
     }
 
+    @Test fun `前回の記録がない場合は再登録した共有候補も削除し得ることを明示する`() {
+        val controller = Robolectric.buildActivity(SyncSettingsActivity::class.java).setup()
+        try {
+            var resumed = false
+            controller.get().confirmResume("user@example.invalid", missingEvidence = true) { resumed = true }
+            val views = ShadowDialog.getLatestDialog().window!!.decorView.descendants().filterIsInstance<TextView>()
+            val message = views.single { it.text.contains("user@example.invalid") }.text
+            assertTrue(message.contains("再登録された場合"))
+            assertTrue(message.contains("今回確認した共有データから削除"))
+            views.single { it.text == "キャンセル" }.performClick()
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(resumed)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
     private fun View.descendants(): List<View> = listOf(this) +
         if (this is ViewGroup) (0 until childCount).flatMap { getChildAt(it).descendants() } else emptyList()
 }

@@ -26,6 +26,9 @@ import se.haya.skk.core.sync.SyncCodec
 import se.haya.skk.core.sync.SyncMerge
 import se.haya.skk.core.sync.SyncData
 import se.haya.skk.sync.PendingBaseline
+import se.haya.skk.sync.SyncConfirmation
+import se.haya.skk.sync.SyncScheduler
+import se.haya.skk.sync.SyncSetup
 import se.haya.skk.sync.drive.DriveDataException
 import java.util.UUID
 
@@ -197,6 +200,60 @@ class LocalSyncRepositoryTest {
             assertTrue(replaced.replaceDictionary)
             assertTrue(replaced.registered.isEmpty())
             assertEquals(listOf("まえ"), replaced.deleted.map { it.text })
+        }
+    }
+
+    @Test fun `初回統合の確定前に停止しても確認後の削除だけを予約せず再開まで保持する`() {
+        val prefs = context.getSharedPreferences("sync_scheduler", android.content.Context.MODE_PRIVATE)
+        fun open() = SQLiteDictionaryRepository(context, name, DictionaryWriteFailpoint { }, DictionaryDatabaseConfigurator { },
+            syncEnabled = { SyncScheduler.isEnabled(context) }, pendingMerge = { SyncScheduler.hasPendingMerge(context) })
+        fun SQLiteDictionaryRepository.delete(reading: String) {
+            val generation = listSources().single().generation
+            deleteCandidate(DeleteCandidateRequest(generation, listOf(
+                StoredCandidateOriginRef("personal", generation, CandidateOriginKind.PERSONAL, reading, reading, null),
+            )), emptyMap())
+        }
+        val remote = open().use { repository ->
+            for (word in listOf("同意前", "置換", "統合")) {
+                repository.promotePersonalCandidate(word, SkkDictionaryCandidate(word))
+            }
+            repository.delete("同意前")
+            val shared = listOf(SyncMerge.merge("peer", null, repository.syncSnapshot().data, emptyList()))
+            fun confirmAndPause(replace: Boolean) {
+                val revision = repository.syncSnapshot().revision
+                val store = SyncScheduler.joinStore(context)
+                val confirmation = SyncConfirmation(revision, "settings", "remote", SyncSetup.Attempt("A"),
+                    join = store.preview("A", revision, shared))
+                val token = UUID.randomUUID().toString()
+                val edit = prefs.edit().putString("generation", token)
+                store.stage(edit, token, confirmation, replace)
+                assertTrue(edit.commit())
+                assertTrue(prefs.edit().remove("generation").commit())
+            }
+            confirmAndPause(replace = true)
+            repository.delete("置換")
+            assertTrue(repository.syncSnapshot().changes.deleted.isEmpty())
+            confirmAndPause(replace = false)
+            shared
+        }
+        open().use { repository ->
+            assertFalse(SyncScheduler.isEnabled(context))
+            assertNull(repository.syncSnapshot().accountBinding)
+            repository.delete("統合")
+            repository.clearPredictionHistory()
+        }
+        open().use { repository ->
+            assertNull(repository.syncSchedule().earliest)
+            val snapshot = repository.syncSnapshot()
+            val store = SyncScheduler.joinStore(context)
+            val resumed = store.preview("A", snapshot.revision, remote)
+            val changes = resumed.evidence.filter(remote, snapshot.changesSince(resumed.revision))
+            assertEquals(listOf("統合"), changes.deleted.map { it.text })
+            assertTrue(changes.clearHistory)
+            val merged = SyncMerge.merge("local", null, snapshot.data, remote, changes, confirmedJoin = true)
+            assertEquals(listOf("置換"), merged.data.candidates.map { it.text })
+            val other = store.preview("B", snapshot.revision, remote)
+            assertTrue(snapshot.changesSince(other.revision).deleted.isEmpty())
         }
     }
 

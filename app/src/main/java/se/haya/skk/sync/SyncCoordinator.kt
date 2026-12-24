@@ -1,6 +1,7 @@
 package se.haya.skk.sync
 
 import se.haya.skk.core.dictionary.BackupRecord.Candidate
+import se.haya.skk.core.sync.JoinEvidence
 import se.haya.skk.core.sync.SyncChanges
 import se.haya.skk.core.sync.SyncCodec
 import se.haya.skk.core.sync.SyncData
@@ -60,6 +61,7 @@ internal class SyncCoordinator(
         confirmedSettings: String?,
         confirmedRemote: String?,
         session: DriveSession,
+        joinEvidence: () -> JoinEvidence? = { null },
     ): Boolean {
         val remoteBytes = session.readAll()
         val remote = remoteBytes.map(SyncCodec::decode)
@@ -88,17 +90,19 @@ internal class SyncCoordinator(
             prior.registered.filterNot { it.identity() in deleted }
         } else emptyList()
         val reapply = prior != null && SyncMerge.hasNewDictionaryEpoch(prior.replica, remote)
+        val evidence = if (joining && !replacing) joinEvidence() else null
         val changes = when {
             replacing -> SyncChanges()
             // 初回統合を確認した後の削除・置換・履歴消去も共有側へ反映します。
-            joining -> original.changesSince(confirmedRevision)
+            joining -> original.changesSince(confirmedRevision).let { evidence?.filter(remote, it) ?: it }
             else -> original.changes.copy(
                 registered = (if (reapply) pending else emptyList()) + original.changes.registered,
             )
         }
         val joiningWithDeletion = joining && !changes.replaceDictionary && !changes.restore && changes.deleted.isNotEmpty()
-        val confirmedJoin = joiningWithDeletion && confirmedRemote != null && remoteDigest(remoteBytes) == confirmedRemote
-        // 共有内容が変わると、削除対象の再登録が確認の前か後かを判別できません。
+        val confirmedJoin = evidence != null ||
+            joiningWithDeletion && confirmedRemote != null && remoteDigest(remoteBytes) == confirmedRemote
+        // 旧版での確認時に候補の世代を保存していなければ、共有内容の変更時に再確認を求めます。
         if (joiningWithDeletion && !confirmedJoin && SyncMerge.hasReregisteredDeletionTarget(remote, changes.deleted)) {
             throw SyncConflictException()
         }

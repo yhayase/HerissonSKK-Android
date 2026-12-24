@@ -103,6 +103,17 @@ class DictionaryManager(
     internal fun acknowledgeSyncSnapshot(revision: Long, accountBinding: String, baseline: ByteArray): Boolean =
         repository.acknowledgeSyncSnapshot(revision, accountBinding, baseline)
 
+    /** 入力由来の削除が版の確認と同期の有効化の間に入らないよう、同じキューで確定します。 */
+    internal fun commitSyncSetup(commit: (Long, String?) -> Unit) {
+        val task = FutureTask {
+            check(!closed)
+            val (revision, binding) = repository.syncSetupState()
+            commit(revision, binding)
+        }
+        serialExecutor.execute(task)
+        awaitSyncCommit(task)
+    }
+
     internal fun applySyncSnapshot(
         original: LocalSyncSnapshot, data: SyncData, accountBinding: String, baseline: ByteArray,
         resetPredictionHistory: Boolean = false,
@@ -125,7 +136,7 @@ class DictionaryManager(
     }
 
     // 割り込まれても処理終了まで同期の排他を保ちます。
-    private fun awaitSyncCommit(task: FutureTask<Boolean>): Boolean {
+    private fun <T> awaitSyncCommit(task: FutureTask<T>): T {
         var interrupted = false
         try {
             while (true) {
@@ -1009,7 +1020,8 @@ class DictionaryManager(
             return DictionaryManager(
                 SQLiteDictionaryRepository(context.applicationContext,
                     failpoint = DictionaryWriteFailpoint { }, databaseConfigurator = DictionaryDatabaseConfigurator { },
-                    syncEnabled = { se.haya.skk.sync.SyncScheduler.isEnabled(context.applicationContext) }),
+                    syncEnabled = { se.haya.skk.sync.SyncScheduler.isEnabled(context.applicationContext) },
+                    pendingMerge = { se.haya.skk.sync.SyncScheduler.hasPendingMerge(context.applicationContext) }),
                 serial,
                 callbackExecutor,
                 fallbackSystems,

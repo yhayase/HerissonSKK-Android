@@ -3,6 +3,7 @@ package se.haya.skk.dictionary
 import android.content.Context
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -25,6 +26,9 @@ import se.haya.skk.core.sync.SyncData
 import se.haya.skk.core.sync.SyncMerge
 import se.haya.skk.core.sync.SyncCodec
 import se.haya.skk.sync.PendingBaseline
+import se.haya.skk.sync.SyncConfirmation
+import se.haya.skk.sync.SyncConflictException
+import se.haya.skk.sync.SyncScheduler
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30])
@@ -43,6 +47,51 @@ class DictionarySyncGateTest {
         serial.shutdown()
         serial.awaitTermination(5, SECONDS)
         context.deleteDatabase(name)
+    }
+
+    @Test fun `初回統合の確定より先の削除は再確認を求め確定中の削除は未送信として保持する`() {
+        val queue = LinkedBlockingQueue<Runnable>()
+        fun next() = checkNotNull(queue.poll(5, SECONDS))
+        SQLiteDictionaryRepository(context, name, DictionaryWriteFailpoint { }, DictionaryDatabaseConfigurator { },
+            syncEnabled = { SyncScheduler.isEnabled(context) }).use { tracked ->
+            val paused = DictionaryManager(tracked, Executor { queue.add(it) }, Executor { it.run() }, deferReads = false)
+            for (word in listOf("先", "後")) tracked.promotePersonalCandidate(word, SkkDictionaryCandidate(word))
+            paused.loadAsync()
+            next().run()
+            fun delete(word: String) {
+                val generation = tracked.listSources().single().generation
+                paused.deleteCandidate(DeleteCandidateRequest(generation, listOf(
+                    StoredCandidateOriginRef("personal", generation, CandidateOriginKind.PERSONAL, word, word, null),
+                )), true) { assertEquals(PersonalWriteResult.Applied, it) }
+            }
+            fun preview(): SyncConfirmation {
+                val revision = paused.syncSnapshot().revision
+                return SyncConfirmation(revision, "settings", "remote", checkNotNull(SyncScheduler.beginSetup(context, "A")),
+                    join = SyncScheduler.joinStore(context).preview("A", revision, emptyList()))
+            }
+            fun commit(confirmation: SyncConfirmation, credentials: () -> Unit) = worker.submit<String> {
+                paused.withSync { SyncScheduler.commitSetup(context, paused, "A", false, confirmation, "remote", credentials) }
+            }
+
+            val stale = preview()
+            delete("先")
+            val earlier = next()
+            val rejected = commit(stale) { error("古い確認では認証情報を保存できません") }
+            val check = next()
+            earlier.run()
+            check.run()
+            val failure = assertThrows(ExecutionException::class.java) { rejected.get(5, SECONDS) }
+            assertTrue(failure.cause is SyncConflictException)
+            assertFalse(SyncScheduler.isEnabled(context))
+            assertTrue(paused.syncSnapshot().changes.deleted.isEmpty())
+
+            val current = preview()
+            val enabled = commit(current) { delete("後") }
+            next().run()
+            assertEquals(enabled.get(5, SECONDS), SyncScheduler.generation(context))
+            next().run()
+            assertEquals(listOf("後"), paused.syncSnapshot().changesSince(current.revision).deleted.map { it.text })
+        }
     }
 
     @Test fun `同期設定の確認が失敗したら元の例外を返して版を進めない`() {
