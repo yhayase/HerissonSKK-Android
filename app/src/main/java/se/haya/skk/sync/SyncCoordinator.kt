@@ -5,6 +5,7 @@ import se.haya.skk.core.sync.JoinEvidence
 import se.haya.skk.core.sync.SyncChanges
 import se.haya.skk.core.sync.SyncCodec
 import se.haya.skk.core.sync.SyncData
+import se.haya.skk.core.sync.SyncLearningReset
 import se.haya.skk.core.sync.SyncMerge
 import se.haya.skk.core.sync.SyncReplica
 import se.haya.skk.dictionary.LocalSyncSnapshot
@@ -46,7 +47,7 @@ internal fun syncError(error: Exception): SyncError = when (error) {
 
 internal class SyncCoordinator(
     private val snapshot: () -> LocalSyncSnapshot,
-    private val apply: (LocalSyncSnapshot, SyncData, String, ByteArray, Long?, Boolean) -> Boolean,
+    private val apply: (LocalSyncSnapshot, SyncData, String, ByteArray, Long?, SyncLearningReset) -> Boolean,
     private val settingsGeneration: () -> Long,
     private val readSettings: () -> Map<String, String>,
     private val applySettings: (Map<String, String>, Map<String, String>) -> Unit,
@@ -118,9 +119,8 @@ internal class SyncCoordinator(
         if (replacing && readSettings() != settings) throw SyncConflictException()
         // 先に同期結果を SQLite へ確定します。通信中に入力があった場合は再計算し、
         // 送信直後の終了でも同じ増分や削除世代を再生成しないようにします。
-        val resetPredictionHistory = replacing ||
-            SyncMerge.discardsLocalHistory(prior?.replica, remote, changes, joinEvidence = evidence)
-        if (!apply(original, replica.data, binding, baseline, expectedGeneration, resetPredictionHistory)) {
+        val learningReset = SyncMerge.learningReset(prior?.replica, remote, changes, replacing, evidence)
+        if (!apply(original, replica.data, binding, baseline, expectedGeneration, learningReset)) {
             if (replacing) throw SyncConflictException()
             return false
         }

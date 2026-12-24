@@ -20,9 +20,11 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import se.haya.skk.core.DictionaryQuery
+import se.haya.skk.core.PredictionHistoryTarget
 import se.haya.skk.core.dictionary.SkkDictionaryCandidate
 import se.haya.skk.core.dictionary.SkkDictionaryCodec
 import se.haya.skk.core.sync.SyncData
+import se.haya.skk.core.sync.SyncLearningReset
 import se.haya.skk.core.sync.SyncMerge
 import se.haya.skk.core.sync.SyncCodec
 import se.haya.skk.sync.PendingBaseline
@@ -150,7 +152,7 @@ class DictionarySyncGateTest {
         val original = paused.syncSnapshot()
         fun apply() = worker.submit<Boolean> {
             paused.withSync {
-                paused.applySyncSnapshot(original, SyncData(), "a", byteArrayOf(1), resetPredictionHistory = true)
+                paused.applySyncSnapshot(original, SyncData(), "a", byteArrayOf(1), SyncLearningReset(history = true))
             }
         }
         val results = mutableListOf<PersonalWriteResult>()
@@ -160,16 +162,21 @@ class DictionarySyncGateTest {
         val sync = apply()
         val commit = next()
         learn("仮名")
+        paused.saveConfirmedCandidate("かな", SkkDictionaryCandidate("仮名"),
+            PredictionHistoryTarget("かな", "仮名", null, "仮名"), true, input) { results.add(it) }
         paused.savePersonalCandidate("こ", SkkDictionaryCandidate("子"), true, input,
             explicitlyRegistered = true) { results.add(it) }
         commit.run()
         assertTrue(sync.get(5, SECONDS))
         next().run()
         next().run()
+        next().run()
         assertEquals(listOf(PersonalWriteResult.Failed(PersonalWriteFailure.POLICY_REJECTED),
-            PersonalWriteResult.Applied), results)
+            PersonalWriteResult.Applied, PersonalWriteResult.Applied), results)
         val current = paused.syncSnapshot()
         assertTrue(current.data.history.isEmpty())
+        assertEquals(setOf("仮名", "子"), current.data.candidates.map { it.text }.toSet())
+        assertEquals("仮名", current.data.usage.single().committedText)
         assertEquals("子", current.changes.registered.single().text)
 
         // 古い版の適用に失敗しても、新たに受け付けた履歴を取り消しません。
@@ -181,6 +188,74 @@ class DictionarySyncGateTest {
         next().run()
         assertEquals(PersonalWriteResult.Applied, results.last())
         assertEquals("かな", paused.syncSnapshot().data.history.single().surface)
+    }
+
+    @Test fun `全置換の確定待ちに受け付けた通常学習は候補を戻さず使用履歴と予測履歴を残す`() =
+        checkQueuedLearning(restore = false)
+
+    @Test fun `完全復元の確定待ちに受け付けた通常学習と両履歴を破棄して明示登録を残す`() =
+        checkQueuedLearning(restore = true)
+
+    private fun checkQueuedLearning(restore: Boolean) {
+        val queue = LinkedBlockingQueue<Runnable>()
+        fun next() = checkNotNull(queue.poll(5, SECONDS))
+        SQLiteDictionaryRepository(context, name, DictionaryWriteFailpoint { }, DictionaryDatabaseConfigurator { },
+            syncEnabled = { true }).use { tracked ->
+            val paused = DictionaryManager(tracked, Executor { queue.add(it) }, Executor { it.run() }, deferReads = false)
+            tracked.promotePersonalCandidate("かな", SkkDictionaryCandidate("仮名"))
+            paused.loadAsync()
+            next().run()
+            val input = paused.captureInputWriteContext()
+            val original = paused.syncSnapshot()
+            val reset = SyncLearningReset(dictionary = true, usage = restore, history = restore)
+            fun apply() = worker.submit<Boolean> {
+                paused.withSync { paused.applySyncSnapshot(original, SyncData(), "a", byteArrayOf(1), reset) }
+            }
+            val results = mutableListOf<PersonalWriteResult>()
+            fun learn(text: String) {
+                paused.savePersonalCandidate("かな", SkkDictionaryCandidate(text), true, input,
+                    PredictionHistoryTarget("かな", text, null, text)) { results.add(it) }
+            }
+            val sync = apply()
+            val commit = next()
+            learn("仮名")
+            paused.savePersonalCandidate("こ", SkkDictionaryCandidate("古"), true, input) { results.add(it) }
+            paused.recordPredictionHistory("かな", "仮名", null, false, true, input) { results.add(it) }
+            paused.savePersonalCandidate("こ", SkkDictionaryCandidate("子"), true, input,
+                explicitlyRegistered = true) { results.add(it) }
+            commit.run()
+            assertTrue(sync.get(5, SECONDS))
+            val generation = tracked.listSources().single().generation
+            next().run()
+            next().run()
+            assertEquals(generation, tracked.listSources().single().generation)
+            assertEquals(if (restore) 0 else 1, paused.syncSchedule().count)
+            next().run()
+            next().run()
+            val rejected = PersonalWriteResult.Failed(PersonalWriteFailure.POLICY_REJECTED)
+            val history = if (restore) rejected else PersonalWriteResult.Applied
+            assertEquals(listOf(history, rejected, history, PersonalWriteResult.Applied), results)
+            val current = paused.syncSnapshot()
+            assertEquals("子", current.changes.registered.single().text)
+            assertEquals("子", current.data.candidates.single().text)
+            val expected = if (restore) emptyList() else listOf("仮名")
+            assertEquals(expected, current.data.usage.map { it.committedText })
+            assertEquals(expected, current.data.history.map { it.surface })
+
+            // 同じ入力欄での新しい学習と、版が競合して確定しなかった場合の学習を保存します。
+            learn("カナ")
+            next().run()
+            val stale = apply()
+            val conflict = next()
+            learn("佳奈")
+            conflict.run()
+            assertFalse(stale.get(5, SECONDS))
+            next().run()
+            assertEquals(listOf(PersonalWriteResult.Applied, PersonalWriteResult.Applied), results.takeLast(2))
+            val fresh = paused.syncSnapshot().data
+            assertEquals(setOf("子", "カナ", "佳奈"), fresh.candidates.map { it.text }.toSet())
+            assertEquals(expected + listOf("カナ", "佳奈"), fresh.usage.sortedBy { it.lastUsedSequence }.map { it.committedText })
+        }
     }
 
     @Test fun `オフラインでも予測履歴の消去には通信確認を要求しない`() {

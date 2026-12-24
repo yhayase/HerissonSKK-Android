@@ -9,6 +9,7 @@ import se.haya.skk.core.sync.JoinEvidence
 import se.haya.skk.core.sync.SyncChanges
 import se.haya.skk.core.sync.SyncCodec
 import se.haya.skk.core.sync.SyncData
+import se.haya.skk.core.sync.SyncLearningReset
 import se.haya.skk.dictionary.LocalSyncSnapshot
 import se.haya.skk.dictionary.SyncChangeRevisions
 import se.haya.skk.sync.drive.DriveCrypto
@@ -48,7 +49,7 @@ class SyncCoordinatorTest {
         var settingsGeneration = 0L
         var settingsRace: (() -> Unit)? = null
         var race: (() -> Unit)? = null
-        var resetPredictionHistory = false
+        var learningReset = SyncLearningReset()
         var authorized = true
         fun edit(data: SyncData, changes: SyncChanges = SyncChanges()) {
             snapshot = LocalSyncSnapshot(data, changes, snapshot.revision + 1,
@@ -73,7 +74,7 @@ class SyncCoordinatorTest {
                 race = null
                 if (original.revision != snapshot.revision ||
                     (expectedGeneration != null && expectedGeneration != settingsGeneration)) false else {
-                    resetPredictionHistory = reset
+                    learningReset = reset
                     snapshot = LocalSyncSnapshot(merged.copy(settings = emptyMap()),
                         SyncChanges(), snapshot.revision + 1, bound, baseline)
                     true
@@ -155,15 +156,15 @@ class SyncCoordinatorTest {
         assertTrue(a.sync(session()))
         b.race = { b.edit(learned.copy(history = listOf(history(4)))) }
         assertFalse(join())
-        assertFalse(b.resetPredictionHistory)
+        assertFalse(b.learningReset.history)
 
         drive.failBeforeWrite = true
         assertThrows(IOException::class.java) { join() }
-        assertTrue(b.resetPredictionHistory)
+        assertTrue(b.learningReset.history)
         assertEquals(learned.copy(history = emptyList()), b.snapshot.data)
         drive.failBeforeWrite = false
         assertTrue(join())
-        assertFalse(b.resetPredictionHistory)
+        assertFalse(b.learningReset.history)
         assertTrue(a.sync(session()))
         assertEquals(learned.copy(history = emptyList()), a.snapshot.data)
 
@@ -191,7 +192,7 @@ class SyncCoordinatorTest {
         a.edit(shared, SyncChanges(replaceDictionary = !restore, restore = restore))
         assertTrue(a.sync(session()))
         assertTrue(join())
-        assertEquals(restore, b.resetPredictionHistory)
+        assertEquals(SyncLearningReset(dictionary = true, usage = restore, history = restore), b.learningReset)
         assertTrue(a.sync(session()))
         for (device in listOf(a, b)) {
             assertEquals(setOf("共有", "登録"), device.snapshot.data.candidates.map { it.text }.toSet())
@@ -210,7 +211,7 @@ class SyncCoordinatorTest {
         val b = Device("b", learned)
         val join = b.pendingJoin()
         assertTrue(join())
-        assertFalse(b.resetPredictionHistory)
+        assertEquals(SyncLearningReset(), b.learningReset)
         assertTrue(a.sync(session()))
         assertEquals(learned, b.snapshot.data)
         assertEquals(learned, a.snapshot.data)
@@ -297,21 +298,25 @@ class SyncCoordinatorTest {
         assertEquals(learned.usage, a.snapshot.data.usage)
     }
 
-    @Test fun onlySharedReplacementAndIncomingHistoryEpochCancelQueuedLearning() {
+    @Test fun onlySharedOverwriteAndIncomingEpochsCancelCorrespondingQueuedLearning() {
         val a = Device("a", SyncData())
         val b = Device("b", SyncData())
         a.sync(session())
         b.sync(session(), takeShared = true)
-        assertTrue(b.resetPredictionHistory)
+        assertEquals(SyncLearningReset(dictionary = true, usage = true, history = true), b.learningReset)
         for (change in listOf(SyncChanges(replaceDictionary = true), SyncChanges(clearHistory = true),
                 SyncChanges(restore = true))) {
             a.edit(SyncData(), change)
             a.sync(session())
-            assertFalse(a.resetPredictionHistory)
+            assertEquals(SyncLearningReset(), a.learningReset)
             b.sync(session())
-            assertEquals(change.clearHistory || change.restore, b.resetPredictionHistory)
+            assertEquals(SyncLearningReset(
+                dictionary = change.replaceDictionary || change.restore,
+                usage = change.restore,
+                history = change.clearHistory || change.restore,
+            ), b.learningReset)
             b.sync(session())
-            assertFalse(b.resetPredictionHistory)
+            assertEquals(SyncLearningReset(), b.learningReset)
         }
     }
 
@@ -325,11 +330,11 @@ class SyncCoordinatorTest {
         a.edit(SyncData(), clear)
         a.sync(session())
         b.sync(session())
-        assertTrue(b.resetPredictionHistory)
+        assertTrue(b.learningReset.history)
         assertTrue(b.snapshot.data.history.isEmpty())
         b.edit(SyncData(history = listOf(history(1))))
         b.sync(session())
-        assertFalse(b.resetPredictionHistory)
+        assertFalse(b.learningReset.history)
         assertEquals(listOf(history(1)), b.snapshot.data.history)
     }
 

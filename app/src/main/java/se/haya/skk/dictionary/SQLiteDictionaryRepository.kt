@@ -257,10 +257,7 @@ class SQLiteDictionaryRepository internal constructor(
             if (syncEnabled()) {
                 val batch = SyncBatch(database, syncRevision, if (explicitlyRegistered) EXPLICIT_DELAY else LEARNING_DELAY)
                 batch.candidate(key, candidate)
-                historyTarget?.let {
-                    batch.record("usage", it.readingKey, it.templateText, it.okuriCondition,
-                        it.dateExpression.toString(), it.committedText)
-                }
+                historyTarget?.let { batch.usage(it) }
             }
             if (explicitlyRegistered) {
                 database.trackSyncCandidate(syncRevision, true, key, candidate, retainedSection)
@@ -271,6 +268,23 @@ class SQLiteDictionaryRepository internal constructor(
             published
         }
     }
+
+    /** 辞書の全置換を受け取ったときは、置換前の候補を戻さずに使用履歴だけを保存します。 */
+    @Synchronized
+    internal fun recordPredictionUsage(target: PredictionHistoryTarget, mayWrite: () -> Boolean) {
+        val database = helper.writableDatabase
+        database.inTransaction {
+            if (!mayWrite()) throw PersonalDataPolicyRejectedException()
+            recordPredictionUsage(database, target)
+            val revision = database.advanceSyncRevision()
+            if (syncEnabled()) SyncBatch(database, revision, LEARNING_DELAY).usage(target)
+            failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
+        }
+    }
+
+    private fun SyncBatch.usage(target: PredictionHistoryTarget) =
+        record("usage", target.readingKey, target.templateText, target.okuriCondition,
+            target.dateExpression.toString(), target.committedText)
 
     /** 入力先へ受理された候補の予測順位を、通常学習と同じトランザクションで更新します。 */
     private fun recordPredictionUsage(database: SQLiteDatabase, target: PredictionHistoryTarget) {

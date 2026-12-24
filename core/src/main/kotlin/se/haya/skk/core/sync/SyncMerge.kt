@@ -11,6 +11,13 @@ data class SyncData(
     val settings: Map<String, String> = emptyMap(),
 )
 
+/** 同期で採用した世代より前の入力から破棄する学習です。明示登録は含みません。 */
+data class SyncLearningReset(
+    val dictionary: Boolean = false,
+    val usage: Boolean = false,
+    val history: Boolean = false,
+)
+
 data class SyncChanges(
     val registered: List<Candidate> = emptyList(),
     val replaceDictionary: Boolean = false,
@@ -138,6 +145,22 @@ object SyncMerge {
         }
     }
 
+    // 統合に使った端末の状態と、確定待ちの間に受け付けた入力に同じ判定を使います。
+    fun learningReset(
+        previous: SyncReplica?, remote: List<SyncReplica>, changes: SyncChanges,
+        takeShared: Boolean = false, joinEvidence: JoinEvidence? = null,
+    ): SyncLearningReset {
+        if (takeShared) return SyncLearningReset(dictionary = true, usage = true, history = true)
+        if (changes.restore) return SyncLearningReset()
+        val dictionary = previous?.dictionaryEpoch ?: joinEvidence?.dictionaryEpoch
+        val usage = previous?.usageEpoch ?: joinEvidence?.usageEpoch
+        return SyncLearningReset(
+            dictionary = !changes.replaceDictionary && dictionary != null && remote.any { it.dictionaryEpoch > dictionary },
+            usage = usage != null && remote.any { it.usageEpoch > usage },
+            history = discardsLocalHistory(previous, remote, changes, joinEvidence),
+        )
+    }
+
     fun merge(
         id: String,
         previous: SyncReplica?,
@@ -170,8 +193,9 @@ object SyncMerge {
         val uploadedHistory = hashSetOf<PredictionHistoryEntry>()
         val settings = sortedMapOf<String, Setting>()
         // 初回統合でも、参加を確認した後の全置換・復元・履歴消去を既存端末と同じように扱います。
+        val learningReset = learningReset(previous, remote, changes, takeShared, joinEvidence)
         if (!takeShared) updateWords(words, previous, local, changes, dictionary, now, resets, confirmedJoin,
-            previous?.dictionaryEpoch ?: joinEvidence?.dictionaryEpoch)
+            learningReset.dictionary)
         for (peer in peers) {
             if (peer.usageEpoch == usage) for (use in peer.uses) {
                 val origin = use.value.origin()
@@ -194,8 +218,7 @@ object SyncMerge {
         }
         if (!takeShared) {
             val old = previous?.data
-            val observedUsage = previous?.usageEpoch ?: joinEvidence?.usageEpoch
-            if (usage == now || observedUsage == null || usage <= observedUsage) {
+            if (!learningReset.usage) {
                 val before = old?.usage.orEmpty().associateBy { it.key() }
                 for (use in local.usage) {
                     val origin = use.origin()
@@ -207,7 +230,7 @@ object SyncMerge {
                     }
                 }
             }
-            if (!discardsLocalHistory(previous, remote, changes, joinEvidence)) {
+            if (!learningReset.history) {
                 updateCounts(counts, previous, local, now, history == now, resets, changes.insertedHistory, uploadedHistory)
             }
             val prior = old?.settings.orEmpty()
@@ -239,10 +262,9 @@ object SyncMerge {
     private fun updateWords(
         words: MutableMap<Candidate, Word>, previous: SyncReplica?, local: SyncData,
         changes: SyncChanges, epoch: Stamp, now: Stamp, resets: MutableMap<Candidate, Reset>,
-        confirmedJoin: Boolean, observedEpoch: Stamp?,
+        confirmedJoin: Boolean, stale: Boolean,
     ) {
         val reset = epoch == now
-        val stale = !reset && observedEpoch != null && epoch > observedEpoch
         val before = if (reset) emptyMap() else previous?.data?.candidates.orEmpty().associateBy { it.key() }
         val generations = previous?.words.orEmpty().associate { it.value.key() to it.generation }
         // 初回統合では、確認した世代に対する削除だけが呼び出し側で選別されています。

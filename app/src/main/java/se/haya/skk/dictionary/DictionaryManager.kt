@@ -16,6 +16,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import se.haya.skk.core.sync.SyncData
+import se.haya.skk.core.sync.SyncLearningReset
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import se.haya.skk.core.DictionaryQuery
@@ -116,15 +117,14 @@ class DictionaryManager(
 
     internal fun applySyncSnapshot(
         original: LocalSyncSnapshot, data: SyncData, accountBinding: String, baseline: ByteArray,
-        resetPredictionHistory: Boolean = false,
+        learningReset: SyncLearningReset = SyncLearningReset(),
         guard: (() -> Boolean) -> Boolean = { it() },
     ): Boolean {
         // 差分はワーカーで計算し、先に受け付けた履歴保存の後で版の確認から公開までを実行します。
         return repository.applySyncSnapshot(original.revision, data, accountBinding, baseline, original.data) { commit ->
             val task = FutureTask {
                 if (!guard(commit)) return@FutureTask false
-                // 確定待ちの間に受け付けた予測履歴だけを取り消し、明示登録や使用履歴は残します。
-                if (resetPredictionHistory) predictionStatsPolicy.invalidatePermits()
+                invalidateQueuedLearning(learningReset)
                 val loaded = runCatching { buildPublished() }
                 if (loaded.isFailure) publishRefreshFailure()
                 publish(loaded.getOrThrow())
@@ -167,8 +167,22 @@ class DictionaryManager(
         val candidate: SkkDictionaryCandidate,
         val context: DictionaryInputWriteContext,
         val permit: PersonalDataPolicy.Permit,
+        val explicitlyRegistered: Boolean,
     )
     private val pendingPromotions = linkedMapOf<Any, PendingPromotion>()
+    private var promotionEpoch = Any()
+    private var usageEpoch = Any()
+
+    // 入力欄は維持し、確定待ちの間に受け付けた学習だけを種類ごとに取り消します。
+    @Synchronized
+    private fun invalidateQueuedLearning(reset: SyncLearningReset) {
+        if (reset.dictionary) {
+            promotionEpoch = Any()
+            pendingPromotions.values.removeAll { !it.explicitlyRegistered }
+        }
+        if (reset.usage) usageEpoch = Any()
+        if (reset.history) predictionStatsPolicy.invalidatePermits()
+    }
 
     private val observers = linkedMapOf<Long, (DictionaryManagerStatus) -> Unit>()
     private val fallbackSystems = fallbackSystems.toList() +
@@ -421,15 +435,24 @@ class DictionaryManager(
             return
         }
         val promotionId = Any()
-        pendingPromotions[promotionId] = PendingPromotion(key, candidate, inputContext, permit)
+        val acceptedPromotion = promotionEpoch
+        val acceptedUsage = usageEpoch
+        pendingPromotions[promotionId] = PendingPromotion(key, candidate, inputContext, permit, explicitlyRegistered)
         if (pendingPromotions.size > 128) pendingPromotions.remove(pendingPromotions.keys.first())
         serialExecutor.execute {
             val saved = runCatching {
                 requireInputWrite(inputContext)
-                repository.promotePersonalCandidate(key, candidate, historyTarget, section = section,
-                    explicitlyRegistered = explicitlyRegistered) {
+                val mayWrite = {
                     requireInputWrite(inputContext)
                     personalDataPolicy.accepts(permit)
+                }
+                val usage = historyTarget?.takeIf { acceptedUsage === usageEpoch }
+                if (explicitlyRegistered || acceptedPromotion === promotionEpoch) {
+                    repository.promotePersonalCandidate(key, candidate, usage, section, explicitlyRegistered, mayWrite)
+                } else if (usage != null) {
+                    repository.recordPredictionUsage(usage, mayWrite)
+                } else {
+                    throw PersonalDataPolicyRejectedException()
                 }
             }
             val error = saved.exceptionOrNull()

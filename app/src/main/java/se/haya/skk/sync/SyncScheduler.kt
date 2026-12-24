@@ -367,10 +367,10 @@ object SyncScheduler {
             val completed = manager.withSync {
                 val coordinator = SyncCoordinator(
                     snapshot = manager::syncSnapshot,
-                    apply = { original, data, account, baseline, expectedGeneration, resetPredictionHistory ->
+                    apply = { original, data, account, baseline, expectedGeneration, learningReset ->
                         synchronized(lock) {
                             checkCurrent()
-                            manager.applySyncSnapshot(original, data, account, baseline, resetPredictionHistory) { commit ->
+                            manager.applySyncSnapshot(original, data, account, baseline, learningReset) { commit ->
                                 if (expectedGeneration == null) commit()
                                 else SyncSettings.withGeneration(expectedGeneration, commit)
                             }
