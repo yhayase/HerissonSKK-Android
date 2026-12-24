@@ -99,6 +99,31 @@ class SyncReplica internal constructor(
 }
 
 object SyncMerge {
+    fun hasReregisteredDeletionTarget(remote: List<SyncReplica>, deleted: List<Candidate>): Boolean {
+        val epoch = remote.maxOfOrNull { it.dictionaryEpoch } ?: return false
+        val words = sharedWords(remote, epoch)
+        return deleted.any { candidate ->
+            val word = words[candidate.key()]
+            word != null && !word.deleted && word.generation > 0
+        }
+    }
+
+    private fun sharedWords(peers: List<SyncReplica>, dictionary: Stamp): MutableMap<Candidate, Word> {
+        val words = mutableMapOf<Candidate, Word>()
+        for (peer in peers) {
+            if (peer.dictionaryEpoch == dictionary) for (word in peer.words) {
+                val key = word.value.key()
+                val old = words[key]
+                // 同じ共有時刻を引き継いだ同時再登録でも、読み込み順によらず同じ注記を選びます。
+                if (old == null || compareValuesBy(word, old, Word::generation, Word::deleted, Word::stamp,
+                        { it.value.annotation }, { it.value.annotationIsPersonal }) > 0) {
+                    words[key] = word
+                }
+            }
+        }
+        return words
+    }
+
     fun hasNewDictionaryEpoch(previous: SyncReplica, remote: List<SyncReplica>): Boolean =
         remote.any { it.dictionaryEpoch > previous.dictionaryEpoch }
 
@@ -116,6 +141,7 @@ object SyncMerge {
         remote: List<SyncReplica>,
         changes: SyncChanges = SyncChanges(),
         takeShared: Boolean = false,
+        confirmedJoin: Boolean = false,
     ): SyncReplica {
         require(id.isNotBlank() && (previous == null || previous.id == id))
         require(!takeShared || remote.isNotEmpty())
@@ -133,21 +159,12 @@ object SyncMerge {
                 if (key !in resets || stamp > resets.getValue(key)) resets[key] = stamp
             }
         }
-        val words = mutableMapOf<Candidate, Word>()
+        val words = sharedWords(peers, dictionary)
         val uses = mutableMapOf<Usage, Use>()
         val counts = mutableMapOf<PredictionHistoryEntry, Count>()
         val uploadedHistory = hashSetOf<PredictionHistoryEntry>()
         val settings = sortedMapOf<String, Setting>()
-        for (peer in peers) {
-            if (peer.dictionaryEpoch == dictionary) for (word in peer.words) {
-                val key = word.value.key()
-                val old = words[key]
-                if (old == null || compareValuesBy(word, old, Word::generation, Word::deleted, Word::stamp) > 0) {
-                    words[key] = word
-                }
-            }
-        }
-        if (!takeShared) updateWords(words, previous, local, changes, dictionary, now, resets)
+        if (!takeShared) updateWords(words, previous, local, changes, dictionary, now, resets, confirmedJoin)
         for (peer in peers) {
             if (peer.usageEpoch == usage) for (use in peer.uses) {
                 val origin = use.value.origin()
@@ -214,16 +231,20 @@ object SyncMerge {
     private fun updateWords(
         words: MutableMap<Candidate, Word>, previous: SyncReplica?, local: SyncData,
         changes: SyncChanges, epoch: Stamp, now: Stamp, resets: MutableMap<Candidate, Reset>,
+        confirmedJoin: Boolean,
     ) {
         val reset = epoch == now
         val stale = previous != null && !reset && previous.dictionaryEpoch != epoch
         val before = if (reset) emptyMap() else previous?.data?.candidates.orEmpty().associateBy { it.key() }
         val generations = previous?.words.orEmpty().associate { it.value.key() to it.generation }
+        // 初回確認時から共有内容が変わっていなければ、明示削除の対象は確認した世代です。
+        fun deletionGeneration(key: Candidate) =
+            if (previous == null && confirmedJoin) words[key]?.generation ?: 0L else generations[key] ?: 0L
         // 古い世代の削除で、再登録後の学習まで消さないようにします。
         if (!stale) for (candidate in changes.deleted) {
             val key = candidate.key()
             val generation = words[key]?.generation ?: 0L
-            if (reset || generation == (generations[key] ?: 0L)) {
+            if (reset || generation == deletionGeneration(key)) {
                 resets[key] = Reset(epoch, generation, true, now)
             }
         }
@@ -242,7 +263,7 @@ object SyncMerge {
             val deleted = pending.map { it.key() }.filter { it !in registered || it !in current }
             for (key in (before.keys - current.keys) + deleted) {
                 val old = words[key]
-                if ((old?.generation ?: 0) <= (generations[key] ?: 0)) {
+                if ((old?.generation ?: 0) <= deletionGeneration(key)) {
                     words[key] = Word(key, now, old?.generation ?: 0, true)
                 }
             }
@@ -252,8 +273,14 @@ object SyncMerge {
             val explicit = key in registered
             if (stale && !explicit || old?.deleted == true && !explicit) continue
             if (!explicit && (old?.generation ?: 0) > (generations[key] ?: 0)) continue
-            if (joining && old != null && !old.deleted || before[key] == candidate && !explicit) continue
-            val value = if (joining) {
+            if (before[key] == candidate && !explicit) continue
+            val sharedWord = old?.takeIf { joining && !it.deleted }
+            val value = if (sharedWord != null) {
+                // 確認後に削除して再登録した語は、共有側の位置を保って学習世代を進めます。
+                if (!explicit || resets[key]?.stamp != now) continue
+                candidate.copy(ordinal = sharedWord.value.ordinal, entryOrder = sharedWord.value.entryOrder,
+                    section = sharedWord.value.section)
+            } else if (joining) {
                 val reading = candidate.entryKey
                 val ordinal = Math.addExact(nextOrdinal[reading] ?: -1, 1)
                 nextOrdinal[reading] = ordinal
@@ -271,7 +298,8 @@ object SyncMerge {
                 resets[key]?.let { resets[key] = Reset(epoch, next, false, it.stamp) }
                 next
             } else prior
-            words[key] = Word(value, now, generation, false)
+            // 別端末で同じ順位に登録された候補の順序は、共有側の時刻で決まります。
+            words[key] = Word(value, sharedWord?.stamp ?: now, generation, false)
         }
     }
 

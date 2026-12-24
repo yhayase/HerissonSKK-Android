@@ -120,6 +120,33 @@ class SyncMergeTest {
         assertEquals(mapOf("色" to "黒", "future" to "opaque"), edited.data.settings)
     }
 
+    @Test fun joinReregistrationPreservesOrderOfConcurrentCandidatesWithSameOrdinal() {
+        val other = merge("B", null, SyncData(listOf(b)), emptyList())
+        val peers = listOf(first, other)
+        val expected = listOf(b, a.copy(ordinal = 1))
+        assertEquals(expected, merge("C", null, SyncData(), peers).data.candidates)
+        val joined = merge("C", null, SyncData(listOf(a)), peers,
+            SyncChanges(deleted = listOf(a), registered = listOf(a)), confirmedJoin = true)
+        assertEquals(expected, joined.data.candidates)
+        val synced = merge("A", first, first.data, listOf(other, joined))
+        assertEquals(expected, synced.data.candidates)
+        assertTrue(synced.data.usage.isEmpty())
+        assertTrue(synced.data.history.isEmpty())
+    }
+
+    @Test fun concurrentJoinReregistrationsChooseSameAnnotationRegardlessOfPeerOrder() {
+        fun join(id: String, candidate: Candidate) = merge(id, null, SyncData(listOf(candidate)), listOf(first),
+            SyncChanges(deleted = listOf(a), registered = listOf(candidate)), confirmedJoin = true)
+        fun checkOrder(left: Candidate, right: Candidate) {
+            val peers = listOf(join("B", left), join("C", right))
+            for (order in listOf(peers, peers.reversed())) {
+                assertEquals(listOf(right), merge("D", null, SyncData(), order).data.candidates)
+            }
+        }
+        checkOrder(a.copy(annotation = "注記1"), a.copy(annotation = "注記2", annotationIsPersonal = false))
+        checkOrder(a.copy(annotationIsPersonal = false), a)
+    }
+
     @Test fun joinComparesTotalsIncludingSharedIncrements() {
         val learned = merge("A", first, first.increment(5), emptyList())
         val smaller = merge("B", null, initial.copy(history = history(7)), listOf(learned))

@@ -4,6 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import se.haya.skk.core.PredictionHistoryEntry
 import se.haya.skk.core.dictionary.BackupRecord.Candidate
+import se.haya.skk.core.dictionary.BackupRecord.Usage
 import se.haya.skk.core.sync.SyncChanges
 import se.haya.skk.core.sync.SyncData
 import se.haya.skk.dictionary.LocalSyncSnapshot
@@ -87,6 +88,80 @@ class SyncCoordinatorTest {
 
     private fun word(text: String) = Candidate("personal", text, 0, text, null, null)
     private fun history(count: Int) = PredictionHistoryEntry("よみ", "語", null, count, 1, false)
+
+    private val candidate = word("語").copy(entryKey = "よみ")
+    private val learned = SyncData(listOf(candidate), listOf(Usage("よみ", "語", null, "語", 1)), listOf(history(3)))
+
+    private fun Device.reregister() {
+        edit(SyncData(), SyncChanges(deleted = listOf(candidate)))
+        assertTrue(sync(session()))
+        edit(learned, SyncChanges(registered = listOf(candidate)))
+        assertTrue(sync(session()))
+        assertEquals(learned, snapshot.data)
+    }
+
+    private fun sharedDevice() = Device("a", learned).apply {
+        assertTrue(sync(session()))
+        reregister()
+    }
+
+    @Test fun initialDeletionRemovesConfirmedReregistrationAndLearning() {
+        val a = sharedDevice()
+        val b = Device("b", learned)
+        val preview = remoteDigest(session().readAll())
+        b.edit(SyncData(), SyncChanges(deleted = listOf(candidate)))
+        assertTrue(b.sync(session(), confirmedRevision = 0, confirmedRemote = preview))
+        assertEquals(SyncData(), b.snapshot.data)
+        assertTrue(a.sync(session()))
+        assertEquals(SyncData(), a.snapshot.data)
+    }
+
+    @Test fun initialReregistrationKeepsOnlyFreshLearningAndSharedOrder() {
+        val a = sharedDevice()
+        val other = candidate.copy(text = "読み", ordinal = 1)
+        val ordered = listOf(candidate, other)
+        a.edit(learned.copy(candidates = ordered))
+        assertTrue(a.sync(session()))
+        val b = Device("b", learned)
+        val preview = remoteDigest(session().readAll())
+        val fresh = SyncData(listOf(candidate), listOf(Usage("よみ", "語", null, "新", 1)), listOf(history(1)))
+        b.edit(fresh, SyncChanges(deleted = listOf(candidate), registered = listOf(candidate)))
+        assertTrue(b.sync(session(), confirmedRevision = 0, confirmedRemote = preview))
+        val expected = fresh.copy(candidates = ordered)
+        assertEquals(expected, b.snapshot.data)
+        assertTrue(a.sync(session()))
+        assertEquals(expected, a.snapshot.data)
+    }
+
+    @Test fun initialDeletionRequiresConfirmationAfterRemoteReregistration() {
+        checkChangedPreview { it.reregister() }
+    }
+
+    @Test fun initialDeletionRequiresConfirmationAfterUnrelatedRemoteEdit() {
+        checkChangedPreview {
+            it.edit(learned.copy(candidates = listOf(candidate, word("別"))))
+            assertTrue(it.sync(session()))
+        }
+    }
+
+    private fun checkChangedPreview(change: (Device) -> Unit) {
+        val a = sharedDevice()
+        val b = Device("b", learned)
+        val preview = remoteDigest(session().readAll())
+        b.edit(SyncData(), SyncChanges(deleted = listOf(candidate)))
+        change(a)
+        val pending = b.snapshot
+        val writes = drive.writes
+        assertThrows(SyncConflictException::class.java) {
+            b.sync(session(), confirmedRevision = 0, confirmedRemote = preview)
+        }
+        assertEquals(pending, b.snapshot)
+        assertEquals(writes, drive.writes)
+        assertTrue(a.sync(session()))
+        assertTrue(candidate in a.snapshot.data.candidates)
+        assertEquals(learned.history, a.snapshot.data.history)
+        assertEquals(learned.usage, a.snapshot.data.usage)
+    }
 
     @Test fun onlySharedReplacementAndIncomingHistoryEpochCancelQueuedLearning() {
         val a = Device("a", SyncData())

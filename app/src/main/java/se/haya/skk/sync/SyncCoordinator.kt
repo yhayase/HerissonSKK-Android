@@ -96,8 +96,14 @@ internal class SyncCoordinator(
                 registered = (if (reapply) pending else emptyList()) + original.changes.registered,
             )
         }
+        val joiningWithDeletion = joining && !changes.replaceDictionary && !changes.restore && changes.deleted.isNotEmpty()
+        val confirmedJoin = joiningWithDeletion && confirmedRemote != null && remoteDigest(remoteBytes) == confirmedRemote
+        // 共有内容が変わると、削除対象の再登録が確認の前か後かを判別できません。
+        if (joiningWithDeletion && !confirmedJoin && SyncMerge.hasReregisteredDeletionTarget(remote, changes.deleted)) {
+            throw SyncConflictException()
+        }
         val replica = SyncMerge.merge(device, prior?.replica, original.data.copy(settings = settings),
-            remote, changes, replacing)
+            remote, changes, replacing, confirmedJoin = confirmedJoin)
         validateSettings(settings, replica.data.settings)
         val encoded = SyncCodec.encode(replica)
         val publish = if (ownBytes?.contentEquals(encoded) == true) null else session.preparePublish(device, encoded)
