@@ -208,8 +208,18 @@ class SQLiteDictionaryRepository internal constructor(
         return database.inTransaction {
             val current = requireSource(database, PERSONAL_SOURCE_ID)
             checkGeneration(current, expectedGeneration)
-            val merged = mergeEntries(document.entries, readEntries(database, PERSONAL_SOURCE_ID))
-            replaceRows(database, PERSONAL_SOURCE_ID, merged)
+            // 取込対象外の順位は共有済みのため維持し、対象の読みだけを現在の先頭より上に置きます。
+            val maximum = maximumEntryRank(database, PERSONAL_SOURCE_ID)
+            document.entries.forEachIndexed { index, entry ->
+                val previous = readEntries(database, PERSONAL_SOURCE_ID, entry.key)
+                val merged = mergeEntries(listOf(entry), previous)
+                database.delete(TABLE_CANDIDATES,
+                    "$COLUMN_SOURCE_ID=? AND $COLUMN_ENTRY_KEY=? AND $COLUMN_ENTRY_RANK<=?",
+                    arrayOf(PERSONAL_SOURCE_ID, entry.key, maximum.toString()))
+                val rank = Math.addExact(maximum, (document.entries.size - index).toLong())
+                insertRows(database, PERSONAL_SOURCE_ID, merged, rank)
+                database.dirtyReading(entry.key)
+            }
             val revision = database.advanceSyncRevision()
             if (syncEnabled()) {
                 val batch = SyncBatch(database, revision, EXPLICIT_DELAY)
@@ -252,6 +262,11 @@ class SQLiteDictionaryRepository internal constructor(
             database.delete(TABLE_CANDIDATES,
                 "$COLUMN_SOURCE_ID = ? AND $COLUMN_ENTRY_KEY = ?", arrayOf(PERSONAL_SOURCE_ID, key))
             insertRows(database, PERSONAL_SOURCE_ID, merged, rank)
+            database.dirtyReading(key)
+            if (explicitlyRegistered && database.revivesDeletedWord(key, candidate)) {
+                // 再登録そのものに伴う使用を記録する前に、削除後の通常学習を破棄します。
+                deleteOriginLearning(database, UsageDeletionIdentity(key, candidate.text, candidate.okuriCondition, candidate.dateExpression))
+            }
             historyTarget?.let { recordPredictionUsage(database, it) }
             val syncRevision = database.advanceSyncRevision()
             if (syncEnabled()) {
@@ -292,7 +307,9 @@ class SQLiteDictionaryRepository internal constructor(
         val current = database.rawQuery(
             "SELECT $COLUMN_USAGE_SEQUENCE FROM $TABLE_METADATA WHERE singleton=1", null,
         ).use { cursor -> check(cursor.moveToFirst()); cursor.getLong(0) }
-        val next = Math.addExact(current, 1L)
+        val spacing = if (database.scalar("SELECT EXISTS(SELECT 1 FROM delta_state WHERE bucket='live')") != 0L &&
+            current <= Long.MAX_VALUE - USAGE_GAP) USAGE_GAP else 1L
+        val next = Math.addExact(current, spacing)
         database.execSQL(
             "UPDATE $TABLE_METADATA SET $COLUMN_USAGE_SEQUENCE=? WHERE singleton=1", arrayOf(next),
         )
@@ -304,9 +321,8 @@ class SQLiteDictionaryRepository internal constructor(
             put(COLUMN_LAST_USED_SEQUENCE, next)
             put(COLUMN_DATE_EXPRESSION, if (target.dateExpression) 1 else 0)
         }
-        check(database.insertWithOnConflict(
-            TABLE_USAGE, null, values, SQLiteDatabase.CONFLICT_REPLACE,
-        ) != -1L)
+        values.put("delta_revision", Math.addExact(database.syncRevision(), 1L))
+        check(database.insertWithOnConflict(TABLE_USAGE, null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
     }
 
     /** 個人辞書を UTF-8、BOM なし、LF、末尾改行ありの SKK テキストへ書き出します。 */
@@ -368,6 +384,7 @@ class SQLiteDictionaryRepository internal constructor(
             request.origins.filter { it.kind == CandidateOriginKind.PERSONAL }
                 .groupBy { it.entryKey }
                 .forEach { (entryKey, origins) ->
+                    database.dirtyReading(entryKey)
                     val removed = origins.map { CandidateIdentity(it.templateText, it.okuriCondition, it.dateExpression) }.toSet()
                     val previous = readEntries(database, PERSONAL_SOURCE_ID, entryKey).singleOrNull()
                         ?: throw CandidateOriginMismatchException()
@@ -395,17 +412,7 @@ class SQLiteDictionaryRepository internal constructor(
                 insertSuppression(database, origin.suppressionKey())
             }
             // 表示候補の全由来を削除・抑止した時点で、元候補に結び付く展開済み履歴も破棄します。
-            request.origins.map { it.usageDeletionIdentity() }.distinct()
-                .forEach { (entryKey, templateText, okuriCondition, dateExpression) ->
-                    database.delete(
-                        TABLE_USAGE,
-                        "$COLUMN_ENTRY_KEY=? AND $COLUMN_TEMPLATE_TEXT=? AND $COLUMN_OKURI=? AND $COLUMN_DATE_EXPRESSION=?",
-                        arrayOf(entryKey, templateText, okuriCondition ?: NO_OKURI, if (dateExpression) "1" else "0"),
-                    )
-                    if (!dateExpression && okuriCondition == null) {
-                        database.delete("prediction_history", "reading=? AND surface=?", arrayOf(entryKey, templateText))
-                    }
-                }
+            request.origins.map { it.usageDeletionIdentity() }.distinct().forEach { deleteOriginLearning(database, it) }
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
             val published = publishNextGeneration(database, personal)
             failpoint.hit(DictionaryWritePoint.BEFORE_PUBLICATION)
@@ -920,6 +927,7 @@ class SQLiteDictionaryRepository internal constructor(
         val database = helper.writableDatabase
         database.inTransaction {
             database.delete("prediction_history", null, null)
+            database.clearDeltaHistory()
             val baseline = database.readSyncBaseline()
             if (baseline.isNotEmpty()) {
                 database.writeSyncBaseline(PendingBaseline.decode(baseline).withoutHistory())
@@ -984,6 +992,23 @@ class SQLiteDictionaryRepository internal constructor(
             }
         }
         return null
+    }
+
+    /** 差分の準備だけでは辞書の版を進めません。反映した場合だけ同じトランザクションで公開します。 */
+    @Synchronized
+    internal fun <T> deltaTransaction(block: SQLiteDatabase.(() -> Unit) -> T): T {
+        check(!closed)
+        val database = helper.writableDatabase
+        return database.inReadTransaction {
+            database.block {
+                failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
+                publishNextGeneration(database, requireSource(database, PERSONAL_SOURCE_ID))
+                database.execSQL("UPDATE dictionary_metadata SET revision=? WHERE singleton=1",
+                    arrayOf(Math.addExact(readRevision(database), 1L)))
+                database.advanceSyncRevision()
+                failpoint.hit(DictionaryWritePoint.BEFORE_PUBLICATION)
+            }
+        }
     }
 
     @Synchronized internal fun syncSchedule() = helper.readableDatabase.syncSchedule()
@@ -1744,6 +1769,18 @@ class SQLiteDictionaryRepository internal constructor(
         originUrl = nullableString(6),
     )
 
+    private fun deleteOriginLearning(database: SQLiteDatabase, origin: UsageDeletionIdentity) {
+        val (entryKey, templateText, okuriCondition, dateExpression) = origin
+        database.delete(
+            TABLE_USAGE,
+            "$COLUMN_ENTRY_KEY=? AND $COLUMN_TEMPLATE_TEXT=? AND $COLUMN_OKURI=? AND $COLUMN_DATE_EXPRESSION=?",
+            arrayOf(entryKey, templateText, okuriCondition ?: NO_OKURI, if (dateExpression) "1" else "0"),
+        )
+        if (!dateExpression && okuriCondition == null) {
+            database.delete("prediction_history", "reading=? AND surface=?", arrayOf(entryKey, templateText))
+        }
+    }
+
     private data class UsageDeletionIdentity(val entryKey: String, val templateText: String, val okuriCondition: String?, val dateExpression: Boolean)
     private fun StoredCandidateOriginRef.usageDeletionIdentity() = UsageDeletionIdentity(entryKey, templateText, okuriCondition, dateExpression)
 
@@ -1822,6 +1859,7 @@ class SQLiteDictionaryRepository internal constructor(
             database.createPredictionHistory()
             database.createSyncTracking()
             database.createSyncSchedule()
+            database.createDeltaTables()
             val personal = ContentValues().apply {
                 put(COLUMN_ID, PERSONAL_SOURCE_ID)
                 put(COLUMN_NAME, PERSONAL_SOURCE_NAME)
@@ -1839,7 +1877,7 @@ class SQLiteDictionaryRepository internal constructor(
         }
 
         override fun onUpgrade(database: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            require(oldVersion in 1..10 && newVersion == 11)
+            require(oldVersion in 1..11 && newVersion == DATABASE_VERSION)
             if (oldVersion == 1) {
                 createVersion2Tables(database)
                 database.execSQL("INSERT INTO $TABLE_SOURCE_VERSIONS SELECT $COLUMN_ID, $COLUMN_GENERATION FROM $TABLE_SOURCES")
@@ -1852,6 +1890,7 @@ class SQLiteDictionaryRepository internal constructor(
             if (oldVersion < 8) database.createPredictionHistory() else if (oldVersion == 8) database.migratePredictionHistoryFromV8()
             if (oldVersion < 10) database.createSyncTracking()
             database.createSyncSchedule()
+            database.createDeltaTables()
             if (oldVersion == 10) {
                 database.execSQL("""INSERT INTO sync_schedule
                     SELECT X'00', revision, 0, 0 FROM sync_metadata WHERE account_binding IS NOT NULL""")
@@ -1965,7 +2004,7 @@ class SQLiteDictionaryRepository internal constructor(
         private const val DEFAULT_DATABASE_NAME = "skk-dictionaries.db"
         // 通常の短い行では追加照会を省きます。同期データの長さの上限ではありません。
         private const val SYNC_ROW_READBACK_CHARS = 64 * 1024
-        private const val DATABASE_VERSION = 11
+        private const val DATABASE_VERSION = 12
         private const val MISSING_GENERATION = -1L
         private const val KIND_PERSONAL = 0
         private const val KIND_SYSTEM = 1

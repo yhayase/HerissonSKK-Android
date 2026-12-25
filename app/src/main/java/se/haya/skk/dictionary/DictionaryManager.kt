@@ -91,6 +91,25 @@ class DictionaryManager(
         block()
     }
 
+    internal fun deltaStore(
+        binding: String, actor: String,
+        guard: (Long?, () -> Boolean) -> Boolean = { _, block -> block() },
+        validateSettings: (Map<String, String>, Map<String, String>) -> Unit = { _, _ -> },
+    ): SQLiteDeltaStore = SQLiteDeltaStore(repository, binding, actor, guard, validateSettings) { commit ->
+        val task = FutureTask {
+            check(!closed)
+            val reset = commit() ?: return@FutureTask
+            invalidateQueuedLearning(reset)
+            val loaded = runCatching { buildPublished() }
+            if (loaded.isFailure) publishRefreshFailure()
+            val next = loaded.getOrThrow()
+            activationRevision = next.revision
+            publish(next)
+        }
+        serialExecutor.execute(task)
+        awaitSyncCommit(task)
+    }
+
     internal fun syncSchedule() = repository.syncSchedule()
 
     internal fun finishPublication() = repository.finishPublication()
@@ -160,6 +179,7 @@ class DictionaryManager(
         val inputEpoch: Any = Any(),
         val inputWritesBlocked: Boolean = false,
         val sqlite: SQLiteSkkDictionary? = null,
+        val revision: Long = 0L,
     )
 
     private data class PendingPromotion(
@@ -172,6 +192,18 @@ class DictionaryManager(
     private val pendingPromotions = linkedMapOf<Any, PendingPromotion>()
     private var promotionEpoch = Any()
     private var usageEpoch = Any()
+    private var activationRevision = 0L
+
+    // 保存待ちの入力が、受信前に見ていた語の世代を越えていないか直列キューで確認します。
+    private fun resetAfter(revision: Long, reading: String, text: String, okuri: String? = null, date: Boolean = false): Boolean {
+        if (revision >= activationRevision) return false
+        val word = se.haya.skk.core.dictionary.BackupRecord.Candidate("personal", reading, 0, text, null, okuri, dateExpression = date)
+        val origin = se.haya.skk.core.sync.rows.RowMerge.key(se.haya.skk.core.sync.checkpoint.CheckpointRow.Word(word))
+        return repository.deltaTransaction {
+            scalar("""SELECT EXISTS(SELECT 1 FROM delta_rows WHERE bucket='live' AND origin=?
+                AND kind=$RESET AND reset_revision>?)""", origin, revision.toString()) != 0L
+        }
+    }
 
     // 入力欄は維持し、確定待ちの間に受け付けた学習だけを種類ごとに取り消します。
     @Synchronized
@@ -374,8 +406,10 @@ class DictionaryManager(
             deliver(callback, PersonalWriteResult.Failed(reason))
             return
         }
+        val acceptedRevision = published.revision
         serialExecutor.execute {
             val saved = runCatching {
+                if (resetAfter(acceptedRevision, reading, surface)) throw PersonalDataPolicyRejectedException()
                 repository.recordPredictionHistory(reading, surface, previousWord, katakana, suffix, opening) {
                     requireInputWrite(inputContext)
                     personalDataPolicy.accepts(permit) && predictionStatsPolicy.accepts(statsPermit)
@@ -437,6 +471,7 @@ class DictionaryManager(
         val promotionId = Any()
         val acceptedPromotion = promotionEpoch
         val acceptedUsage = usageEpoch
+        val acceptedRevision = published.revision
         pendingPromotions[promotionId] = PendingPromotion(key, candidate, inputContext, permit, explicitlyRegistered)
         if (pendingPromotions.size > 128) pendingPromotions.remove(pendingPromotions.keys.first())
         serialExecutor.execute {
@@ -446,8 +481,11 @@ class DictionaryManager(
                     requireInputWrite(inputContext)
                     personalDataPolicy.accepts(permit)
                 }
-                val usage = historyTarget?.takeIf { acceptedUsage === usageEpoch }
-                if (explicitlyRegistered || acceptedPromotion === promotionEpoch) {
+                val usage = historyTarget?.takeIf {
+                    acceptedUsage === usageEpoch && !resetAfter(acceptedRevision, it.readingKey, it.templateText, it.okuriCondition, it.dateExpression)
+                }
+                if (explicitlyRegistered || acceptedPromotion === promotionEpoch &&
+                    !resetAfter(acceptedRevision, key, candidate.text, candidate.okuriCondition, candidate.dateExpression)) {
                     repository.promotePersonalCandidate(key, candidate, usage, section, explicitlyRegistered, mayWrite)
                 } else if (usage != null) {
                     repository.recordPredictionUsage(usage, mayWrite)
@@ -956,7 +994,7 @@ class DictionaryManager(
         val sqlite = SQLiteSkkDictionary(repository, metadata, fallbacks)
         val numeric = NumericSkkDictionary(sqlite, predictionsIncludeUsage = true)
         return Published(DateSkkDictionary(numeric, dateClock, dateZoneProvider), DictionaryManagerStatus.Ready(),
-            fallbacks.associate { it.id to it.generation }, published.inputEpoch, sqlite = sqlite)
+            fallbacks.associate { it.id to it.generation }, published.inputEpoch, sqlite = sqlite, revision = metadata.revision)
     }
 
     private fun buildFixturePublished(snapshot: DictionaryLookupSnapshot): Published {
@@ -968,6 +1006,7 @@ class DictionaryManager(
             DictionaryManagerStatus.Ready(),
             fallbacks.associate { it.id to it.generation },
             published.inputEpoch,
+            revision = snapshot.dictionaryRevision,
         )
     }
 

@@ -5,6 +5,8 @@ import android.database.sqlite.SQLiteDatabase
 import java.text.Normalizer
 import se.haya.skk.core.PredictionCancellation
 import se.haya.skk.core.PredictionHistoryEntry
+import se.haya.skk.core.sync.checkpoint.CheckpointRow.History
+import se.haya.skk.core.sync.rows.RowMerge
 
 internal fun SQLiteDatabase.createPredictionHistory() {
     execSQL("""
@@ -72,25 +74,31 @@ internal fun SQLiteDatabase.recordHistory(
     val revision = advanceSyncRevision()
     val batch = if (syncEnabled) SyncBatch(this, revision, LEARNING_DELAY) else null
     val next = nextHistorySequence()
+    val joined = scalar("SELECT EXISTS(SELECT 1 FROM delta_state WHERE bucket='live')") != 0L
     fun increment(entry: PredictionHistoryEntry) {
         require(entry.isValid())
         batch?.record("history", reading, surface, entry.previousWord, entry.suffix, entry.opening.toString())
         val openingFlag = if (entry.opening) 1 else 0
         val replayFlag = if (entry.katakana) 1 else 0
         compileStatement("""
-            UPDATE prediction_history SET uses=MIN(uses+1,2147483647), sequence=?, katakana=MAX(katakana,?)
+            UPDATE prediction_history SET uses=MIN(uses+1,2147483647), sequence=?, katakana=MAX(katakana,?),
+                delta_increments=MIN(delta_increments+1,2147483647), delta_katakana=MAX(delta_katakana,?)
             WHERE reading=? AND surface=? AND previous_word=? AND suffix=? AND opening=?
         """.trimIndent()).use {
             it.bindLong(1, next)
             it.bindLong(2, replayFlag.toLong())
-            it.bindString(3, reading)
-            it.bindString(4, surface)
-            it.bindString(5, entry.previousWord.orEmpty())
-            it.bindString(6, entry.suffix.orEmpty())
-            it.bindLong(7, openingFlag.toLong())
+            val katakanaRevision = if (entry.katakana) revision else 0L
+            it.bindLong(3, katakanaRevision)
+            it.bindString(4, reading)
+            it.bindString(5, surface)
+            it.bindString(6, entry.previousWord.orEmpty())
+            it.bindString(7, entry.suffix.orEmpty())
+            it.bindLong(8, openingFlag.toLong())
             if (it.executeUpdateDelete() == 0) {
                 insertHistory(entry)
-                execSQL("UPDATE prediction_history SET inserted_revision=? WHERE rowid=last_insert_rowid()", arrayOf(revision))
+                execSQL("""UPDATE prediction_history SET inserted_revision=?,delta_increments=1,delta_katakana=?,delta_key=?
+                    WHERE rowid=last_insert_rowid()""", arrayOf<Any?>(revision, katakanaRevision,
+                    if (joined) RowMerge.key(History(entry)) else null))
             }
         }
     }
@@ -107,13 +115,23 @@ internal fun SQLiteDatabase.recordHistory(
         }
     }
     if (opening) increment(single.copy(opening = true))
-    execSQL("""
-        DELETE FROM prediction_history WHERE rowid IN (
-            SELECT rowid FROM prediction_history
-            ORDER BY sequence DESC, (previous_word='' AND suffix='' AND opening=0) DESC, rowid DESC
-            LIMIT -1 OFFSET ${PredictionHistoryEntry.MAX_ENTRIES}
-        )
-    """.trimIndent())
+    // 次の送信前に新しい語を個別削除しても、既に押し出した履歴の順位は失いません。
+    rawQuery("""SELECT rowid,delta_key FROM prediction_history
+        ORDER BY sequence DESC, (previous_word='' AND suffix='' AND opening=0) DESC, delta_key DESC, rowid DESC
+        LIMIT -1 OFFSET ${PredictionHistoryEntry.MAX_ENTRIES}""", null).use {
+        while (it.moveToNext()) {
+            if (joined && !it.isNull(1)) {
+                val evicted = deltaRow(LIVE, it.getString(1))
+                if (evicted != null) {
+                    val prior = historyCutoff(EVICTION)
+                    if (prior == null || !RowMerge.discarded(evicted, prior)) {
+                        putDeltaRow(EVICTION, RowMerge.cutoff(evicted))
+                    }
+                }
+            }
+            delete("prediction_history", "rowid=?", arrayOf(it.getString(0)))
+        }
+    }
 }
 
 internal fun SQLiteDatabase.readHistory(

@@ -17,6 +17,8 @@ sealed interface CheckpointRow {
     data class Word(val value: Candidate, val generation: Long = 0, val deleted: Boolean = false) : CheckpointRow
     data class Use(val value: Usage, val deleted: Boolean = false) : CheckpointRow
     data class History(val value: PredictionHistoryEntry, val deleted: Boolean = false) : CheckpointRow
+    /** 上限で除外した最後の順位です。履歴本文を保存せず、同順位は文脈の種類とキーで決めます。 */
+    data class HistoryCutoff(val sequence: Long, val basic: Boolean, val historyKey: String) : CheckpointRow
     data class Setting(val key: String, val value: String?) : CheckpointRow
     data class Reset(val wordKey: String, val generation: Long, val deleted: Boolean) : CheckpointRow
     data class Versioned(val row: SyncRow) : CheckpointRow
@@ -93,6 +95,10 @@ internal class EncodedRow(val key: String, val data: ByteArray) {
                 checkKey()
                 CheckpointRow.Reset(wordKey, readLong(), flag())
             }
+            7 -> {
+                checkKey()
+                CheckpointRow.HistoryCutoff(readLong(), flag(), ByteArray(32).also { readFully(it) }.toHexString())
+            }
             else -> throw IllegalArgumentException("未知の同期レコードです")
         }
         require(available() == 0)
@@ -160,6 +166,13 @@ internal fun CheckpointRow.encode(): EncodedRow {
                 writeLong(generation)
                 writeBoolean(deleted)
             }
+            is CheckpointRow.HistoryCutoff -> {
+                writeByte(7)
+                key = digest(buffer.toByteArray())
+                writeLong(sequence)
+                writeBoolean(basic)
+                write(historyKey.hexToByteArray())
+            }
             is CheckpointRow.Setting -> {
                 writeByte(4)
                 string(this@encode.key)
@@ -185,6 +198,9 @@ private fun CheckpointRow.validate() = when (this) {
         require(lastUsedSequence > 0 || deleted && lastUsedSequence == 0L)
     }
     is CheckpointRow.History -> require(value.isValid())
+    is CheckpointRow.HistoryCutoff -> {
+        require(sequence >= 0 && historyKey.length == 64 && historyKey.all { it in '0'..'9' || it in 'a'..'f' })
+    }
     is CheckpointRow.Setting -> require(key.isNotEmpty())
     is CheckpointRow.Versioned -> Unit
     is CheckpointRow.Reset -> {

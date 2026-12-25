@@ -165,4 +165,20 @@ class RowMergeTest {
         val usage = local(use, first, epochs)!!
         assertEquals(usage, merge(null, usage, both))
     }
+
+    @Test fun cutoffIsMonotonicAcrossReplacementAndResetsWithHistory() {
+        val base = RowMerge.cutoff(baseline)
+        val later = RowMerge.cutoff(local(history, second, epochs)!!)
+        assertEquals(base, RowCodec.decode(RowCodec.encode(base)))
+        assertTrue(RowMerge.discarded(baseline, base))
+        assertFalse(RowMerge.discarded(local(history, second, epochs)!!, base))
+        val replaced = epochs.copy(dictionary = third)
+        assertEquals(later, merge(base, later, replaced))
+        assertEquals(later, merge(later, base, replaced))
+        assertNull(merge(base, later, epochs.copy(clears = VersionVector(mapOf("C" to 1L)))))
+        assertNull(merge(base, later, epochs.copy(restore = third)))
+        val context = RowMerge.cutoff(local(History(history.value.copy(previousWord = "前")), first, epochs)!!)
+        assertEquals(base, merge(base, context, epochs))
+        assertEquals(base, merge(context, base, epochs))
+    }
 }
