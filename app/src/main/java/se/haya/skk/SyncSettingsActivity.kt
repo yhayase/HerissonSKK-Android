@@ -4,14 +4,9 @@ import android.app.Activity
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.InputType
 import android.view.WindowManager
-import android.view.View
+import android.widget.ArrayAdapter
 import android.widget.CheckBox
-import android.widget.EditText
-import se.haya.skk.sync.NetworkWait
-import se.haya.skk.sync.NetworkWaitException
-import se.haya.skk.sync.SyncNetwork
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -19,25 +14,21 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import se.haya.skk.core.sync.SyncChanges
-import se.haya.skk.core.sync.SyncCodec
-import se.haya.skk.core.sync.SyncData
-import se.haya.skk.core.sync.SyncMerge
-import se.haya.skk.dictionary.DictionaryRuntime
-import se.haya.skk.settings.SyncSettings
-import se.haya.skk.sync.JoinEvidenceWriteException
-import se.haya.skk.sync.SyncConfirmation
+import se.haya.skk.dictionary.DeltaPreview
+import se.haya.skk.sync.NetworkWait
+import se.haya.skk.sync.NetworkWaitException
 import se.haya.skk.sync.SyncConflictException
 import se.haya.skk.sync.SyncDisableException
 import se.haya.skk.sync.SyncError
+import se.haya.skk.sync.SyncMembers
+import se.haya.skk.sync.Participation
+import se.haya.skk.sync.SyncNetwork
+import se.haya.skk.sync.SyncPreview
 import se.haya.skk.sync.SyncScheduler
 import se.haya.skk.sync.SyncStatus
-import se.haya.skk.sync.remoteDigest
-import se.haya.skk.sync.syncError
+import se.haya.skk.sync.delta.DeltaMember
 import se.haya.skk.sync.drive.DriveAccess
-import se.haya.skk.sync.drive.DriveAuthException
-import se.haya.skk.sync.drive.DriveDataException
-import se.haya.skk.sync.drive.DriveKeyException
+import se.haya.skk.sync.syncError
 import java.text.DateFormat
 import java.util.Date
 import java.util.concurrent.Executors
@@ -80,7 +71,7 @@ class SyncSettingsActivity : SettingsPageActivity() {
             setPadding(padding, padding, padding, padding)
         }
         installSettingsPage("端末間同期", ScrollView(this).apply { addView(body) })
-        // 復元された認証画面からの結果だけを引き継ぎます。復旧キーは保存しません。
+        // 復元された認証画面からの結果だけを引き継ぎます。
         awaitingAuthorization = savedInstanceState?.getBoolean("awaitingAuthorization") == true
         if (awaitingAuthorization) {
             account = savedInstanceState?.getString("account")
@@ -133,7 +124,7 @@ class SyncSettingsActivity : SettingsPageActivity() {
         renderedStatus = status
         text(if (status.enabled) "同期は有効です" else "同期は無効です")
         status.account?.let { text("Google アカウント　$it") }
-        status.lastSuccess?.let { text("前回の同期成功　${DateFormat.getDateTimeInstance().format(Date(it))}") }
+        status.lastSuccess?.let { text("前回の同期成功　${dateTime(it)}") }
         if (status.running) text("同期しています…")
         if (!status.running) status.waiting?.let { text(waitText(it)) }
         status.error?.let {
@@ -159,7 +150,7 @@ class SyncSettingsActivity : SettingsPageActivity() {
                     status.account?.let { authorize(it, true) }
                 }
             }
-            if (status.error == SyncError.KEY || status.error == SyncError.CONFLICT) {
+            if (status.error == SyncError.CONFLICT) {
                 action("同期を設定し直す", !busy && !status.running) {
                     MaterialAlertDialogBuilder(this).setMessage("同期を停止し、同じアカウントの共有内容を再確認します。")
                         .setPositiveButton("設定し直す") { _, _ ->
@@ -167,6 +158,7 @@ class SyncSettingsActivity : SettingsPageActivity() {
                         }.setNegativeButton("キャンセル", null).show()
                 }
             }
+            action("参加端末を管理", !busy && !status.running) { loadMembers() }
             action("同期を停止", !busy) {
                 MaterialAlertDialogBuilder(this).setTitle("同期を停止しますか？")
                     .setMessage("この端末の個人辞書や設定、Google Drive の共有データは保持されます。")
@@ -199,10 +191,13 @@ class SyncSettingsActivity : SettingsPageActivity() {
     private fun consent(requiredAccount: String? = null) {
         MaterialAlertDialogBuilder(this).setTitle("個人データを同期しますか？")
             .setMessage(
-                "個人辞書、候補の使用履歴、予測用の個人統計（直接入力した末尾1〜3文字を含みます）、入力規則・句読点・キー・補完／予測・候補表示の設定を同期します。入力内容に由来する情報が含まれます。Google Drive に暗号化して保存し、同じ Google アカウントと復旧キーを使う端末で共有します。\n\n" +
-                    "同期を有効にすると、初回の統合が終わる前でも、他の端末で行った次の操作がこの端末に反映されます。\n" +
-                    "・個人辞書の全置換で候補と候補順が置き換わります。完全復元では候補使用履歴と予測履歴も置き換わります。同期の確認後に手動で登録した未送信の候補は残ります。\n" +
-                    "・予測履歴の消去で、この端末が消去を受信するまでに学習した予測履歴も失われます。"
+                "個人辞書と候補順、変換候補の使用履歴、予測履歴（直前に直接入力した1〜3文字を含みます）、" +
+                    "入力規則・句読点・キー割当・補完／予測・候補表示などの共通設定をまとめて同期します。" +
+                    "入力内容に由来する情報が含まれます。同期する項目は個別に選べません。\n\n" +
+                    "選んだ Google アカウントの Google Drive のアプリ専用領域（appDataFolder）に保存します。" +
+                    "保存時の暗号化は Google が管理し、アプリ独自の暗号鍵は使いません。\n\n" +
+                    "個人辞書の全置換、完全バックアップの復元、予測履歴の消去は同期する端末にも反映されます。" +
+                    "消去を受信するまでに他の端末が記録した予測履歴も消去されます。"
             )
             .setPositiveButton("同意して続ける") { _, _ ->
                 if (requiredAccount != null) authorize(requiredAccount, false)
@@ -237,121 +232,68 @@ class SyncSettingsActivity : SettingsPageActivity() {
         if (authenticating) {
             SyncScheduler.manual(this)
             reset()
-        } else work({ drive.prepare(selected) }) { generated -> keyDialog(selected, generated) }
+        } else {
+            work({ SyncScheduler.preview(applicationContext, selected) }) { preview ->
+                showPreview(preview) { takeShared ->
+                    work({ SyncScheduler.connect(applicationContext, preview, takeShared) }) { reset() }
+                }
+            }
+        }
     }
 
-    private fun keyDialog(selected: String, generated: String?) {
-        val input = EditText(this).apply {
-            hint = "復旧キー"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            isSaveEnabled = false
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+    internal fun showPreview(preview: SyncPreview, connect: (Boolean) -> Unit) {
+        val shared = preview.setup.shared
+        val summary = buildString {
+            append("Google アカウント　${preview.account}\n\nこの端末　${counts(preview.setup.local)}")
+            if (shared == null) append("\n共有データはまだありません。")
+            else append("\n共有データ　${counts(shared)}")
+            when {
+                preview.replaceRequired -> append("\n\nこの端末は参加端末から除外されています。共有データで置き換えると再参加できます。")
+                preview.linked -> append("\n\n前回の同期からの変更を反映します。")
+                preview.pendingMerge -> append("\n\n前回確認した初回の統合を続け、未送信の操作を反映します。")
+                shared != null -> append("\n\n初回の統合では、共通設定は共有側を優先します。" +
+                    "重複する学習回数は大きい方を引き継ぎ、以後の学習は加算します。")
+            }
         }
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(TextView(this@SyncSettingsActivity).apply {
-                text = if (generated == null) "他の端末で保存した復旧キーを入力してください。"
-                    else "復旧キーを安全な場所に保存し、確認のため入力してください。失うと暗号化した共有データを復元できなくなります。\n\n$generated"
-                if (generated != null) setTextIsSelectable(true)
-            })
-            addView(input)
+        val dialog = MaterialAlertDialogBuilder(this).setTitle("同期内容を確認")
+            .setMessage(summary)
+            .setNegativeButton("キャンセル") { _, _ -> reset() }
+            .setOnCancelListener { reset() }
+        when {
+            preview.replaceRequired -> dialog.setPositiveButton("共有データで置換") { _, _ ->
+                confirmReplace(rejoining = true) { connect(true) }
+            }
+            preview.linked || preview.pendingMerge -> dialog.setPositiveButton("再開時の影響を確認") { _, _ ->
+                confirmResume(preview.account) { connect(false) }
+            }
+            shared == null -> dialog.setPositiveButton("同期を開始") { _, _ -> connect(false) }
+            else -> dialog.setPositiveButton("統合して開始") { _, _ -> connect(false) }
         }
-        val dialog = MaterialAlertDialogBuilder(this).setTitle("復旧キー")
-            .setView(content)
-            .setPositiveButton("確認") { _, _ ->
-                val entered = input.text.toString().trim()
-                input.text.clear()
-                if (generated != null && generated != entered) {
-                    MaterialAlertDialogBuilder(this).setMessage("復旧キーが一致しません。")
-                        .setPositiveButton("入力し直す") { _, _ -> keyDialog(selected, generated) }
-                        .setNegativeButton("キャンセル") { _, _ -> reset() }
-                        .setOnCancelListener { reset() }.show()
-                } else preview(selected, generated, entered)
-            }.setNegativeButton("キャンセル") { _, _ -> reset() }
-            .setOnCancelListener { reset() }.create()
-        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (shared != null && !preview.linked && !preview.replaceRequired) {
+            dialog.setNeutralButton("共有データで置換") { _, _ -> confirmReplace(rejoining = false) { connect(true) } }
+        }
         dialog.show()
     }
 
-    private data class Preview(val local: SyncData, val merged: SyncData, val shared: SyncData?,
-                               val confirmation: SyncConfirmation, val linked: Boolean)
-
-    private fun preview(selected: String, generated: String?, entered: String) {
-        val binding = try {
-            drive.previewBinding(selected, generated, entered)
-        } catch (_: DriveKeyException) {
-            reset()
-            MaterialAlertDialogBuilder(this).setMessage(errorText(SyncError.KEY))
-                .setPositiveButton("閉じる", null).show()
-            return
-        }
-        val attempt = SyncScheduler.beginSetup(applicationContext, binding) ?: return reset()
-        work({
-            val remoteBytes = drive.preview(selected, generated, entered)
-            val remote = remoteBytes.map(SyncCodec::decode)
-            val snapshot = DictionaryRuntime.get(applicationContext).syncSnapshot()
-            val local = snapshot.data.copy(settings = SyncSettings.read(applicationContext))
-            val linked = snapshot.accountBinding == attempt.binding
-            val join = if (linked) null else SyncScheduler.joinStore(applicationContext)
-                .preview(binding, snapshot.revision, remote)
-            val confirmation = SyncConfirmation(snapshot.revision, SyncScheduler.settingsDigest(local.settings),
-                remoteDigest(remoteBytes), attempt, join = join)
-            val changes = join?.let { it.evidence.filter(remote, snapshot.changesSince(it.revision)) } ?: SyncChanges()
-            val merged = SyncMerge.merge("preview", null, local, remote, changes,
-                confirmedJoin = !linked, joinEvidence = join?.evidence).data
-            val shared = if (remote.isEmpty()) null else
-                SyncMerge.merge("preview", null, SyncData(), remote, takeShared = true).data
-            if (!linked) SyncSettings.validate(applicationContext, local.settings, merged.settings)
-            Preview(local, merged, shared, confirmation, linked)
-        }) { (local, merged, shared, confirmation, linked) ->
-            val resuming = linked || confirmation.join?.resuming == true
-            val summary = buildString {
-                append("Google アカウント　$selected\n\nこの端末　${counts(local)}")
-                if (!linked) append("\n統合後　${counts(merged)}")
-                if (shared != null) append("\n共有データ　${counts(shared)}")
-                if (linked) append("\n前回の同期からの変更を反映します。")
-                else if (resuming) append("\n最初の統合確認後に行った未送信の操作を反映します。")
-                else if (shared != null) append("\n初回の統合では設定は共有側を優先し、重複する予測統計は大きい方の件数を使います。")
-            }
-            val dialog = MaterialAlertDialogBuilder(this).setTitle("同期内容を確認")
-                .setMessage(summary)
-                .setPositiveButton(when { resuming -> "再開時の影響を確認"; shared == null -> "同期を開始"; else -> "統合して開始" }) { _, _ ->
-                    if (resuming) confirmResume(selected, confirmation.join?.missingEvidence == true) {
-                        connect(selected, generated, entered, false, confirmation.copy(resumeConfirmed = true))
-                    } else connect(selected, generated, entered, false, confirmation)
-                }.setNegativeButton("キャンセル") { _, _ -> reset() }
-                .setOnCancelListener { reset() }
-            if (shared != null && !linked) dialog.setNeutralButton("共有データで置換") { _, _ ->
-                MaterialAlertDialogBuilder(this).setTitle("この端末のデータを置き換えますか？")
-                    .setMessage("この端末だけにある個人辞書、学習履歴、同期対象設定は失われます。")
-                    .setPositiveButton("置き換えて開始") { _, _ -> connect(selected, generated, entered, true, confirmation) }
-                    .setNegativeButton("キャンセル") { _, _ -> reset() }
-                    .setOnCancelListener { reset() }.show()
-            }
-            dialog.show()
-        }
+    private fun confirmReplace(rejoining: Boolean, replace: () -> Unit) {
+        MaterialAlertDialogBuilder(this).setTitle("この端末のデータを置き換えますか？")
+            .setMessage("この端末の個人辞書と候補順、候補使用履歴、予測履歴、同期対象の設定を共有データで置き換えます。" +
+                "この端末だけのデータや未送信の変更は失われます。")
+            .setPositiveButton(if (rejoining) "置き換えて再参加" else "置き換えて開始") { _, _ -> replace() }
+            .setNegativeButton("キャンセル") { _, _ -> reset() }
+            .setOnCancelListener { reset() }.show()
     }
 
-    // 端末内で確定後に送信だけ失敗した場合、操作記録が消えていても未送信の置換が残ります。
-    internal fun confirmResume(selected: String, missingEvidence: Boolean = false, resume: () -> Unit) {
-        val warning = if (missingEvidence) {
-            "前回の確認記録を読み取れないため、今回の共有内容を基準に統合します。" +
-                "他の端末で履歴を消去したり辞書を置換・復元したりしていても、この端末に残る古い候補や履歴が全端末に戻ることがあります。" +
-                "前回の確認後にこの端末で削除した候補は、" +
-                "他の端末でその後に再登録された場合も、今回確認した共有データから削除されることがあります。\n\n"
-        } else ""
+    private fun confirmResume(selected: String, resume: () -> Unit) {
         MaterialAlertDialogBuilder(this)
             .setTitle("全端末への変更を確認して再開しますか？")
             .setMessage(
-                "Google アカウント　$selected\n\n" + warning +
+                "Google アカウント　$selected\n\n" +
                     "停止前に送信待ちだった操作や停止中の操作は、再開すると同期する全端末に反映されます。端末に保存した後で送信に失敗した操作も対象です。\n\n" +
                     "・候補の削除は、候補と関連する学習履歴を削除します。\n" +
                     "・個人辞書の全置換は個人辞書と候補順を置き換えます。\n" +
                     "・完全辞書バックアップの復元は個人辞書と候補順に加え、候補使用履歴と予測履歴も置き換えます。\n" +
                     "・予測履歴の消去は、他の端末が消去を受信するまでに学習した内容も消去します。\n\n" +
-                    "これらの操作後に他の端末で加えた変更も失われることがあります。" +
-                    "既存の候補を残すには、個人辞書の取り込み時にマージを選んでください。" +
                     "未送信の操作を反映したくない場合はキャンセルしてください。"
             )
             .setPositiveButton("全端末に反映して再開") { _, _ -> resume() }
@@ -360,15 +302,64 @@ class SyncSettingsActivity : SettingsPageActivity() {
             .show()
     }
 
-    private fun connect(selected: String, generated: String?, entered: String, replace: Boolean,
-                        confirmation: SyncConfirmation) {
-        work({
-            SyncScheduler.connect(applicationContext, selected, generated, entered, replace, confirmation)
-        }) { reset() }
+    private fun loadMembers() {
+        work({ SyncScheduler.members(applicationContext) }) { list ->
+            render()
+            showMembers(list) { actor ->
+                work({ SyncScheduler.remove(applicationContext, list, actor) }) { loadMembers() }
+            }
+        }
     }
 
-    private fun counts(data: SyncData) =
-        "個人辞書 ${data.candidates.size} 件、使用履歴 ${data.usage.size} 件、予測統計 ${data.history.size} 件"
+    internal fun showMembers(list: SyncMembers, remove: (String) -> Unit) {
+        val devices = list.members
+        val active = list.participation == Participation.ACTIVE
+        val labels = devices.map { member ->
+            buildString {
+                append(member.name)
+                if (member.actor == list.actor) append("（この端末）")
+                if (member.removed) append("（除外済み）")
+                append("\n${lastContact(member)}")
+                if (active && member.recommendRemoval && member.actor != list.actor) {
+                    append("\n90日以上接続がありません。今後使わない端末なら除外をおすすめします。")
+                }
+            }
+        }
+        val dialog = MaterialAlertDialogBuilder(this).setTitle(if (active) "参加端末" else "参加端末（閲覧のみ）")
+            .setPositiveButton("閉じる", null)
+        if (list.participation == Participation.PENDING) dialog.setMessage("この端末の初回同期が完了すると、参加端末を確認して除外できます。")
+        else if (devices.isEmpty()) dialog.setMessage("参加端末はありません。")
+        else {
+            val adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, labels) {
+                override fun areAllItemsEnabled() = false
+
+                override fun isEnabled(position: Int): Boolean = with(devices[position]) {
+                    active && actor != list.actor && !removed
+                }
+            }
+            dialog.setAdapter(adapter) { _, position ->
+                if (adapter.isEnabled(position)) confirmRemoval(list, devices[position], remove)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun confirmRemoval(list: SyncMembers, member: DeltaMember, remove: (String) -> Unit) {
+        MaterialAlertDialogBuilder(this).setTitle("「${member.name}」を同期から除外しますか？")
+            .setMessage("${lastContact(member)}\n\n除外した端末の未送信の変更は、他の端末に反映されなくなります。" +
+                "再参加するには、その端末の個人辞書・学習履歴・同期対象の設定を共有データで置き換える必要があります。\n\n" +
+                "除外した端末に保存済みのデータは残ります。Google アカウントや Google Drive へのアクセス権は取り消されません。")
+            .setPositiveButton("端末を除外") { _, _ -> remove(member.actor) }
+            .setNegativeButton("キャンセル") { _, _ -> showMembers(list, remove) }
+            .setOnCancelListener { showMembers(list, remove) }.show()
+    }
+
+    private fun counts(data: DeltaPreview) =
+        "個人辞書 ${data.words} 件、使用履歴 ${data.usages} 件、予測履歴 ${data.history} 件"
+
+    private fun lastContact(member: DeltaMember) = "最終接続　${member.lastContact?.let(::dateTime) ?: "不明"}"
+
+    private fun dateTime(time: Long) = DateFormat.getDateTimeInstance().format(Date(time))
 
     private fun reset() {
         account = null
@@ -390,13 +381,9 @@ class SyncSettingsActivity : SettingsPageActivity() {
                     reset()
                     val message = when (error) {
                         is SyncDisableException -> "この端末で同期の停止処理を完了できませんでした。アプリを再起動して同期の状態を確認してください。"
-                        is SyncConflictException -> "確認後にデータが更新されました。同期を有効にする前に、もう一度内容を確認してください。"
-                        is se.haya.skk.sync.drive.DriveCapacityException -> errorText(SyncError.CAPACITY)
-                        is DriveAuthException -> errorText(SyncError.AUTH)
-                        is DriveKeyException -> errorText(SyncError.KEY)
-                        is DriveDataException, is IllegalArgumentException -> errorText(SyncError.DATA)
+                        is SyncConflictException -> "確認後に同期データが更新されました。内容をもう一度確認してください。"
                         is NetworkWaitException -> waitText(error.reason)
-                        is JoinEvidenceWriteException, is java.io.IOException -> errorText(syncError(error))
+                        is Exception -> errorText(syncError(error))
                         else -> errorText(SyncError.LOCAL)
                     }
                     MaterialAlertDialogBuilder(this).setMessage(message).setPositiveButton("閉じる", null).show()
@@ -409,8 +396,8 @@ class SyncSettingsActivity : SettingsPageActivity() {
     private fun errorText(error: SyncError): String = when (error) {
         SyncError.CAPACITY -> "Google Drive の空き容量が不足しています。空き容量を増やしてください。"
         SyncError.AUTH -> "Google Drive の認証を確認してください。"
-        SyncError.KEY -> "復旧キーを確認してください。"
-        SyncError.DATA -> "共有データを読み取れませんでした。"
+        SyncError.KEY, SyncError.DATA -> "共有データを読み取れませんでした。旧形式の暗号化データのみがあるか、" +
+            "新旧の形式が混在しているか、共有データが破損している可能性があります。旧形式のデータは保持され、自動移行は行われません。"
         SyncError.NETWORK -> "通信できませんでした。再試行してください。"
         SyncError.LOCAL -> "端末のデータを読み込み・保存できませんでした。"
         SyncError.CONFLICT -> "同期中にデータが更新されました。共有内容を再確認してください。"

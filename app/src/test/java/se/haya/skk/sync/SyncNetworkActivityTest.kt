@@ -37,15 +37,15 @@ class SyncNetworkActivityTest {
 
     @Test fun confirmedWorkerRechecksScopeBeforeEachTransferChunk() {
         mobile()
-        val prefs = app.getSharedPreferences("sync_scheduler_fresh", Context.MODE_PRIVATE)
-        val access = app.getSharedPreferences("drive_access_fresh", Context.MODE_PRIVATE)
+        val prefs = app.getSharedPreferences("sync_scheduler_v2", Context.MODE_PRIVATE)
+        val access = DriveAccess(app).v2
         fun verifyInvalidation(change: () -> Unit) {
-            prefs.edit().putString("generation", "G").apply()
-            access.edit().putString("account", "A").apply()
+            val generation = access.enable("A", "dataset").generation
+            prefs.edit().putString("generation", generation).apply()
             val scope = checkNotNull(SyncScheduler.manualScope(app))
             val id = java.util.UUID.randomUUID()
             SyncScheduler.bindManual(app, id, scope)
-            fun worker(attempt: Int) = SyncScheduler.workerNetwork(app, "G", id, attempt, android.os.CancellationSignal())
+            fun worker(attempt: Int) = SyncScheduler.workerNetwork(app, generation, id, attempt, android.os.CancellationSignal())
             val operation = worker(0)
             val network = operation.check()
             operation.checkTransfer(network)
@@ -54,7 +54,7 @@ class SyncNetworkActivityTest {
             assertThrows(NetworkWaitException::class.java) { operation.checkTransfer(network) }
         }
         verifyInvalidation { prefs.edit().putString("generation", "H").apply() }
-        verifyInvalidation { access.edit().putString("account", "B").apply() }
+        verifyInvalidation { access.enable("B", "dataset") }
         verifyInvalidation { se.haya.skk.settings.SyncSettings.userMutation { Unit } }
         verifyInvalidation {
             SyncScheduler.setBlockMobile(app, false)
@@ -82,7 +82,7 @@ class SyncNetworkActivityTest {
         assertEquals(SyncError.AUTH, classify(quota.replace("storageQuotaExceeded", "forbidden")))
         assertEquals(SyncError.AUTH, classify("invalid"))
         assertEquals(SyncError.AUTH, classify(" ".repeat(20000) + quota))
-        app.getSharedPreferences("sync_scheduler_fresh", Context.MODE_PRIVATE).edit()
+        app.getSharedPreferences("sync_scheduler_v2", Context.MODE_PRIVATE).edit()
             .putString("generation", "G").putString("error", SyncError.CAPACITY.name).apply()
         val controller = Robolectric.buildActivity(SyncSettingsActivity::class.java).setup()
         try {
@@ -115,7 +115,7 @@ class SyncNetworkActivityTest {
 
     @Test fun setupIsBlockedBeforeAuthorizationAndPreferenceIsLocal() {
         mobile()
-        assertThrows(NetworkWaitException::class.java) { DriveAccess(app).prepare("user@example.invalid") }
+        assertThrows(NetworkWaitException::class.java) { DriveAccess(app).authorize("user@example.invalid") }
         val controller = Robolectric.buildActivity(SyncSettingsActivity::class.java).setup()
         try {
             val checkbox = controller.get().window.decorView.labels().filterIsInstance<CheckBox>()
@@ -131,8 +131,8 @@ class SyncNetworkActivityTest {
 
     @Test fun manualSyncRequiresExplicitConfirmationOnMobile() {
         mobile()
-        app.getSharedPreferences("sync_scheduler_fresh", Context.MODE_PRIVATE).edit().putString("generation", "G").apply()
-        app.getSharedPreferences("drive_access_fresh", Context.MODE_PRIVATE).edit().putString("account", "A").apply()
+        val generation = DriveAccess(app).v2.enable("A", "dataset").generation
+        app.getSharedPreferences("sync_scheduler_v2", Context.MODE_PRIVATE).edit().putString("generation", generation).apply()
         val controller = Robolectric.buildActivity(SyncSettingsActivity::class.java).setup()
         try {
             controller.get().window.decorView.labels().single { it.text == "今すぐ同期" }.performClick()

@@ -28,6 +28,7 @@ import se.haya.skk.core.sync.SyncData
 import se.haya.skk.sync.PendingBaseline
 import se.haya.skk.sync.SyncConfirmation
 import se.haya.skk.sync.SyncScheduler
+import se.haya.skk.sync.joinStore
 import se.haya.skk.sync.SyncSetup
 import se.haya.skk.sync.drive.DriveDataException
 import java.util.UUID
@@ -204,7 +205,7 @@ class LocalSyncRepositoryTest {
     }
 
     @Test fun `初回統合の確定前に停止しても確認後の削除だけを予約せず再開まで保持する`() {
-        val prefs = context.getSharedPreferences("sync_scheduler_fresh", android.content.Context.MODE_PRIVATE)
+        val prefs = context.getSharedPreferences("sync_scheduler_v2", android.content.Context.MODE_PRIVATE)
         fun open() = SQLiteDictionaryRepository(context, name, DictionaryWriteFailpoint { }, DictionaryDatabaseConfigurator { },
             syncEnabled = { SyncScheduler.isEnabled(context) }, pendingMerge = { SyncScheduler.hasPendingMerge(context) })
         fun SQLiteDictionaryRepository.delete(reading: String) {

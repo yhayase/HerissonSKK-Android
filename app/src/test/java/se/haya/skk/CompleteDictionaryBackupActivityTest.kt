@@ -56,7 +56,7 @@ class CompleteDictionaryBackupActivityTest {
         controller?.destroy()
         CompleteDictionaryBackupActivity.managerFactoryForTest = null
         manager.close()
-        context.getSharedPreferences("sync_scheduler_fresh", Activity.MODE_PRIVATE).edit().clear().apply()
+        context.getSharedPreferences("sync_scheduler_v2", Activity.MODE_PRIVATE).edit().clear().apply()
         context.deleteDatabase(database)
     }
 
@@ -160,7 +160,7 @@ class CompleteDictionaryBackupActivityTest {
         val prepared = prepare()
         val revision = repository.dictionaryRevision()
         showPreview(activity, prepared)
-        context.getSharedPreferences("sync_scheduler_fresh", Activity.MODE_PRIVATE).edit()
+        context.getSharedPreferences("sync_scheduler_v2", Activity.MODE_PRIVATE).edit()
             .putString("generation", "test").apply()
         val initial = org.robolectric.shadows.ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
         initial.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
@@ -182,7 +182,7 @@ class CompleteDictionaryBackupActivityTest {
         val activity = start()
         val prepared = prepare()
         val revision = repository.dictionaryRevision()
-        context.getSharedPreferences("sync_scheduler_fresh", Activity.MODE_PRIVATE).edit()
+        context.getSharedPreferences("sync_scheduler_v2", Activity.MODE_PRIVATE).edit()
             .putString("generation", "test").apply()
         manager.beforeReplace = { false }
         showPreview(activity, prepared)
@@ -200,7 +200,7 @@ class CompleteDictionaryBackupActivityTest {
         val activity = start()
         val prepared = prepare()
         val revision = repository.dictionaryRevision()
-        context.getSharedPreferences("sync_scheduler_fresh", Activity.MODE_PRIVATE).edit()
+        context.getSharedPreferences("sync_scheduler_v2", Activity.MODE_PRIVATE).edit()
             .putString("generation", "test").apply()
         manager.beforeReplace = { throw se.haya.skk.sync.NetworkWaitException(se.haya.skk.sync.NetworkWait.OFFLINE) }
         showPreview(activity, prepared)
@@ -224,7 +224,7 @@ class CompleteDictionaryBackupActivityTest {
             val warning = org.robolectric.shadows.ShadowDialog.getLatestDialog() as androidx.appcompat.app.AlertDialog
             warning.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
             Shadows.shadowOf(Looper.getMainLooper()).idle()
-            context.getSharedPreferences("sync_scheduler_fresh", Activity.MODE_PRIVATE).edit()
+            context.getSharedPreferences("sync_scheduler_v2", Activity.MODE_PRIVATE).edit()
                 .putString("generation", "test").apply()
         }
         manager.withSync { }

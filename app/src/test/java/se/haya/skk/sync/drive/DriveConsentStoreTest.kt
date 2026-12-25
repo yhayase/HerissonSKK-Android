@@ -22,16 +22,19 @@ class DriveConsentStoreTest {
         val credentials = app.getSharedPreferences("drive_access", Context.MODE_PRIVATE)
         scheduler.edit().putString("generation", "old").putString("binding", "oldBinding").commit()
         credentials.edit().putString("account", "A").putString("key", "sealed").commit()
-        val before = scheduler.all to credentials.all
+        val fresh = app.getSharedPreferences("sync_scheduler_fresh", Context.MODE_PRIVATE)
+        val sealed = app.getSharedPreferences("drive_access_fresh", Context.MODE_PRIVATE)
+        fresh.edit().putString("generation", "old").putString("binding", "oldBinding").commit()
+        sealed.edit().putString("account", "A").putString("key", "sealed").commit()
+        val before = listOf(scheduler, credentials, fresh, sealed).map { it.all }
         val access = DriveAccess(app)
         assertNull(access.v2.current())
         assertNull(access.account())
-        assertThrows(DriveAuthException::class.java) { access.open() }
         assertFalse(SyncScheduler.isEnabled(app))
         access.v2.enable("A", "dataset")
         assertEquals(ListenableWorker.Result.success(),
             SyncScheduler.run(app, "old", UUID.randomUUID(), 0, CancellationSignal(), false))
-        assertEquals(before, scheduler.all to credentials.all)
+        assertEquals(before, listOf(scheduler, credentials, fresh, sealed).map { it.all })
     }
 
     @Test fun consentRequiresCurrentAccountDatasetAndGeneration() {

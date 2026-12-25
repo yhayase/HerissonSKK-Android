@@ -28,7 +28,9 @@ import se.haya.skk.core.sync.SyncLearningReset
 import se.haya.skk.core.sync.SyncMerge
 import se.haya.skk.core.sync.SyncCodec
 import se.haya.skk.sync.PendingBaseline
-import se.haya.skk.sync.SyncConfirmation
+import se.haya.skk.sync.SyncPreview
+import se.haya.skk.sync.delta.DeltaSetup
+import se.haya.skk.settings.SyncSettings
 import se.haya.skk.sync.SyncConflictException
 import se.haya.skk.sync.SyncScheduler
 
@@ -66,19 +68,19 @@ class DictionarySyncGateTest {
                     StoredCandidateOriginRef("personal", generation, CandidateOriginKind.PERSONAL, word, word, null),
                 )), true) { assertEquals(PersonalWriteResult.Applied, it) }
             }
-            fun preview(): SyncConfirmation {
-                val revision = paused.syncSnapshot().revision
-                return SyncConfirmation(revision, "settings", "remote", checkNotNull(SyncScheduler.beginSetup(context, "A")),
-                    join = SyncScheduler.joinStore(context).preview("A", revision, emptyList()))
+            fun preview(): SyncPreview {
+                val local = paused.deltaStore("binding", "actor").localPreview(SyncSettings.read(context))
+                return SyncPreview("A", DeltaSetup(null, local, null, "remote", emptyList()), false, "actor",
+                    false, "dataset", checkNotNull(SyncScheduler.beginSetup(context, "A")), false)
             }
-            fun commit(confirmation: SyncConfirmation, credentials: () -> Unit) = worker.submit<String> {
-                paused.withSync { SyncScheduler.commitSetup(context, paused, "A", false, confirmation, "remote", credentials) }
+            fun commit(confirmation: SyncPreview) = worker.submit<String> {
+                paused.withSync { SyncScheduler.commitSetup(context, paused, confirmation, false) }
             }
 
             val stale = preview()
             delete("先")
             val earlier = next()
-            val rejected = commit(stale) { error("古い確認では認証情報を保存できません") }
+            val rejected = commit(stale)
             val check = next()
             earlier.run()
             check.run()
@@ -88,11 +90,13 @@ class DictionarySyncGateTest {
             assertTrue(paused.syncSnapshot().changes.deleted.isEmpty())
 
             val current = preview()
-            val enabled = commit(current) { delete("後") }
-            next().run()
+            val enabled = commit(current)
+            val commitTask = next()
+            delete("後")
+            commitTask.run()
             assertEquals(enabled.get(5, SECONDS), SyncScheduler.generation(context))
             next().run()
-            assertEquals(listOf("後"), paused.syncSnapshot().changesSince(current.revision).deleted.map { it.text })
+            assertEquals(listOf("後"), paused.syncSnapshot().changesSince(current.setup.local.revision).deleted.map { it.text })
         }
     }
 

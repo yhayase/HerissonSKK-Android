@@ -58,7 +58,7 @@ class DictionaryImportFailureActivityTest {
         DictionarySettingsActivity.networkUiExecutorForTest = null
         DictionarySettingsActivity.managerFactoryForTest = null
         manager.close()
-        org.robolectric.RuntimeEnvironment.getApplication().getSharedPreferences("sync_scheduler_fresh", Activity.MODE_PRIVATE).edit().clear().apply()
+        org.robolectric.RuntimeEnvironment.getApplication().getSharedPreferences("sync_scheduler_v2", Activity.MODE_PRIVATE).edit().clear().apply()
         org.robolectric.RuntimeEnvironment.getApplication().deleteDatabase(database)
     }
 
@@ -374,7 +374,7 @@ class DictionaryImportFailureActivityTest {
             val draft = ReflectionHelpers.getField<DictionarySettingsDraft>(activity, "draft")
             draft.stagePersonal(se.haya.skk.core.dictionary.SkkDictionaryCodec.parseText("かな /仮名/"), 0, merge = false)
             val revision = repository.dictionaryRevision()
-            activity.getSharedPreferences("sync_scheduler_fresh", Activity.MODE_PRIVATE).edit()
+            activity.getSharedPreferences("sync_scheduler_v2", Activity.MODE_PRIVATE).edit()
                 .putString("generation", "test").apply()
             activity.saveAndClose()
             val warning = latestMaterialDialog()
@@ -418,7 +418,7 @@ class DictionaryImportFailureActivityTest {
         val controller = Robolectric.buildActivity(DictionarySettingsActivity::class.java).setup()
         try {
             val activity = controller.get()
-            activity.getSharedPreferences("sync_scheduler_fresh", Activity.MODE_PRIVATE).edit()
+            activity.getSharedPreferences("sync_scheduler_v2", Activity.MODE_PRIVATE).edit()
                 .putString("generation", "test").apply()
             val revision = repository.dictionaryRevision()
             activity.confirmClearPredictionHistory()
@@ -443,7 +443,7 @@ class DictionaryImportFailureActivityTest {
             val revision = repository.dictionaryRevision()
             manager.withSync {
                 activity.saveAndClose()
-                activity.getSharedPreferences("sync_scheduler_fresh", Activity.MODE_PRIVATE).edit()
+                activity.getSharedPreferences("sync_scheduler_v2", Activity.MODE_PRIVATE).edit()
                     .putString("generation", "test").apply()
             }
             manager.withSync { }
@@ -461,7 +461,7 @@ class DictionaryImportFailureActivityTest {
         val controller = Robolectric.buildActivity(DictionarySettingsActivity::class.java).setup()
         try {
             val activity = controller.get()
-            val prefs = activity.getSharedPreferences("sync_scheduler_fresh", Activity.MODE_PRIVATE)
+            val prefs = activity.getSharedPreferences("sync_scheduler_v2", Activity.MODE_PRIVATE)
             prefs.edit().putString("generation", "first").apply()
             val revision = repository.dictionaryRevision()
             manager.withSync {

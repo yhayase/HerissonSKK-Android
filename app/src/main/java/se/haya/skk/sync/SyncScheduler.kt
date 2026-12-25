@@ -21,7 +21,6 @@ import se.haya.skk.dictionary.SyncSchedule
 import se.haya.skk.settings.SyncSettings
 import se.haya.skk.sync.drive.DriveAccess
 import se.haya.skk.sync.drive.DriveAuthException
-import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
@@ -68,6 +67,10 @@ internal class SyncSetup {
         return Attempt(binding).also { current = it }
     }
 
+    @Synchronized fun checkCurrent(attempt: Attempt) {
+        if (current !== attempt) throw DriveAuthException()
+    }
+
     @Synchronized fun finish(attempt: Attempt, binding: String, enabled: () -> Boolean, commit: () -> Unit) {
         if (attempt !== current || attempt.binding != binding || enabled()) throw DriveAuthException()
         current = null
@@ -99,7 +102,7 @@ object SyncScheduler {
 
     internal fun manualScope(context: Context): ManualScope? = synchronized(lock) {
         val generation = generation(context) ?: return null
-        val account = DriveAccess(context).account() ?: return null
+        val account = DriveAccess(context).v2.current()?.takeIf { it.generation == generation }?.account ?: return null
         ManualScope(generation, account, SyncSettings.generation(), prefs(context).getString("networkPolicy", null))
     }
 
@@ -110,10 +113,7 @@ object SyncScheduler {
     @Volatile private var running: String? = null
 
     // 旧版の予約と参加記録は移行せず、新しい同意が成立するまで無効にします。
-    private fun prefs(context: Context) = context.getSharedPreferences("sync_scheduler_fresh", Context.MODE_PRIVATE)
-
-    internal fun joinStore(context: Context) =
-        JoinEvidenceStore(File(context.noBackupFilesDir, "sync-join-fresh"), prefs(context))
+    private fun prefs(context: Context) = context.getSharedPreferences("sync_scheduler_v2", Context.MODE_PRIVATE)
 
     internal fun generation(context: Context): String? = prefs(context).getString(GENERATION, null)
 
@@ -121,7 +121,7 @@ object SyncScheduler {
 
     internal fun hasPendingMerge(context: Context): Boolean {
         val prefs = prefs(context)
-        return JoinEvidenceStore.pendingBinding(prefs) != null && prefs.getLong("confirmedRevision", -1) >= 0
+        return prefs.contains("confirmedRevision") && !prefs.getBoolean("takeShared", false)
     }
 
     fun status(context: Context): SyncStatus {
@@ -136,30 +136,22 @@ object SyncScheduler {
         )
     }
 
-    fun isLinked(context: Context, binding: String? = DriveAccess(context).binding()): Boolean =
-        binding != null && DictionaryRuntime.get(context).syncSnapshot().accountBinding == binding
-
     internal fun beginSetup(context: Context, binding: String) =
         lock.begin(binding) { isEnabled(context) }
 
-    internal fun connect(
-        context: Context,
-        account: String,
-        generated: String?,
-        entered: String,
-        takeShared: Boolean,
-        confirmation: SyncConfirmation,
-    ) {
-        val access = DriveAccess(context)
-        val binding = access.previewBinding(account, generated, entered)
+    internal fun preview(context: Context, account: String): SyncPreview {
+        val attempt = beginSetup(context, account) ?: throw DriveAuthException()
         val manager = DictionaryRuntime.get(context)
-        // ワーカーと同じ順に排他し、再確認と有効化の間に一括操作を割り込ませません。
+        return manager.withSync {
+            DeltaOnboarding(context, manager, prefs(context), lock, attempt).preview()
+        }
+    }
+
+    internal fun connect(context: Context, preview: SyncPreview, takeShared: Boolean) {
+        val manager = DictionaryRuntime.get(context)
         manager.withSync {
-            // 通信中にも停止や新しい設定を開始できます。
-            val currentRemote = remoteDigest(access.preview(account, generated, entered))
-            val enabled = commitSetup(context, manager, binding, takeShared, confirmation, currentRemote) {
-                access.storeCredentials(account, generated, entered)
-            }
+            DeltaOnboarding(context, manager, prefs(context), lock, preview.attempt).verify(preview, takeShared)
+            val enabled = commitSetup(context, manager, preview, takeShared)
             synchronized(lock) {
                 if (generation(context) == enabled) {
                     periodic(context, enabled, ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE)
@@ -169,38 +161,76 @@ object SyncScheduler {
         }
     }
 
-    /** withSync の中で、通信と確認記録の保存を終えてから入力キューに確定処理だけを積みます。 */
+    /** 一括操作のゲート内で通信を終え、入力キューには版の照合と同意の確定だけを積みます。 */
     internal fun commitSetup(
-        context: Context, manager: DictionaryManager, binding: String, takeShared: Boolean,
-        confirmation: SyncConfirmation, currentRemote: String, storeCredentials: () -> Unit,
+        context: Context, manager: DictionaryManager, preview: SyncPreview, takeShared: Boolean,
     ): String {
         val prefs = prefs(context)
-        val generation = UUID.randomUUID().toString()
-        val sameBinding = prefs.getString("binding", null) == binding
-        val store = joinStore(context)
-        val edit = prefs.edit().putString(GENERATION, generation)
-            .putString("confirmedSettings", confirmation.settingsDigest)
-            .putString("confirmedRemote", confirmation.remoteDigest)
-            .remove("error")
-        edit.remove("settingsDeadline").remove("acknowledgedSettings").remove("lastStart")
-        if (!sameBinding) edit.remove("lastSuccess")
-        if (!prefs.contains("device")) edit.putString("device", UUID.randomUUID().toString())
-        store.stage(edit, generation, confirmation, takeShared)
-        try {
-            manager.commitSyncSetup { revision, accountBinding ->
-                lock.finish(confirmation.attempt, binding, { isEnabled(context) }) {
-                    confirmation.commitIfCurrent(accountBinding == binding, revision, currentRemote, takeShared) {
-                        storeCredentials()
-                        save(edit)
-                    }
+        val binding = bindingFor(preview.account, preview.datasetId)
+        val settingsGeneration = SyncSettings.generation()
+        val local = preview.setup.local
+        if (SyncSettings.read(context) != local.settings) throw SyncConflictException()
+        var enabled: String? = null
+        manager.commitSyncSetup { revision, _ ->
+            lock.finish(preview.attempt, preview.account, { isEnabled(context) }) {
+                if (revision != local.revision || settingsGeneration != SyncSettings.generation()) throw SyncConflictException()
+                val same = prefs.getString("binding", null) == binding
+                val resumeMerge = same && !takeShared && !preview.linked && hasPendingMerge(context)
+                val edit = prefs.edit().putString("binding", binding).putString("actor", preview.actor)
+                    .putString("dataset", preview.datasetId).putBoolean("creating", preview.setup.shared == null)
+                    .putBoolean("takeShared", takeShared).putBoolean("publishing", true)
+                    .putString("confirmedSettings", settingsDigest(local.settings))
+                    .putString("confirmedRemote", preview.setup.remoteDigest).remove("error")
+                    .remove("settingsDeadline").remove("acknowledgedSettings").remove("lastStart")
+                // 停止の記録直後に終了しても、別の参加者を確定する前に辞書の停止を完了します。
+                val previous = prefs.getString("binding", null)
+                val actor = prefs.getString("actor", null)
+                if (previous != null && actor != null) manager.deltaStore(previous, actor).disable()
+                val key = bootstrapKey(preview.account)
+                if (preview.setup.shared == null) edit.putString(key, "${preview.datasetId}:${preview.actor}")
+                else edit.remove(key)
+                if (!same) edit.remove("lastSuccess")
+                if (preview.linked) edit.remove("confirmedRevision").remove("evidence")
+                else if (!resumeMerge) edit.putLong("confirmedRevision", revision)
+                    .putString("evidence", preview.setup.shared?.evidence)
+                val consent = DriveAccess(context).v2
+                val generation = consent.enable(preview.account, preview.datasetId).generation
+                try {
+                    save(edit.putString(GENERATION, generation))
+                } catch (failure: Exception) {
+                    prefs.edit().remove(GENERATION).commit()
+                    consent.disable()
+                    throw failure
                 }
+                enabled = generation
             }
-        } catch (error: Exception) {
-            if (!takeShared && confirmation.join != null) store.discard(generation)
-            throw error
         }
-        store.removeUnused()
-        return generation
+        return checkNotNull(enabled)
+    }
+
+    internal fun members(context: Context): SyncMembers {
+        val generation = generation(context) ?: throw DriveAuthException()
+        val manager = DictionaryRuntime.get(context)
+        return manager.withSync {
+            val session = DeltaSession(context, manager, prefs(context), lock, SyncNetwork(context), generation)
+            if (session.participation() == Participation.PENDING) {
+                return@withSync SyncMembers(session.actor, emptyList(), generation, Participation.PENDING)
+            }
+            val members = session.coordinator.members(session.dataset)
+            session.checkCurrent()
+            SyncMembers(session.actor, members, generation, session.participation())
+        }
+    }
+
+    internal fun remove(context: Context, list: SyncMembers, actor: String) {
+        if (list.participation != Participation.ACTIVE || actor == list.actor || list.members.none { it.actor == actor && !it.removed }) throw SyncConflictException()
+        val manager = DictionaryRuntime.get(context)
+        manager.withSync {
+            val session = DeltaSession(context, manager, prefs(context), lock, SyncNetwork(context), list.generation)
+            if (session.actor != list.actor) throw DriveAuthException()
+            if (session.participation() != Participation.ACTIVE) throw SyncConflictException()
+            session.coordinator.remove(session.dataset, actor)
+        }
     }
 
     private fun periodic(context: Context, generation: String, policy: ExistingPeriodicWorkPolicy) {
@@ -228,7 +258,13 @@ object SyncScheduler {
             attempt { WorkManager.getInstance(context).cancelAllWorkByTag(CHANGED) }
             attempt { WorkManager.getInstance(context).cancelUniqueWork(MANUAL) }
         }
-        attempt { DriveAccess(context).disconnect() }
+        attempt { DriveAccess(context).v2.disable() }
+        val prefs = prefs(context)
+        val actor = prefs.getString("actor", null)
+        val binding = prefs.getString("binding", null)
+        if (actor != null && binding != null) attempt {
+            DictionaryRuntime.get(context).deltaStore(binding, actor).disable()
+        }
         failure?.let { throw it }
     }
 
@@ -306,11 +342,11 @@ object SyncScheduler {
 
     // 辞書の一括操作と同じゲート内で、共有データが読み取り可能であることを確認します。
     internal fun validateOnline(context: Context) {
-        val prefs = prefs(context)
-        if (prefs.getString(GENERATION, null) == null) return
-        val access = DriveAccess(context)
-        if (access.binding() != prefs.getString("binding", null)) throw DriveAuthException()
-        access.open().readAll()
+        val generation = generation(context) ?: return
+        val session = DeltaSession(context, DictionaryRuntime.get(context), prefs(context), lock,
+            SyncNetwork(context), generation)
+        session.coordinator.validate(session.dataset)
+        session.checkCurrent()
     }
 
     internal fun bindManual(context: Context, id: UUID, scope: ManualScope?) {
@@ -338,7 +374,7 @@ object SyncScheduler {
         if (prefs.getString("error", null) == SyncError.CONFLICT.name) return WorkResult.failure()
         running = generation
         try {
-            if (DriveAccess(context).account() == null) throw DriveAuthException()
+            if (DriveAccess(context).v2.current()?.generation != generation) throw DriveAuthException()
             val manager = DictionaryRuntime.get(context)
             val settingsRevision = synchronized(scheduleLock) {
                 if (changed) {
@@ -356,63 +392,22 @@ object SyncScheduler {
                 if (generation != generation(context)) return WorkResult.success()
                 save(prefs.edit().putLong("lastStart", System.currentTimeMillis()))
             }
-            val access = DriveAccess(context, network)
-            val binding = prefs.getString("binding", null) ?: throw DriveAuthException()
-            fun checkCurrent() {
-                if (generation != prefs.getString(GENERATION, null) ||
-                    access.binding() != binding) throw DriveAuthException()
-            }
-            checkCurrent()
-            val device = prefs.getString("device", null) ?: throw IllegalStateException()
-            var publishedSettings: String? = null
-            val completed = manager.withSync {
-                val coordinator = SyncCoordinator(
-                    snapshot = manager::syncSnapshot,
-                    apply = { original, data, account, baseline, expectedGeneration, learningReset ->
-                        synchronized(lock) {
-                            checkCurrent()
-                            manager.applySyncSnapshot(original, data, account, baseline, learningReset) { commit ->
-                                if (expectedGeneration == null) commit()
-                                else SyncSettings.withGeneration(expectedGeneration, commit)
-                            }
-                        }
-                    },
-                    settingsGeneration = SyncSettings::generation,
-                    readSettings = { SyncSettings.read(context) },
-                    applySettings = { original, merged ->
-                        synchronized(lock) {
-                            checkCurrent()
-                            SyncSettings.apply(context, original, merged)
-                            // 保存中の新しい端末設定は、今回送った設定として扱いません。
-                            publishedSettings = settingsDigest(original + merged.filterKeys { it in original })
-                        }
-                    },
-                    validateSettings = { original, merged -> SyncSettings.validate(context, original, merged) },
-                    checkBinding = ::checkCurrent,
-                )
-                val confirmedRevision = prefs.getLong("confirmedRevision", -1)
-                coordinator.sync(
-                    device, binding, prefs.getBoolean("takeShared", false),
-                    confirmedRevision,
-                    prefs.getString("confirmedSettings", null),
-                    prefs.getString("confirmedRemote", null),
-                    access.open(),
-                    joinEvidence = { joinStore(context).read(binding, confirmedRevision) },
-                )
-            }
-            if (!completed) return WorkResult.retry()
+            val session = DeltaSession(context, manager, prefs, lock, network, generation)
+            val publishedSettings = manager.withSync { settingsDigest(session.sync()) }
             synchronized(lock) {
                 if (generation == prefs.getString(GENERATION, null)) {
                     synchronized(scheduleLock) {
-                        val hasEvidence = prefs.getString(JoinEvidenceStore.TOKEN, null) == generation
-                        val edit = prefs.edit().remove("error").remove("publishing").remove(JoinEvidenceStore.TOKEN)
-                            .putString("acknowledgedSettings", checkNotNull(publishedSettings))
+                        val edit = prefs.edit().remove("error").remove("publishing").remove("creating")
+                            .remove("confirmedRevision").remove("evidence").remove("takeShared")
+                            .remove("confirmedSettings").remove("confirmedRemote")
+                            .putString("acknowledgedSettings", publishedSettings)
                             .putLong("cycle", prefs.getLong("cycle", 0) + 1)
                             .putLong("lastSuccess", System.currentTimeMillis())
+                        session.recordSuccess(edit)
+                        // ルートを確認した時点で、切り替え前の参加者も再開対象から外します。
+                        prefs.all.keys.filter { it.startsWith(BOOTSTRAP) }.forEach { edit.remove(it) }
                         if (prefs.getLong("settingsRevision", 0) == settingsRevision) edit.remove("settingsDeadline")
                         save(edit)
-                        // 次の設定が確認記録を準備している場合も、この世代のファイルだけを片付けます。
-                        if (hasEvidence) joinStore(context).discard(generation)
                         manager.finishPublication()
                         reserved = null
                         schedule(context, manager.syncSchedule())

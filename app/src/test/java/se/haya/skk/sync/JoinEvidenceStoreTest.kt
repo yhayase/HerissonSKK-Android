@@ -15,11 +15,15 @@ import se.haya.skk.core.sync.SyncChanges
 import se.haya.skk.core.sync.SyncData
 import se.haya.skk.core.sync.SyncMerge
 
+internal fun SyncScheduler.joinStore(context: Context) =
+    JoinEvidenceStore(File(context.noBackupFilesDir, "sync-join-fresh"),
+        context.getSharedPreferences("sync_scheduler_v2", Context.MODE_PRIVATE))
+
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class JoinEvidenceStoreTest {
     private val context = RuntimeEnvironment.getApplication()
-    private val prefs = context.getSharedPreferences("sync_scheduler_fresh", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("sync_scheduler_v2", Context.MODE_PRIVATE)
     private val store get() = SyncScheduler.joinStore(context)
     private val candidate = Candidate("personal", "よみ", 0, "語", null, null)
     private val data = SyncData(listOf(candidate))
