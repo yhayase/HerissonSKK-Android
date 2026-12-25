@@ -33,7 +33,7 @@ class CheckpointPlan(
     private val acks = acknowledgements.toSet()
     private val members = (verified.map { it.state.membership } + acks.map { it.state.membership })
         .fold(known, Membership::merge)
-    private val blocked = verified.distinctBy { it.id }.size != verified.size ||
+    val blocked = verified.distinctBy { it.id }.size != verified.size ||
         verified.groupBy { it.state }.values.any { copies ->
             copies.any { it.stateDigest != copies.first().stateDigest }
         } || hasInconsistentPositions()
