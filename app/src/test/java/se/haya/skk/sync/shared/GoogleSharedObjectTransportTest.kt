@@ -86,6 +86,46 @@ class GoogleSharedObjectTransportTest {
         assertThrows(DriveDataException::class.java) { transport.requireNoLegacyFiles() }
     }
 
+    @Test fun previewOnlyExposesGuardedReads() {
+        val preview = transport.readOnlyPreview()
+        assertFalse(SharedObjectTransport::class.java.isInstance(preview))
+        assertFalse(GoogleSharedObjectTransport::class.java.isInstance(preview))
+        reply(200, """{"files":[{"id":"one","name":"old"}]}""")
+        assertEquals(listOf(V2File("one", "old")), preview.listNames().toList())
+        reply(200, """{"files":[]}""")
+        assertTrue(preview.listV2Files().isEmpty())
+        reply(200, "ok")
+        assertArrayEquals("ok".toByteArray(), preview.read("one", 2))
+        account = { throw DriveAuthException() }
+        assertThrows(DriveAuthException::class.java) { preview.listNames().toList() }
+        assertThrows(DriveAuthException::class.java) { preview.listV2Files() }
+        assertThrows(DriveAuthException::class.java) { preview.read("one", 2) }
+        assertEquals(3, urls.size)
+    }
+
+    @Test fun v2DiscoveryChecksTheWholeNamespaceBeforeReturningFiles() {
+        val root = """{"name":"herisson-shared-v2-root-a","id":"one"}"""
+        val manifest = """{"name":"herisson-shared-v2-manifest-b","id":"two"}"""
+        reply(200, """{"files":[]}""")
+        assertTrue(transport.listV2Files().isEmpty())
+        assertFalse(urls.single().contains("name+"))
+        reply(200, """{"files":[$root],"nextPageToken":"next"}""")
+        reply(200, """{"files":[$manifest]}""")
+        assertEquals(listOf("one", "two"), transport.listV2Files().map { it.id })
+        for (name in listOf("herisson-sync-v1-old", "herisson-shared-v1-root", "herisson-shared-v2-other-a",
+            "herisson-shared-v2-data-", "unknown")) {
+            reply(200, """{"files":[$root,$manifest],"nextPageToken":"next"}""")
+            reply(200, """{"files":[{"name":"$name","id":"old"}]}""")
+            assertThrows(DriveDataException::class.java) { transport.listV2Files() }
+        }
+        for (files in listOf(root, manifest, "$root,$manifest,$root")) {
+            reply(200, """{"files":[$files]}""")
+            assertThrows(DriveDataException::class.java) { transport.listV2Files() }
+        }
+        reply(200, """{"files":[$root,$manifest],"incompleteSearch":true}""")
+        assertThrows(DriveDataException::class.java) { transport.listV2Files() }
+    }
+
     @Test fun onlyDirectNotFoundIsAbsent() {
         reply(404)
         assertNull(transport.read("id", 1))

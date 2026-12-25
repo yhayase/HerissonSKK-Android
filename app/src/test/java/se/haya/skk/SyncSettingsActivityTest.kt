@@ -75,7 +75,7 @@ class SyncSettingsActivityTest {
         val restored = Robolectric.buildActivity(SyncSettingsActivity::class.java).setup(saved)
         try {
             val activity = restored.get()
-            activity.getSharedPreferences("sync_scheduler", android.content.Context.MODE_PRIVATE)
+            activity.getSharedPreferences("sync_scheduler_fresh", android.content.Context.MODE_PRIVATE)
                 .edit().putLong("lastSuccess", System.currentTimeMillis()).commit()
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
             assertTrue(activity.window.decorView.descendants().filterIsInstance<TextView>()

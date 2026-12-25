@@ -35,12 +35,17 @@ internal class GoogleSharedObjectTransport(
         if (search(DriveSession.PREFIX, prefix = true).any()) throw DriveDataException()
     }
 
-    override fun list(name: String) = search(name, prefix = false)
+    override fun list(name: String) = search(name, prefix = false).map { it.id }
 
-    private fun search(name: String, prefix: Boolean) = sequence {
+    // 名前で絞り込むと旧形式や未知のファイルを見落とすため、全ページを検証してから返します。
+    fun listV2Files(): List<V2File> = validateV2Files(listNames())
+
+    fun listNames(): Sequence<V2File> = search(null, prefix = false)
+
+    private fun search(name: String?, prefix: Boolean) = sequence {
         val operator = if (prefix) "contains" else "="
-        val escaped = name.replace("\\", "\\\\").replace("'", "\\'")
-        val query = encode("trashed = false and name $operator '$escaped'")
+        val escaped = name?.replace("\\", "\\\\")?.replace("'", "\\'")
+        val query = encode(if (name == null) "trashed = false" else "trashed = false and name $operator '$escaped'")
         val url = "$FILES?spaces=appDataFolder&q=$query&fields=nextPageToken,incompleteSearch,files(id,name)"
         var page = ""
         val seen = mutableSetOf<String>()
@@ -52,9 +57,9 @@ internal class GoogleSharedObjectTransport(
             for (i in 0 until files.length()) {
                 val item = json { files.getJSONObject(i) }
                 val actual = item.opt("name") as? String ?: throw DriveDataException()
-                val matches = if (prefix) actual.startsWith(name) else actual == name
+                val matches = name == null || if (prefix) actual.startsWith(name) else actual == name
                 if (!matches) throw DriveDataException()
-                yield(id(item.opt("id")))
+                yield(V2File(id(item.opt("id")), actual))
             }
             page = if (result.has("nextPageToken")) {
                 val next = result.opt("nextPageToken") as? String ?: throw DriveDataException()

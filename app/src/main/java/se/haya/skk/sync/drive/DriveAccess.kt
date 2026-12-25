@@ -2,6 +2,9 @@ package se.haya.skk.sync.drive
 
 import android.accounts.Account
 import se.haya.skk.sync.SyncNetwork
+import se.haya.skk.sync.shared.GoogleSharedObjectTransport
+import se.haya.skk.sync.shared.V2Reader
+import se.haya.skk.sync.shared.readOnlyPreview
 import android.accounts.AccountManager
 import android.app.PendingIntent
 import android.content.Context
@@ -28,7 +31,8 @@ import javax.crypto.spec.SecretKeySpec
 
 class DriveAccess internal constructor(context: Context, private val network: SyncNetwork = SyncNetwork(context)) {
     private val app = context.applicationContext
-    private val prefs = app.getSharedPreferences("drive_access", Context.MODE_PRIVATE)
+    // 更新前のアカウントと鍵を読み出したり、切断操作で削除したりしません。
+    private val prefs = app.getSharedPreferences("drive_access_fresh", Context.MODE_PRIVATE)
 
     fun chooseAccount(): Intent = AccountManager.newChooseAccountIntent(
         null, null, arrayOf(GOOGLE), null, null, null, null,
@@ -63,11 +67,27 @@ class DriveAccess internal constructor(context: Context, private val network: Sy
         }
     }
 
-    private fun transport(account: String): DriveTransport {
+    internal val v2 = DriveConsentStore(app)
+
+    internal fun openV2(consent: DriveConsent) = transportV2(consent.account) { v2.checkCurrent(consent) }
+
+    internal fun previewV2(account: String, checkCurrent: () -> Unit): V2Reader =
+        transportV2(account, checkCurrent).readOnlyPreview()
+
+    private fun transportV2(account: String, checkCurrent: () -> Unit): GoogleSharedObjectTransport {
+        checkCurrent()
+        val token = token(account)
+        checkCurrent()
+        return GoogleSharedObjectTransport(token, network, checkCurrent)
+    }
+
+    private fun token(account: String): String {
         val auth = authorization(account)
         if (auth.hasResolution() || SCOPE !in auth.grantedScopes) throw DriveAuthException()
-        return GoogleDriveTransport(auth.accessToken ?: throw DriveAuthException(), network)
+        return auth.accessToken ?: throw DriveAuthException()
     }
+
+    private fun transport(account: String): DriveTransport = GoogleDriveTransport(token(account), network)
 
     fun prepare(account: String): String? =
         if (transport(account).list().isEmpty()) DriveCrypto.generate() else null

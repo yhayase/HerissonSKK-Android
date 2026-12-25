@@ -25,10 +25,10 @@ import se.haya.skk.dictionary.SyncSchedule
 class SyncDisableTest {
     @Test fun `世代の削除に失敗しても予約と認証情報を破棄し再起動後の古い仕事を拒否する`() {
         val app = RuntimeEnvironment.getApplication()
-        val prefs = app.getSharedPreferences("sync_scheduler", Context.MODE_PRIVATE)
+        val prefs = app.getSharedPreferences("sync_scheduler_fresh", Context.MODE_PRIVATE)
         val generation = UUID.randomUUID().toString()
         prefs.edit().putString("generation", generation).putString("binding", "old").commit()
-        val credentials = app.getSharedPreferences("drive_access", Context.MODE_PRIVATE)
+        val credentials = app.getSharedPreferences("drive_access_fresh", Context.MODE_PRIVATE)
         credentials.edit().putString("account", "old").putString("key", "sealed").commit()
         if (!WorkManager.isInitialized()) WorkManager.initialize(app, Configuration.Builder().build())
         val work = WorkManager.getInstance(app)
@@ -40,7 +40,7 @@ class SyncDisableTest {
 
         val failing = object : ContextWrapper(app) {
             override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
-                if (name != "sync_scheduler") return super.getSharedPreferences(name, mode)
+                if (name != "sync_scheduler_fresh") return super.getSharedPreferences(name, mode)
                 return object : SharedPreferences by prefs {
                     override fun edit(): SharedPreferences.Editor {
                         val editor = prefs.edit()

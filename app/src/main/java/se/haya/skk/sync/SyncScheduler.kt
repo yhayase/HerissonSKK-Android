@@ -109,10 +109,11 @@ object SyncScheduler {
     private val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
     @Volatile private var running: String? = null
 
-    private fun prefs(context: Context) = context.getSharedPreferences("sync_scheduler", Context.MODE_PRIVATE)
+    // 旧版の予約と参加記録は移行せず、新しい同意が成立するまで無効にします。
+    private fun prefs(context: Context) = context.getSharedPreferences("sync_scheduler_fresh", Context.MODE_PRIVATE)
 
     internal fun joinStore(context: Context) =
-        JoinEvidenceStore(File(context.noBackupFilesDir, "sync-join"), prefs(context))
+        JoinEvidenceStore(File(context.noBackupFilesDir, "sync-join-fresh"), prefs(context))
 
     internal fun generation(context: Context): String? = prefs(context).getString(GENERATION, null)
 

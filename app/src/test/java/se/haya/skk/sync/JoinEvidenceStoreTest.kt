@@ -19,7 +19,7 @@ import se.haya.skk.core.sync.SyncMerge
 @Config(sdk = [35])
 class JoinEvidenceStoreTest {
     private val context = RuntimeEnvironment.getApplication()
-    private val prefs = context.getSharedPreferences("sync_scheduler", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("sync_scheduler_fresh", Context.MODE_PRIVATE)
     private val store get() = SyncScheduler.joinStore(context)
     private val candidate = Candidate("personal", "よみ", 0, "語", null, null)
     private val data = SyncData(listOf(candidate))
@@ -38,7 +38,7 @@ class JoinEvidenceStoreTest {
         store.stage(edit, token, confirmation, takeShared)
         assertTrue(edit.commit())
         store.removeUnused()
-        return File(context.noBackupFilesDir, "sync-join/$token")
+        return File(context.noBackupFilesDir, "sync-join-fresh/$token")
     }
 
     @Test fun sameBindingReconfirmationChecksCurrentPreviewAndKeepsOriginalRevisionAndGeneration() {

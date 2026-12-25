@@ -19,7 +19,7 @@ import se.haya.skk.settings.SyncSettings
 class SyncCadenceTest {
     @Test fun `再起動で定期実行と学習の予約を復元し共有設定の保存で前倒しする`() {
         val context = RuntimeEnvironment.getApplication()
-        val prefs = context.getSharedPreferences("sync_scheduler", Context.MODE_PRIVATE)
+        val prefs = context.getSharedPreferences("sync_scheduler_fresh", Context.MODE_PRIVATE)
         prefs.edit().putString("generation", UUID.randomUUID().toString()).commit()
         if (!WorkManager.isInitialized()) WorkManager.initialize(context, androidx.work.Configuration.Builder().build())
         val work = WorkManager.getInstance(context)

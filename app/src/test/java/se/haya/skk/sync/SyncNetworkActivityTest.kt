@@ -37,8 +37,8 @@ class SyncNetworkActivityTest {
 
     @Test fun confirmedWorkerRechecksScopeBeforeEachTransferChunk() {
         mobile()
-        val prefs = app.getSharedPreferences("sync_scheduler", Context.MODE_PRIVATE)
-        val access = app.getSharedPreferences("drive_access", Context.MODE_PRIVATE)
+        val prefs = app.getSharedPreferences("sync_scheduler_fresh", Context.MODE_PRIVATE)
+        val access = app.getSharedPreferences("drive_access_fresh", Context.MODE_PRIVATE)
         fun verifyInvalidation(change: () -> Unit) {
             prefs.edit().putString("generation", "G").apply()
             access.edit().putString("account", "A").apply()
@@ -82,7 +82,7 @@ class SyncNetworkActivityTest {
         assertEquals(SyncError.AUTH, classify(quota.replace("storageQuotaExceeded", "forbidden")))
         assertEquals(SyncError.AUTH, classify("invalid"))
         assertEquals(SyncError.AUTH, classify(" ".repeat(20000) + quota))
-        app.getSharedPreferences("sync_scheduler", Context.MODE_PRIVATE).edit()
+        app.getSharedPreferences("sync_scheduler_fresh", Context.MODE_PRIVATE).edit()
             .putString("generation", "G").putString("error", SyncError.CAPACITY.name).apply()
         val controller = Robolectric.buildActivity(SyncSettingsActivity::class.java).setup()
         try {
@@ -131,8 +131,8 @@ class SyncNetworkActivityTest {
 
     @Test fun manualSyncRequiresExplicitConfirmationOnMobile() {
         mobile()
-        app.getSharedPreferences("sync_scheduler", Context.MODE_PRIVATE).edit().putString("generation", "G").apply()
-        app.getSharedPreferences("drive_access", Context.MODE_PRIVATE).edit().putString("account", "A").apply()
+        app.getSharedPreferences("sync_scheduler_fresh", Context.MODE_PRIVATE).edit().putString("generation", "G").apply()
+        app.getSharedPreferences("drive_access_fresh", Context.MODE_PRIVATE).edit().putString("account", "A").apply()
         val controller = Robolectric.buildActivity(SyncSettingsActivity::class.java).setup()
         try {
             controller.get().window.decorView.labels().single { it.text == "今すぐ同期" }.performClick()
