@@ -43,6 +43,7 @@ class DeltaCoordinatorTest {
         val hidden = mutableSetOf<String>()
         val partsRead = mutableListOf<String>()
         var created = 0
+        var beforeCreate: (String) -> Unit = {}
         var interrupt: (String) -> Unit = {}
         var onRead: (String) -> Unit = {}
         override fun listNames() = names.entries.reversed().asSequence().filterNot { it.key in hidden }
@@ -54,6 +55,7 @@ class DeltaCoordinatorTest {
             return data[id]
         }
         override fun create(name: String, bytes: ByteArray): String {
+            beforeCreate(name.removePrefix(PREFIX).substringBefore("-"))
             val id = "file_${++created}"
             names[id] = name
             times[id] = wall
@@ -219,6 +221,33 @@ class DeltaCoordinatorTest {
             assertTrue(device.words("よみ").isEmpty())
             assertEquals(listOf("別"), device.words("べつ"))
         }
+    }
+
+    @Test fun `除外の公開直前に同じ位置の辞書の複製を回収しても境界の辞書を復元できる`() {
+        val a = Device("A")
+        val b = Device("B")
+        a.register("仮名")
+        a.join()
+        b.join()
+        a.wave()
+        val root = transfer.publishRoot(group, a.store.committedState()!!, a.store.epochs(), a.store::checkpointPage)
+        val copy = drive.create(drive.names.getValue(root.id), drive.data.getValue(root.id))
+        val collector = V2Transfer(drive)
+        val target = collector.scan().roots.first { it.state == root.state }
+        assertEquals(copy, target.id)
+        drive.beforeCreate = { if (it == "cut") collector.delete(target) }
+        a.coordinator.remove(group, "B")
+        assertFalse(copy in drive.names)
+        val index = transfer.scan()
+        val cut = index.cuts.single()
+        val protected = index.roots.single { it.id == cut.id }
+        assertNotEquals(root.body.owner, protected.body.owner)
+        assertEquals(root.digest, protected.digest)
+        transfer.download(protected)
+        assertEquals(setOf("A"), index.membership.active)
+        val c = Device("C")
+        c.join()
+        assertEquals(listOf("仮名"), c.words())
     }
 
     @Test fun `除外を確認した端末は送信を止め境界の辞書は回収しない`() {
@@ -569,12 +598,16 @@ class DeltaCoordinatorTest {
         b.join()
         a.wave()
         val root = transfer.publishRoot(group, a.store.committedState()!!, a.store.epochs(), a.store::checkpointPage)
+        val rows = mutableListOf<SyncRow>()
+        transfer.download(root) { rows.addAll(it) }
         b.register("登録")
         b.wave()
         a.wave()
         val before = a.store.state()!!
         assertEquals(1L, before.applied["B"])
-        val cut = transfer.cut(group, "B", 0, root.id)
+        val cut = transfer.cut(group, "B", root.state, root.epochs) { after, limit ->
+            rows.dropWhile { it.key <= after.orEmpty() }.take(limit)
+        }
         assertTrue(a.coordinator.members(group).single { it.actor == "B" }.removed)
         drive.hidden.add(cut.id)
         a.restart()

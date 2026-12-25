@@ -92,9 +92,8 @@ internal fun V2Reader.discover(
                 when (role) {
                     "member" -> members.add(RemoteMember(file.id, actor(),
                         readUTF().also { require(it.isNotBlank() && it.length <= 512) }, time()))
-                    "cut" -> cuts.add(RemoteCut(file.id, actor(), readLong().also { require(it >= 0) }, checkedId(readUTF())))
                     "ack" -> acks.add(RemoteAck(file.id, Acknowledgement(actor(), state()), time(), dataset))
-                    "root" -> {
+                    "root", "cut" -> {
                         val state = state()
                         val epochs = epochs()
                         require(state.clears == epochs.clears)
@@ -104,6 +103,12 @@ internal fun V2Reader.discover(
                             throw SyncConflictException()
                         }
                         roots.add(root)
+                        if (role == "cut") {
+                            val excluded = actor()
+                            val sequence = readLong()
+                            require(excluded in state.membership.active && sequence == state.applied[excluded])
+                            cuts.add(RemoteCut(file.id, excluded, sequence))
+                        }
                     }
                     "manifest" -> {
                         val dot = Dot(actor(), readLong())
@@ -125,12 +130,6 @@ internal fun V2Reader.discover(
         }
     }
     if (partGroup != null && partGroup != group?.toByteArray()?.sha256()) throw DriveDataException()
-    for (cut in cuts) {
-        val root = roots.singleOrNull { it.id == cut.rootId } ?: throw IOException("除外時の辞書が見つかりません")
-        if (cut.actor !in root.state.membership.joined || root.state.applied[cut.actor] != cut.sequence) {
-            throw DriveDataException()
-        }
-    }
     val createdTimes = records.mapNotNull { file -> file.createdTime?.let { file.id to it } }.toMap()
     val index = V2Index(group?.takeIf { files.isNotEmpty() }, members, cuts, acks, roots, deltas, createdTimes,
         files = files, referencedOwners = owners.keys)

@@ -62,19 +62,10 @@ internal class V2Transfer(
         return RemoteMember(id, actor, name, timeMillis)
     }
 
-    fun cut(datasetId: String, actor: String, sequence: Long, rootId: String): RemoteCut {
-        val index = beforeUpload(datasetId)
-        val root = index.roots.singleOrNull { it.id == rootId } ?: throw DriveDataException()
-        require(actor in root.state.membership.joined && root.state.applied[actor] == sequence)
-        download(root)
-        index.cuts.firstOrNull { it.actor == actor && it.sequence == sequence && it.rootId == rootId }?.let { return it }
-        beforeSend?.invoke(scan(datasetId))
-        val id = publish(datasetId, "cut") {
-            writeUTF(checkedId(actor))
-            writeLong(sequence)
-            writeUTF(checkedId(rootId))
-        }
-        return RemoteCut(id, actor, sequence, rootId)
+    fun cut(datasetId: String, actor: String, state: ReplicaState, epochs: RowEpochs, page: Page): RemoteCut {
+        require(actor in state.membership.active)
+        val root = publishCheckpoint(datasetId, state, epochs, page, checkedId(actor))
+        return RemoteCut(root.id, actor, state.applied[actor])
     }
 
     fun ack(datasetId: String, ack: Acknowledgement, timeMillis: Long, refreshBefore: Long = -1L): RemoteAck {
@@ -90,25 +81,48 @@ internal class V2Transfer(
         return RemoteAck(id, ack, timeMillis, datasetId)
     }
 
-    fun publishRoot(datasetId: String, state: ReplicaState, epochs: RowEpochs, page: Page): RemoteRoot {
+    fun publishRoot(datasetId: String, state: ReplicaState, epochs: RowEpochs, page: Page) =
+        publishCheckpoint(datasetId, state, epochs, page, null)
+
+    private fun publishCheckpoint(
+        datasetId: String, state: ReplicaState, epochs: RowEpochs, page: Page, excluded: String?,
+    ): RemoteRoot {
         require(state.membership.joined.isNotEmpty())
-        val hash = DeltaDigest.checkpoint(state, epochs)
-        val index = beforeUpload(datasetId, true)
+        val index = beforeUpload(datasetId, allowPartial = excluded == null)
+        if (excluded != null && index.roots.isEmpty()) throw DriveDataException()
         val existing = index.roots.filter { it.state == state }
         if (existing.isNotEmpty()) {
-            val digest = calculate(page, hash)
+            val digest = calculate(page, DeltaDigest.checkpoint(state, epochs))
             if (existing.any { it.digest != digest || it.epochs != epochs }) throw SyncConflictException()
-            return existing.first().also { download(it) }
+            // 通常の辞書は公開直前にも回収され得るため、除外の再送では同じ除外記録だけを再利用します。
+            val reusable = existing.firstOrNull { root ->
+                excluded == null || index.cuts.any { it.id == root.id && it.actor == excluded }
+            }
+            if (reusable != null) return reusable.also { download(it) }
         }
         val intent = DeltaDigest.checkpoint(state, epochs).finish()
-        val pending = proofs.journal.upload(datasetId, "root:$intent", 0)
+        val key = if (excluded == null) "root:$intent" else "cut:$excluded:$intent"
+        val pending = proofs.journal.upload(datasetId, key, 0)
         val upload = Upload(writer, datasetId, pending, index)
-        val digest = calculate(page, hash, upload)
+        val digest = calculate(page, DeltaDigest.checkpoint(state, epochs), upload)
         val body = upload.finish()
-        beforeSend?.invoke(scan(datasetId, allowPartial = true))
-        val id = publish(datasetId, "root", pending, body) {
+        if (existing.any { it.digest != digest }) throw SyncConflictException()
+        if (excluded == null) {
+            beforeSend?.invoke(scan(datasetId, allowPartial = true))
+        } else {
+            val latest = beforeUpload(datasetId)
+            if (latest.roots.isEmpty()) throw DriveDataException()
+            if (latest.roots.any { it.state == state && (it.digest != digest || it.epochs != epochs) }) {
+                throw SyncConflictException()
+            }
+        }
+        val id = publish(datasetId, if (excluded == null) "root" else "cut", pending, body) {
             state(state)
             contents(epochs, digest, body)
+            if (excluded != null) {
+                writeUTF(excluded)
+                writeLong(state.applied[excluded])
+            }
         }
         return RemoteRoot(id, state, epochs, digest, body)
     }

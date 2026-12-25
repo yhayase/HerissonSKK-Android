@@ -8,7 +8,9 @@ import se.haya.skk.core.sync.rows.RowEpochs
 import se.haya.skk.sync.shared.V2File
 
 internal data class RemoteMember(val id: String, val actor: String, val name: String, val timeMillis: Long)
-internal data class RemoteCut(val id: String, val actor: String, val sequence: Long, val rootId: String)
+internal data class RemoteCut(val id: String, val actor: String, val sequence: Long) {
+    val rootId get() = id
+}
 internal data class RemoteAck(val id: String, val ack: Acknowledgement, val timeMillis: Long, val datasetId: String)
 
 internal data class Part(

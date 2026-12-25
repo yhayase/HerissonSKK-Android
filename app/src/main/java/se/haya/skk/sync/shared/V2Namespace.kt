@@ -39,7 +39,7 @@ internal fun validateV2Files(files: Sequence<V2File>, allowPartial: Boolean = fa
         }
         when (V2_NAME.matchEntire(file.name)?.groupValues?.get(1)) {
             null -> throw DriveDataException()
-            "root" -> roots++
+            "root", "cut" -> roots++
         }
         result.add(file)
     }

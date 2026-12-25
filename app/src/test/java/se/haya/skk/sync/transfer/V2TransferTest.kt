@@ -76,20 +76,21 @@ class V2TransferTest {
         val root = root()
         val delta = delta()
         val ack = transfer.ack("g", Acknowledgement("A", state), 2)
-        val cut = transfer.cut("g", "B", 0L, root.id)
+        val cut = transfer.cut("g", "B", state, epochs, page(rows))
         drive.reads.clear()
         val index = transfer.scan()
         assertEquals(index, transfer.scan("g"))
         assertEquals("g", index.datasetId)
         assertEquals(member, index.members.single())
-        assertEquals(root, index.roots.single())
+        assertEquals(setOf(root.id, cut.id), index.roots.map { it.id }.toSet())
+        assertEquals(root, index.roots.single { it.id == root.id })
         assertEquals(delta, index.deltas.single())
         assertEquals(ack, index.acks.single())
         assertEquals(cut, index.cuts.single())
         assertEquals(setOf("A"), index.membership.active)
         assertTrue(drive.reads.none { drive.names.getValue(it).startsWith("${PREFIX}data-") })
         val received = mutableListOf<SyncRow>()
-        assertEquals(root.id, transfer.download(index.roots.single()) { received.addAll(it) }.id)
+        assertEquals(cut.id, transfer.download(index.roots.single { it.id == cut.id }) { received.addAll(it) }.id)
         assertEquals(rows, received)
         received.clear()
         transfer.download(index.deltas.single()) { received.addAll(it) }
@@ -97,6 +98,88 @@ class V2TransferTest {
         assertEquals(123L, delta.timeMillis)
         assertTrue(delta.bytes > 0L)
         assertEquals(ack, transfer.ack("g", ack.ack, 4))
+    }
+
+    @Test fun cutChecksTheLogicalStateAndReadsBackItsOwnPartsBeforePublication() {
+        root()
+        val before = drive.names.toMap()
+        assertThrows(SyncConflictException::class.java) {
+            transfer.cut("g", "B", state, epochs, page(listOf(row("other"))))
+        }
+        assertEquals(before, drive.names)
+        drive.afterCreate = { drive.bodies.getValue(it)[0]++ }
+        assertThrows(DriveDataException::class.java) { transfer.cut("g", "B", state, epochs, page(rows)) }
+        assertTrue(transfer.scan().cuts.isEmpty())
+        assertEquals(setOf("A", "B"), transfer.scan().membership.active)
+    }
+
+    @Test fun cutRemainsCompleteAndProtectedWhenItIsTheOnlyCheckpoint() {
+        val ordinary = root()
+        val cut = transfer.cut("g", "B", state, epochs, page(rows))
+        val protected = transfer.scan().roots.single { it.id == cut.id }
+        val part = protected.body.parts.single().file.id
+        drive.hidden.add(part)
+        assertThrows(IOException::class.java) { transfer.scan() }
+        drive.hidden.clear()
+        transfer.delete(ordinary)
+        assertEquals(protected, transfer.scan().roots.single())
+        assertEquals(cut, transfer.scan().cuts.single())
+        transfer.download(protected)
+        assertThrows(DriveDataException::class.java) { transfer.delete(protected) }
+    }
+
+    @Test fun interruptedCutsKeepTheirOwnPartsSeparateFromAnUnpublishedRootAndEachOther() {
+        root()
+        val next = ReplicaState(Membership(setOf("A", "B", "C")))
+        drive.afterCreate = { throw IOException() }
+        assertThrows(IOException::class.java) { transfer.publishRoot("g", next, epochs, page(rows)) }
+        val abandoned = drive.names.keys.last()
+        assertThrows(IOException::class.java) { transfer.cut("g", "B", next, epochs, page(rows)) }
+        val resumed = drive.names.keys.last()
+        assertNotEquals(abandoned, resumed)
+        assertTrue(transfer.scan().cuts.isEmpty())
+        drive.afterCreate = {}
+        val c = transfer.cut("g", "C", next, epochs, page(rows))
+        val b = transfer.cut("g", "B", next, epochs, page(rows))
+        transfer.resumeCleanup(transfer.scan())
+        assertFalse(abandoned in drive.names)
+        val roots = transfer.scan().roots.associateBy { it.id }
+        assertEquals(resumed, roots.getValue(b.id).body.parts.single().file.id)
+        assertNotEquals(roots.getValue(c.id).body.owner, roots.getValue(b.id).body.owner)
+        roots.values.forEach { transfer.download(it) }
+    }
+
+    @Test fun cutRechecksBeforePublicationAndRecoversHiddenSuccessWithoutDeletingItsParts() {
+        root()
+        val initial = drive.names.keys.toSet()
+        val guarded = transfer.guarded { if (it.files.any { file -> file.id !in initial }) throw IOException() }
+        assertThrows(IOException::class.java) { guarded.cut("g", "B", state, epochs, page(rows)) }
+        val part = (drive.names.keys - initial).single()
+        assertTrue(transfer.scan().cuts.isEmpty())
+        drive.afterCreate = { id ->
+            if (drive.names.getValue(id).startsWith("${PREFIX}cut-")) {
+                drive.hidden.add(id)
+                throw IOException()
+            }
+        }
+        assertThrows(IOException::class.java) { transfer.cut("g", "B", state, epochs, page(rows)) }
+        transfer.resumeCleanup(transfer.scan())
+        assertTrue(part in drive.names)
+        drive.afterCreate = {}
+        val retry = transfer.cut("g", "B", state, epochs, page(rows))
+        assertArrayEquals(drive.bodies.getValue(drive.hidden.single()), drive.bodies.getValue(retry.id))
+        drive.hidden.clear()
+        val index = transfer.scan()
+        assertEquals(2, index.cuts.size)
+        for (cut in index.cuts) {
+            val checkpoint = index.roots.single { it.id == cut.id }
+            assertEquals(part, checkpoint.body.parts.single().file.id)
+            transfer.download(checkpoint)
+            assertThrows(DriveDataException::class.java) { transfer.delete(checkpoint) }
+        }
+        val created = drive.count
+        transfer.cut("g", "B", state, epochs, page(rows))
+        assertEquals(created, drive.count)
     }
 
     @Test fun splitRowsAndAggregateLargerThanEightMegabytes() {
@@ -370,8 +453,9 @@ class V2TransferTest {
         val older = delta()
         val newer = transfer.publishRoot("g", state.copy(applied = VersionVector(mapOf("A" to 1L))),
             epochs, page(rows))
-        transfer.cut("g", "B", 0L, baseline.id)
-        assertThrows(DriveDataException::class.java) { transfer.delete(baseline) }
+        val cut = transfer.cut("g", "B", state, epochs, page(rows))
+        val protected = transfer.scan().roots.single { it.id == cut.id }
+        assertThrows(DriveDataException::class.java) { transfer.delete(protected) }
         assertThrows(DriveDataException::class.java) { transfer.delete(older.copy(body = newer.body)) }
         assertTrue(drive.deleted.isEmpty())
         val duplicate = drive.create(drive.names.getValue(older.id), drive.bodies.getValue(older.id))

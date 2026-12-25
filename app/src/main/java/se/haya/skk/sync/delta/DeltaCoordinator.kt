@@ -283,8 +283,7 @@ internal class DeltaCoordinator(
         val state = store.committedState() ?: retryDelta()
         requireAgreement(actor in state.membership.active)
         val writer = publisher(false, state)
-        val root = writer.publishRoot(datasetId, state, store.epochs(), store::checkpointPage)
-        writer.cut(datasetId, actor, state.applied[actor], root.id)
+        writer.cut(datasetId, actor, state, store.epochs(), store::checkpointPage)
         checkBinding()
         requireAgreement(store.observe(Membership(setOf(actor), mapOf(actor to state.applied[actor]))))
     }
