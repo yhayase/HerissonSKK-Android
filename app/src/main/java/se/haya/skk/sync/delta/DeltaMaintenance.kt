@@ -24,11 +24,13 @@ internal fun V2Index.needsCheckpoint(state: ReplicaState, now: Long): Boolean {
     if (roots.isEmpty()) return true
     val common = roots.firstOrNull { root -> roots.all { root.state.applied.covers(it.state.applied) } }
         ?: return true
-    val suffix = deltas.distinctBy { it.header.dot }.filterNot { common.state.applied.covers(it.header.dot) }
+    // 除外後の差分は保全しますが、件数・容量・経過日数の判定には含めません。
+    val accepted = deltas.distinctBy { it.header.dot }.filter { state.applied.covers(it.header.dot) }
+    val suffix = accepted.filterNot { common.state.applied.covers(it.header.dot) }
     return suffix.size >= 32 || suffix.sumOf { it.bytes } >= 4L * 1024 * 1024 ||
         suffix.any { now - it.timeMillis >= 7 * DAY } ||
         roots.none { it.state.membership == state.membership && it.state.applied.covers(common.state.applied) } &&
-        (state.membership.cuts.isNotEmpty() || deltas.any { now - it.timeMillis >= 7 * DAY })
+        (state.membership.cuts.isNotEmpty() || accepted.any { now - it.timeMillis >= 7 * DAY })
 }
 
 /** 端末の連番と別に、送信を確認した受領位置、検証した不変の目録、ファイル別の猶予を保存します。 */
@@ -154,6 +156,7 @@ internal class DeltaMaintenance(
             checkCommitted(current)
             if (!expected.sameFiles(current)) retryDelta()
         }
+        transfer.resumeCleanup(index, ::recheck)
         if (due.isNotEmpty()) {
             // 保存する辞書の全区画を再検査します。削除する対象の検査は delete が行います。
             val keep = index.roots.single { it.id == plan.roots.single().id }

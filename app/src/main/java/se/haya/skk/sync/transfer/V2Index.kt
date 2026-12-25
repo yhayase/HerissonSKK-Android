@@ -51,6 +51,8 @@ internal data class V2Index(
     val roots: List<RemoteRoot>,
     val deltas: List<RemoteDelta>,
     val createdTimes: Map<String, Long> = emptyMap(),
+    val files: List<V2File> = emptyList(),
+    val referencedOwners: Set<String> = emptySet(),
 ) {
     val membership: Membership = run {
         var known = Membership(members.mapTo(mutableSetOf()) { it.actor })

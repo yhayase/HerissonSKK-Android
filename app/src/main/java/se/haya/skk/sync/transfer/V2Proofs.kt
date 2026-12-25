@@ -1,11 +1,18 @@
 package se.haya.skk.sync.transfer
 
 import android.content.SharedPreferences
+import java.io.File
 import java.security.MessageDigest
 import se.haya.skk.sync.shared.V2File
 
-/** 区画の重複や回収済みの目録が残る場合だけ、直前に検証を終えた一覧の照合値を一つ保存します。 */
-internal class V2Proofs(private val binding: String = "", private val prefs: SharedPreferences? = null) {
+internal class V2Proofs(
+    private val binding: String = "", private val prefs: SharedPreferences? = null, metadataDirectory: File? = null,
+    val checkActive: () -> Unit = {},
+) {
+    val metadata = V2MetadataCache(binding, metadataDirectory)
+    val journal = V2Journal(binding, prefs)
+
+    // 区画の重複や回収済みの目録が残る場合だけ、直前に検証を終えた一覧の照合値を一つ保存します。
     private var accepted = prefs?.getString("inventory", null)
 
     fun clear() {

@@ -3,6 +3,7 @@ package se.haya.skk.sync.transfer
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.IOException
+import java.io.InterruptedIOException
 import se.haya.skk.core.sync.delta.Acknowledgement
 import se.haya.skk.core.sync.delta.DeltaHeader
 import se.haya.skk.core.sync.delta.Dot
@@ -16,7 +17,10 @@ import se.haya.skk.sync.shared.checkedId
 import se.haya.skk.sync.shared.sha256
 import se.haya.skk.sync.shared.validateV2Files
 
-internal fun V2Reader.verified(id: String, length: Int, digest: String): DataInputStream {
+internal fun V2Reader.verified(id: String, length: Int, digest: String) =
+    DataInputStream(verifiedBytes(id, length, digest).inputStream())
+
+private fun V2Reader.verifiedBytes(id: String, length: Int, digest: String): ByteArray {
     val bytes = try {
         read(id, length) ?: throw IOException("同期ファイルが見つかりません")
     } catch (error: EOFException) {
@@ -24,7 +28,7 @@ internal fun V2Reader.verified(id: String, length: Int, digest: String): DataInp
         throw IOException("同期ファイルの受信が中断しました", error)
     }
     if (bytes.size != length || bytes.sha256() != digest) throw DriveDataException()
-    return DataInputStream(bytes.inputStream())
+    return bytes
 }
 
 internal fun V2Reader.discover(
@@ -62,9 +66,17 @@ internal fun V2Reader.discover(
             first.copy(copies = sorted.drop(1).map { it.file })
         }
     }
-    for (file in records) {
-        val (role, length, checksum) = metadata(file)
-        val input = verified(file.id, length, checksum)
+    val descriptors = records.map { it to metadata(it) }
+    proofs.metadata.prepare(group, descriptors)
+    for ((position, item) in descriptors.withIndex()) {
+        // 再取得のない場合も一定件数ごとにワーカーの停止を検知します。
+        if (position % 128 == 0) proofs.checkActive()
+        if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
+        val (file, descriptor) = item
+        val (role, length, checksum) = descriptor
+        val cached = proofs.metadata.read(file, descriptor)
+        val bytes = cached ?: verifiedBytes(file.id, length, checksum)
+        val input = DataInputStream(bytes.inputStream())
         decode {
             with(input) {
                 val dataset = dataset(role)
@@ -108,6 +120,7 @@ internal fun V2Reader.discover(
                     else -> throw DriveDataException()
                 }
                 require(available() == 0)
+                if (cached == null) proofs.metadata.remember(dataset, file, bytes)
             }
         }
     }
@@ -119,7 +132,8 @@ internal fun V2Reader.discover(
         }
     }
     val createdTimes = records.mapNotNull { file -> file.createdTime?.let { file.id to it } }.toMap()
-    val index = V2Index(group?.takeIf { files.isNotEmpty() }, members, cuts, acks, roots, deltas, createdTimes)
+    val index = V2Index(group?.takeIf { files.isNotEmpty() }, members, cuts, acks, roots, deltas, createdTimes,
+        files = files, referencedOwners = owners.keys)
     // 回収後に同じ目録の複製が見えることがあります。独立した辞書の本文を検証できる場合だけ外します。
     val covering = mutableMapOf<String, RemoteRoot>()
     for (missing in (roots + deltas).filterNot { it.body.complete }) {

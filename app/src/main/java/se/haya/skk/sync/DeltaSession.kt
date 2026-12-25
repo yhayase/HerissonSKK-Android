@@ -87,7 +87,8 @@ internal class DeltaSession(
 
     val coordinator by lazy {
         store.resume()
-        val proofs = V2Proofs(binding, context.getSharedPreferences("delta_verification", Context.MODE_PRIVATE))
+        val proofs = V2Proofs(binding, context.getSharedPreferences("delta_verification", Context.MODE_PRIVATE),
+            context.cacheDir.resolve("delta_metadata")) { network.check() }
         DeltaCoordinator(context, store, V2Transfer(access.openV2(consent, ::checkCurrent), proofs),
             SyncSettings::generation, { SyncSettings.read(context) }, ::applySettings, ::checkCurrent)
     }

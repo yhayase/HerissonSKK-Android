@@ -175,7 +175,7 @@ internal class DeltaCoordinator(
             store.published(frozen.digest)
         }
         consume(input, maintenance)
-        return input.fenced
+        return input.maintenanceBlocked
     }
 
     private fun publisher(creating: Boolean, committed: ReplicaState? = null) = transfer.guarded { latest ->
@@ -220,10 +220,10 @@ internal class DeltaCoordinator(
             checkBinding()
             val index = transfer.scan(datasetId, allowPartial = creating)
             if (!creating && index.roots.isEmpty()) retryDelta()
-            val fenced = if (store.state() == null) {
+            val blocked = if (store.state() == null) {
                 if (join == null) throw SyncConflictException()
                 join(index, maintenance, join, confirmedSettings, confirmedRemote)
-                DeltaInput(index, null).fenced
+                DeltaInput(index, null).maintenanceBlocked
             } else catchUp(index, maintenance)
             val writer = publisher(creating && index.roots.isEmpty())
             if (index.members.none { it.actor == actor && it.name == name }) {
@@ -234,8 +234,9 @@ internal class DeltaCoordinator(
             val committed = publisher(creating && index.roots.isEmpty(), state)
             var latest = transfer.scan(datasetId, allowPartial = creating)
             observe(latest)
-            if (DeltaInput(latest, state).result != state) retryDelta()
-            if (!fenced && latest.needsCheckpoint(state, clock.now())) {
+            val current = DeltaInput(latest, state)
+            if (current.result != state) retryDelta()
+            if (!blocked && !current.maintenanceBlocked && latest.needsCheckpoint(state, clock.now())) {
                 val root = committed.publishRoot(datasetId, state, store.epochs(), store::checkpointPage)
                 maintenance.remember(root)
                 latest = transfer.scan(datasetId)
@@ -258,7 +259,7 @@ internal class DeltaCoordinator(
             observe(latest)
             val final = DeltaInput(latest, state)
             if (final.result != state) retryDelta()
-            if (fenced || final.fenced) maintenance.resetGrace()
+            if (blocked || current.maintenanceBlocked || final.maintenanceBlocked) maintenance.resetGrace()
             else maintenance.collect(latest, state, transfer) {
                 observe(it)
                 maintenance.observe(it, checkNotNull(store.state()).membership)

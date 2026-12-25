@@ -6,7 +6,6 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.io.SequenceInputStream
 import java.util.Enumeration
-import java.util.UUID
 import se.haya.skk.core.sync.rows.DeltaDigest
 import se.haya.skk.core.sync.rows.RowCodec
 import se.haya.skk.core.sync.rows.SyncRow
@@ -29,8 +28,11 @@ internal fun V2Writer.store(name: String, bytes: ByteArray): V2File {
 }
 
 /** 行の途中でも固定長で区切ります。確定済みの一覧と再送待ちの行だけが対象です。 */
-internal class Upload(private val writer: V2Writer, private val datasetId: String) : OutputStream() {
-    private val owner = UUID.randomUUID().toString().replace("-", "")
+internal class Upload(
+    private val writer: V2Writer, private val datasetId: String, private val pending: PendingUpload, index: V2Index,
+) : OutputStream() {
+    private val owner = pending.owner
+    private val existing = index.files.associateBy { it.name }
     private val buffer = ByteArrayOutputStream()
     private val parts = mutableListOf<Part>()
 
@@ -59,7 +61,10 @@ internal class Upload(private val writer: V2Writer, private val datasetId: Strin
         }
         val digest = bytes.sha256()
         val group = datasetId.toByteArray().sha256()
-        val file = writer.store("${PREFIX}data-$group-$owner-$index-${bytes.size}-$digest", bytes)
+        val name = "${PREFIX}data-$group-$owner-$index-${bytes.size}-$digest"
+        val previous = existing[name]
+        pending.prepare(index, name, creating = previous == null)
+        val file = previous?.also { writer.verified(it.id, bytes.size, digest) } ?: writer.store(name, bytes)
         parts.add(Part(file, index, bytes.size, digest))
         buffer.reset()
     }

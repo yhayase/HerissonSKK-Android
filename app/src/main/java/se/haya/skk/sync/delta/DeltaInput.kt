@@ -65,7 +65,7 @@ internal class DeltaInput(index: V2Index, local: ReplicaState?) {
     private val start = local?.observeMembership(membership) ?: ReplicaState(membership)
     val roots: List<RemoteRoot>
     val suffix: List<RemoteDelta>
-    val fenced: Boolean
+    val maintenanceBlocked: Boolean
     val result: ReplicaState
 
     init {
@@ -82,7 +82,7 @@ internal class DeltaInput(index: V2Index, local: ReplicaState?) {
         roots = maximal.filter { local == null || !start.applied.covers(it.state.applied) }
         val pending = index.deltas.distinctBy { it.header.dot }.sortedBy { it.header.dot.sequence }.toCollection(java.util.LinkedList())
         val needed = mutableListOf<RemoteDelta>()
-        var rejected = available.size != index.roots.size
+        var blocked = available.size != index.roots.size
         while (pending.isNotEmpty()) {
             val size = pending.size
             val iterator = pending.iterator()
@@ -90,7 +90,12 @@ internal class DeltaInput(index: V2Index, local: ReplicaState?) {
                 val delta = iterator.next()
                 when (val receipt = after.decide(delta.header, delta.digest)) {
                     Receipt.Conflict -> throw SyncConflictException()
-                    Receipt.Fenced -> rejected = true
+                    Receipt.Fenced -> {
+                        // 発行元自身の境界を超えた差分は単独で退けられます。
+                        // 他端末の有効な連番に除外分が混ざった場合は、統合と回収を保留します。
+                        val dot = delta.header.dot
+                        if (dot.sequence <= (membership.cuts[dot.actor] ?: Long.MAX_VALUE)) blocked = true
+                    }
                     Receipt.Missing -> continue
                     Receipt.Duplicate -> Unit
                     is Receipt.Apply -> {
@@ -104,12 +109,16 @@ internal class DeltaInput(index: V2Index, local: ReplicaState?) {
         }
         for (record in index.acks) {
             val ack = record.ack
-            if (ack.actor !in membership.active || ack.state.observeMembership(membership) == null) continue
+            if (ack.actor !in membership.active) continue
+            if (ack.state.observeMembership(membership) == null) {
+                blocked = true
+                continue
+            }
             if (!after.applied.covers(ack.state.applied)) retryDelta()
         }
         if (membership.cuts.any { (actor, n) -> after.applied[actor] < n }) retryDelta()
         result = after
         suffix = needed
-        fenced = rejected
+        maintenanceBlocked = blocked
     }
 }

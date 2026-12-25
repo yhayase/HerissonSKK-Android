@@ -40,9 +40,15 @@ internal class V2Transfer(
     private fun beforeUpload(datasetId: String, allowPartial: Boolean = false) =
         scan(datasetId, allowPartial).also { beforeSend?.invoke(it) }
 
-    private fun publish(datasetId: String, role: String, payload: DataOutputStream.() -> Unit): String {
+    private fun publish(
+        datasetId: String, role: String, pending: PendingUpload? = null, body: Body? = null,
+        payload: DataOutputStream.() -> Unit,
+    ): String {
         val bytes = packet(datasetId, role, payload)
-        return writer.store("$PREFIX$role-${bytes.size}-${bytes.sha256()}", bytes).id
+        pending?.publishing(bytes, checkNotNull(body).parts.size)
+        val id = writer.store("$PREFIX$role-${bytes.size}-${bytes.sha256()}", bytes).id
+        pending?.done()
+        return id
     }
 
     fun member(datasetId: String, actor: String, name: String, timeMillis: Long): RemoteMember {
@@ -87,17 +93,20 @@ internal class V2Transfer(
     fun publishRoot(datasetId: String, state: ReplicaState, epochs: RowEpochs, page: Page): RemoteRoot {
         require(state.membership.joined.isNotEmpty())
         val hash = DeltaDigest.checkpoint(state, epochs)
-        val existing = beforeUpload(datasetId, true).roots.filter { it.state == state }
+        val index = beforeUpload(datasetId, true)
+        val existing = index.roots.filter { it.state == state }
         if (existing.isNotEmpty()) {
             val digest = calculate(page, hash)
             if (existing.any { it.digest != digest || it.epochs != epochs }) throw SyncConflictException()
             return existing.first().also { download(it) }
         }
-        val upload = Upload(writer, datasetId)
+        val intent = DeltaDigest.checkpoint(state, epochs).finish()
+        val pending = proofs.journal.upload(datasetId, "root:$intent", 0)
+        val upload = Upload(writer, datasetId, pending, index)
         val digest = calculate(page, hash, upload)
         val body = upload.finish()
         beforeSend?.invoke(scan(datasetId, allowPartial = true))
-        val id = publish(datasetId, "root") {
+        val id = publish(datasetId, "root", pending, body) {
             state(state)
             contents(epochs, digest, body)
         }
@@ -113,25 +122,27 @@ internal class V2Transfer(
         page: Page,
     ): RemoteDelta {
         require(timeMillis >= 0)
-        val existing = beforeUpload(datasetId, true).deltas.firstOrNull { it.header.dot == header.dot }
+        val index = beforeUpload(datasetId, true)
+        val existing = index.deltas.firstOrNull { it.header.dot == header.dot }
         if (existing != null) {
             if (existing.digest != digest || existing.header != header || existing.epochs != epochs) {
                 throw SyncConflictException()
             }
             return existing.also { download(it) }
         }
-        val upload = Upload(writer, datasetId)
+        val pending = proofs.journal.upload(datasetId, "delta:$digest", timeMillis)
+        val upload = Upload(writer, datasetId, pending, index)
         if (calculate(page, DeltaDigest.delta(header, epochs), upload) != digest) throw DriveDataException()
         val body = upload.finish()
         beforeSend?.invoke(scan(datasetId, allowPartial = true))
-        val id = publish(datasetId, "manifest") {
+        val id = publish(datasetId, "manifest", pending, body) {
             writeUTF(checkedId(header.dot.actor))
             writeLong(header.dot.sequence)
             vector(header.context.entries)
-            writeLong(timeMillis)
+            writeLong(pending.timeMillis)
             contents(epochs, digest, body)
         }
-        return RemoteDelta(id, header, timeMillis, epochs, digest, body)
+        return RemoteDelta(id, header, pending.timeMillis, epochs, digest, body)
     }
 
     /** 猶予期間と全端末の受領を呼び出し側で再確認し、対象自身と所有する区画だけを削除します。 */
@@ -167,12 +178,48 @@ internal class V2Transfer(
         if (!keepParts && (proof == null || latest.coverage(target, proof) == null)) {
             throw IOException("回収対象を含む独立した辞書を確認できません")
         }
+        val done = if (keepParts || target.body.parts.isEmpty()) null else {
+            val file = latest.files.single { it.id == target.id }
+            proofs.journal.removing(target, metadata(file).length)
+        }
         writer.delete(target.id)
         if (!keepParts) {
             for (part in target.body.parts) {
                 writer.delete(part.file.id)
                 for (copy in part.copies) writer.delete(copy.id)
             }
+        }
+        done?.invoke()
+    }
+
+    /** 公開に進まなかった自端末の区画と、目録の削除が確定した回収の続きだけを処理します。 */
+    fun resumeCleanup(index: V2Index, beforeDelete: (V2Index) -> Unit = {}) {
+        val dataset = index.datasetId ?: return
+        for (pending in proofs.journal.pending(dataset, index).take(4)) {
+            val target = pending.target
+            val proof = if (target == null) null else {
+                // 一覧から消えただけでは、目録の削除が成功したとは限りません。
+                if (reader.read(target.id, pending.metadataLength) != null) continue
+                index.coverage(target)?.also { download(it) } ?: continue
+            }
+            val latest = reader.discover(dataset, false, proofs, fresh = true)
+            beforeDelete(latest)
+            if (pending.owner in latest.referencedOwners || target != null && latest.coverage(target, proof) == null) continue
+            val files = latest.files.associateBy { it.id }
+            for (file in pending.files) {
+                val (group, owner, part) = part(file)
+                if (group != dataset.toByteArray().sha256() || owner != pending.owner) throw DriveDataException()
+                val actual = files[file.id]
+                if (actual == null) {
+                    if (reader.read(file.id, part.length) != null) throw IOException("区画の一覧を再確認します")
+                    continue
+                }
+                if (actual.name != file.name) throw DriveDataException()
+                reader.verified(file.id, part.length, part.digest)
+                writer.delete(file.id)
+                pending.removed(file)
+            }
+            pending.done()
         }
     }
 

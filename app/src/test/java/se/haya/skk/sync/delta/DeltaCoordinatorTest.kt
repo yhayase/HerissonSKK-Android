@@ -409,6 +409,81 @@ class DeltaCoordinatorTest {
         assertEquals(0L, c.store.state()!!.membership.cuts["B"])
         assertTrue(c.words().isEmpty())
         assertTrue(c.coordinator.members(group).single { it.actor == "B" }.removed)
+
+        // 除外後の差分を残したまま、参加中の端末の差分だけで統合の条件を判定します。
+        drive.hidden.remove(cut.id)
+        val rejected = transfer.scan().deltas.single()
+        assertEquals(Dot("B", 1), rejected.header.dot)
+        c.wave()
+        val previous = transfer.scan().roots
+        wall += 7 * day
+        repeat(31) { c.learn(); c.wave() }
+        assertEquals(previous, transfer.scan().roots)
+        c.learn()
+        c.wave()
+        val compacted = transfer.scan()
+        val clean = (compacted.roots - previous.toSet()).single()
+        assertEquals(c.store.committedState(), clean.state)
+        assertEquals(0L, clean.state.applied["B"])
+        assertEquals(32L, clean.state.applied["C"])
+        assertEquals(32, compacted.deltas.count { it.header.dot.actor == "C" })
+        elapsed += day
+        c.wave()
+        assertEquals(33, transfer.scan().deltas.size)
+        a.wave()
+        assertTrue(a.words().isEmpty())
+        assertEquals(32, a.count())
+        c.wave()
+        elapsed += day - 1
+        c.restart()
+        c.wave()
+        assertEquals(33, transfer.scan().deltas.size)
+        elapsed++
+        repeat(10) { c.wave() }
+        val retained = transfer.scan()
+        assertEquals(listOf(rejected), retained.deltas)
+        transfer.download(rejected)
+        assertEquals(setOf(cut.rootId, clean.id), retained.roots.map { it.id }.toSet())
+        val d = Device("D")
+        d.join()
+        assertTrue(d.words().isEmpty())
+        assertEquals(32, d.count())
+    }
+
+    @Test fun `除外後の変更に参加中の端末が依存していれば統合と回収を止める`() {
+        val a = Device("A")
+        val b = Device("B")
+        val c = Device("C")
+        a.join()
+        b.join()
+        c.join()
+        a.coordinator.remove(group, "B")
+        val cut = transfer.scan().cuts.single()
+        drive.hidden.add(cut.id)
+        b.register("除外後")
+        b.wave()
+        c.wave()
+        assertEquals(listOf("除外後"), c.words())
+        c.learn()
+        c.wave()
+        drive.hidden.clear()
+        val before = transfer.scan()
+        val dependent = before.deltas.single { it.header.dot.actor == "C" }
+        assertEquals(1L, dependent.header.context["B"])
+        // 差分と受領通知の片方しか見えなくても、依存関係を無視しません。
+        drive.hidden.add(dependent.id)
+        a.wave()
+        assertEquals(before.roots, transfer.scan().roots)
+        drive.hidden.clear()
+        drive.hidden.addAll(before.acks.filter { it.ack.actor == "C" }.map { it.id })
+        a.wave()
+        wall += 7 * day
+        elapsed += day
+        a.wave()
+        assertEquals(before.roots, transfer.scan().roots)
+        assertEquals(before.deltas, transfer.scan().deltas)
+        assertTrue(a.words().isEmpty())
+        assertEquals(0, a.count())
     }
 
     @Test fun `変更のない端末は7日ごとに一度だけ連絡し最新の通知を残す`() {

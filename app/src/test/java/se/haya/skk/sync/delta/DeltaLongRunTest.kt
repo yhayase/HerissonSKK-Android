@@ -11,6 +11,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import se.haya.skk.dictionary.*
 import se.haya.skk.sync.SyncConflictException
+import se.haya.skk.sync.shared.V2Writer
+import se.haya.skk.sync.shared.validateV2Files
 import se.haya.skk.sync.transfer.V2Transfer
 
 @RunWith(RobolectricTestRunner::class)
@@ -70,6 +72,14 @@ class DeltaLongRunTest {
                     assertTrue(stale.deltas.size >= 39)
                     a.coordinator.remove(group, "B")
                     b.learn()
+                    val cut = transfer.scan().cuts.single()
+                    val delayed = V2Transfer(object : V2Writer by drive {
+                        override fun listNames() = drive.listNames().filterNot { it.id == cut.id }
+                        override fun listV2Files() = validateV2Files(listNames())
+                    })
+                    DeltaCoordinator(context, b.store, delayed, { 0L }, { emptyMap() }, { _, _ -> }, {}, clock)
+                        .sync(group, "B")
+                    assertTrue(transfer.scan().deltas.any { it.header.dot.actor == "B" && it.header.dot.sequence > cut.sequence })
                     assertThrows(SyncConflictException::class.java) { b.sync() }
                 }
                 6_000 -> {
@@ -105,6 +115,7 @@ class DeltaLongRunTest {
         assertTrue(index.roots.any { it.id == index.cuts.single().rootId })
         assertTrue(index.roots.size <= 4)
         assertTrue(index.deltas.size <= 5)
+        assertTrue(index.deltas.any { it.header.dot.actor == "B" && it.header.dot.sequence > index.cuts.single().sequence })
         assertTrue(index.acks.size <= 3)
         for (device in devices) assertEquals(0L, device.db.readStats.fullSnapshotReads)
         println("v2 同期 ${10_000 / interval} 回 最大ファイル数=${drive.peakFiles} 作成=${drive.created} 送信=${drive.sent} 受信=${drive.received}")
