@@ -65,6 +65,30 @@ class GoogleSharedObjectTransportTest {
         assertThrows(DriveDataException::class.java) { transport.create(id, "name", byteArrayOf(1)) }
     }
 
+    @Test fun v2UsesServerAssignedIdsAndOnlyDeletesByValidatedId() {
+        val post = reply(200, """{"id":"new"}""")
+        val name = "herisson-shared-v2-root-a"
+        assertEquals("new", transport.create(name, byteArrayOf(1)))
+        assertEquals("POST", post.requestMethod)
+        assertFalse(post.sent.toString("UTF-8").contains(""""id":"""))
+        assertTrue(post.sent.toString("UTF-8").contains(""""name":"$name""""))
+        assertFalse(urls.single().contains("generateIds"))
+        reply(503)
+        assertThrows(IOException::class.java) { transport.create(name, byteArrayOf(1)) }
+        reply(200, """{"id":"../path"}""")
+        assertThrows(DriveDataException::class.java) { transport.create(name, byteArrayOf(1)) }
+        assertThrows(IllegalArgumentException::class.java) { transport.create("other", byteArrayOf(1)) }
+        assertThrows(IllegalArgumentException::class.java) { transport.delete("../old") }
+        val deletion = reply(204)
+        transport.delete("new")
+        assertEquals("DELETE", deletion.requestMethod)
+        assertTrue(urls.last().endsWith("/files/new"))
+        reply(404)
+        transport.delete("new")
+        reply(500)
+        assertThrows(IOException::class.java) { transport.delete("new") }
+    }
+
     @Test fun paginationAndIncompleteDiscovery() {
         reply(200, """{"files":[],"nextPageToken":"a+b"}""")
         reply(200, """{"files":[{"name":"name","id":"one"},{"name":"name","id":"two"}]}""")
@@ -84,6 +108,16 @@ class GoogleSharedObjectTransportTest {
         reply(200, """{"files":[],"nextPageToken":"more"}""")
         reply(200, """{"files":[{"name":"herisson-sync-v1-old","id":"old"}]}""")
         assertThrows(DriveDataException::class.java) { transport.requireNoLegacyFiles() }
+    }
+
+    @Test fun listingReportsDriveVersionAndCreationTimeWithoutGuessingMissingValues() {
+        reply(200, """{"files":[
+            {"id":"a","name":"x","version":"12345","createdTime":"2026-01-01T09:00:00.987+09:00"},
+            {"id":"b","name":"y","version":"-1","createdTime":"unknown"},
+            {"id":"c","name":"z"}]}""")
+        assertEquals(listOf(V2File("a", "x", 12345L, 1767225600987L), V2File("b", "y"), V2File("c", "z")),
+            transport.listNames().toList())
+        assertTrue(urls.single().contains("files(id,name,version,createdTime)"))
     }
 
     @Test fun previewOnlyExposesGuardedReads() {
@@ -118,7 +152,9 @@ class GoogleSharedObjectTransportTest {
             reply(200, """{"files":[{"name":"$name","id":"old"}]}""")
             assertThrows(DriveDataException::class.java) { transport.listV2Files() }
         }
-        for (files in listOf(root, manifest, "$root,$manifest,$root")) {
+        reply(200, """{"files":[$root]}""")
+        assertEquals("one", transport.listV2Files().single().id)
+        for (files in listOf(manifest, "$root,$manifest,$root")) {
             reply(200, """{"files":[$files]}""")
             assertThrows(DriveDataException::class.java) { transport.listV2Files() }
         }

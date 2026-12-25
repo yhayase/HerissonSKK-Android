@@ -13,14 +13,16 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URLEncoder
+import java.time.Instant
+import java.time.format.DateTimeParseException
 import java.util.UUID
 
-/** 共有形式の成立性試験用です。アプリからの公開はまだ有効にしません。 */
+/** 新形式は Drive で採番します。事前採番を使う旧試験の経路と区別します。 */
 internal class GoogleSharedObjectTransport(
     private val token: String,
     private val checkAccount: () -> Unit,
     private val request: (String, (HttpURLConnection, () -> Unit) -> ByteArray) -> ByteArray,
-) : SharedObjectTransport {
+) : SharedObjectTransport, V2Writer {
     constructor(token: String, network: SyncNetwork, checkAccount: () -> Unit) :
         this(token, checkAccount, network::request)
 
@@ -38,19 +40,19 @@ internal class GoogleSharedObjectTransport(
     override fun list(name: String) = search(name, prefix = false).map { it.id }
 
     // 名前で絞り込むと旧形式や未知のファイルを見落とすため、全ページを検証してから返します。
-    fun listV2Files(): List<V2File> = validateV2Files(listNames())
+    override fun listV2Files(): List<V2File> = validateV2Files(listNames())
 
-    fun listNames(): Sequence<V2File> = search(null, prefix = false)
+    override fun listNames(): Sequence<V2File> = search(null, prefix = false)
 
     private fun search(name: String?, prefix: Boolean) = sequence {
         val operator = if (prefix) "contains" else "="
         val escaped = name?.replace("\\", "\\\\")?.replace("'", "\\'")
         val query = encode(if (name == null) "trashed = false" else "trashed = false and name $operator '$escaped'")
-        val url = "$FILES?spaces=appDataFolder&q=$query&fields=nextPageToken,incompleteSearch,files(id,name)"
+        val url = "$FILES?spaces=appDataFolder&q=$query&fields=nextPageToken,incompleteSearch,files(id,name,version,createdTime)"
         var page = ""
         val seen = mutableSetOf<String>()
         do {
-            if (!seen.add(page) || seen.size > 1000) throw DriveDataException()
+            if (!seen.add(page)) throw DriveDataException()
             val result = json { JSONObject(get(url + page).decodeToString()) }
             if (result.has("incompleteSearch") && result.opt("incompleteSearch") != false) throw DriveDataException()
             val files = json { result.getJSONArray("files") }
@@ -59,7 +61,18 @@ internal class GoogleSharedObjectTransport(
                 val actual = item.opt("name") as? String ?: throw DriveDataException()
                 val matches = name == null || if (prefix) actual.startsWith(name) else actual == name
                 if (!matches) throw DriveDataException()
-                yield(V2File(id(item.opt("id")), actual))
+                // バージョンや作成時刻が不明なら、検証結果の再利用や端末の除外推奨に使いません。
+                val version = (item.opt("version") as? String)?.toLongOrNull()?.takeIf { it > 0 }
+                val time = (item.opt("createdTime") as? String)?.let { created ->
+                    try {
+                        Instant.parse(created).toEpochMilli().takeIf { it >= 0 }
+                    } catch (_: DateTimeParseException) {
+                        null
+                    } catch (_: ArithmeticException) {
+                        null
+                    }
+                }
+                yield(V2File(id(item.opt("id")), actual, version, time))
             }
             page = if (result.has("nextPageToken")) {
                 val next = result.opt("nextPageToken") as? String ?: throw DriveDataException()
@@ -82,13 +95,57 @@ internal class GoogleSharedObjectTransport(
     }
 
     override fun create(id: String, name: String, ciphertext: ByteArray): Creation {
-        val metadata = JSONObject().put("id", checkedId(id)).put("name", name)
-            .put("parents", JSONArray().put("appDataFolder"))
+        var outcome = Creation.UNKNOWN
+        upload(JSONObject().put("id", checkedId(id)), name, ciphertext) { connection, status, check ->
+            outcome = when (status) {
+                409 -> Creation.CONFLICT
+                408, 429, in 500..599 -> Creation.UNKNOWN
+                else -> {
+                    if (createdId(connection, status, check) != id) throw DriveDataException()
+                    Creation.CREATED
+                }
+            }
+        }
+        return outcome
+    }
+
+    override fun create(name: String, bytes: ByteArray): String {
+        require(V2_NAME.matches(name))
+        var created: String? = null
+        upload(JSONObject(), name, bytes) { connection, status, check ->
+            created = createdId(connection, status, check)
+        }
+        return created ?: throw DriveDataException()
+    }
+
+    override fun delete(id: String) {
+        exchange("$FILES/${checkedId(id)}", before = { connection, _ ->
+            connection.requestMethod = "DELETE"
+        }) { _, status, _ ->
+            when (status) {
+                204, 404 -> byteArrayOf()
+                408, 429, in 500..599 -> throw IOException()
+                else -> throw DriveDataException()
+            }
+        }
+    }
+
+    private fun createdId(connection: HttpURLConnection, status: Int, check: () -> Unit): String {
+        val bytes = response(connection, status, check, 16384)
+        return id(json { JSONObject(bytes.decodeToString()).opt("id") })
+    }
+
+    private fun upload(
+        metadata: JSONObject,
+        name: String,
+        bytes: ByteArray,
+        after: (HttpURLConnection, Int, () -> Unit) -> Unit,
+    ) {
+        metadata.put("name", name).put("parents", JSONArray().put("appDataFolder"))
         val boundary = UUID.randomUUID().toString()
         val header = "--$boundary\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n$metadata\r\n" +
             "--$boundary\r\nContent-Type: application/octet-stream\r\n\r\n"
-        val parts = listOf(header.toByteArray(), ciphertext, "\r\n--$boundary--\r\n".toByteArray())
-        var outcome = Creation.UNKNOWN
+        val parts = listOf(header.toByteArray(), bytes, "\r\n--$boundary--\r\n".toByteArray())
         exchange("$UPLOAD?uploadType=multipart&fields=id", before = { connection, check ->
             connection.doOutput = true
             connection.requestMethod = "POST"
@@ -102,18 +159,9 @@ internal class GoogleSharedObjectTransport(
                 }
             }
         }) { connection, status, check ->
-            outcome = when (status) {
-                409 -> Creation.CONFLICT
-                408, 429, in 500..599 -> Creation.UNKNOWN
-                else -> {
-                    val bytes = response(connection, status, check, 16384)
-                    if (json { JSONObject(bytes.decodeToString()).opt("id") } != id) throw DriveDataException()
-                    Creation.CREATED
-                }
-            }
+            after(connection, status, check)
             byteArrayOf()
         }
-        return outcome
     }
 
     private fun get(url: String) = exchange(url) { connection, status, check ->
