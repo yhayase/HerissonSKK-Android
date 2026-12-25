@@ -9,6 +9,8 @@ import se.haya.skk.core.dictionary.BackupRecord.Candidate
 import se.haya.skk.core.dictionary.BackupRecord.Usage
 import se.haya.skk.core.dictionary.SkkDictionaryCodec
 import se.haya.skk.core.dictionary.SkkDictionarySection
+import se.haya.skk.core.sync.rows.RowCodec
+import se.haya.skk.core.sync.rows.SyncRow
 
 /** 競合解決後の値です。削除の世代も、整理が確定するまで通常の値と同様に引き継ぎます。 */
 sealed interface CheckpointRow {
@@ -16,6 +18,8 @@ sealed interface CheckpointRow {
     data class Use(val value: Usage, val deleted: Boolean = false) : CheckpointRow
     data class History(val value: PredictionHistoryEntry, val deleted: Boolean = false) : CheckpointRow
     data class Setting(val key: String, val value: String?) : CheckpointRow
+    data class Reset(val wordKey: String, val generation: Long, val deleted: Boolean) : CheckpointRow
+    data class Versioned(val row: SyncRow) : CheckpointRow
 }
 
 // 完全バックアップの最大行と、区画をまたぐ長いレコードを扱います。
@@ -32,7 +36,7 @@ internal class EncodedRow(val key: String, val data: ByteArray) {
     }
 
     // SyncMerge の候補・使用履歴・予測の同一性と同じ項目を先頭に並べます。
-    fun decode(): CheckpointRow = DataInputStream(data.inputStream()).run {
+    fun decode(allowVersioned: Boolean = true): CheckpointRow = DataInputStream(data.inputStream()).run {
         fun checkKey() {
             require(key == digest(data.copyOf(data.size - available())))
         }
@@ -75,6 +79,19 @@ internal class EncodedRow(val key: String, val data: ByteArray) {
                 val name = string()
                 checkKey()
                 CheckpointRow.Setting(name, optional())
+            }
+            5 -> {
+                require(allowVersioned)
+                val innerKey = ByteArray(32).also { readFully(it) }.toHexString()
+                checkKey()
+                val row = RowCodec.decode(ByteArray(available()).also { readFully(it) })
+                require(row.key == innerKey)
+                CheckpointRow.Versioned(row)
+            }
+            6 -> {
+                val wordKey = ByteArray(32).also { readFully(it) }.toHexString()
+                checkKey()
+                CheckpointRow.Reset(wordKey, readLong(), flag())
             }
             else -> throw IllegalArgumentException("未知の同期レコードです")
         }
@@ -130,6 +147,19 @@ internal fun CheckpointRow.encode(): EncodedRow {
                 writeBoolean(katakana)
                 writeBoolean(deleted)
             }
+            is CheckpointRow.Versioned -> {
+                writeByte(5)
+                write(row.key.hexToByteArray())
+                key = digest(buffer.toByteArray())
+                write(RowCodec.encode(row))
+            }
+            is CheckpointRow.Reset -> {
+                writeByte(6)
+                write(wordKey.hexToByteArray())
+                key = digest(buffer.toByteArray())
+                writeLong(generation)
+                writeBoolean(deleted)
+            }
             is CheckpointRow.Setting -> {
                 writeByte(4)
                 string(this@encode.key)
@@ -156,6 +186,11 @@ private fun CheckpointRow.validate() = when (this) {
     }
     is CheckpointRow.History -> require(value.isValid())
     is CheckpointRow.Setting -> require(key.isNotEmpty())
+    is CheckpointRow.Versioned -> Unit
+    is CheckpointRow.Reset -> {
+        require(wordKey.length == 64 && wordKey.all { it in '0'..'9' || it in 'a'..'f' })
+        require(generation >= 0 && (deleted || generation > 0))
+    }
 }
 
 private fun DataOutputStream.string(value: String) {
