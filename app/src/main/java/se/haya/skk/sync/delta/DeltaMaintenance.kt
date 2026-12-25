@@ -49,8 +49,6 @@ internal class DeltaMaintenance(
         verified.add(root.identity())
     }
 
-    private fun checked(root: RemoteRoot) = root.identity() in verified
-
     private fun position(state: ReplicaState) =
         state.applied.entries.toSortedMap().entries.joinToString(",") { "${it.key}:${it.value}" }
 
@@ -110,24 +108,18 @@ internal class DeltaMaintenance(
     fun collect(
         index: V2Index, state: ReplicaState, transfer: V2Transfer, checkCommitted: (V2Index) -> Unit,
     ) {
-        val ids = index.roots.mapTo(mutableSetOf()) { it.identity() }
-        verified.retainAll(ids)
-        // 新規参加時は最新の辞書と不足差分だけを取得します。古い辞書の全件照合は回収の時に行います。
-        val pending = ids - verified
-        val later = prefs.getStringSet("pending", null).orEmpty()
-        val elapsed = clock.elapsed()
-        val boot = clock.boot(context)
-        val same = later == pending && boot >= 0 && boot == prefs.getInt("pendingBoot", -1)
-        if (pending.isNotEmpty() && same && elapsed - prefs.getLong("pendingStart", elapsed) >= DAY) {
-            for (root in index.roots.filterNot(::checked)) {
+        val roots = index.roots.associateBy { it.identity() }
+        verified.retainAll(roots.keys)
+        // 参加時は最新の辞書と不足差分だけを取得し、次の同期から古い辞書を毎回一つ検証します。
+        // 検証済みの目録は再起動後も引き継ぎ、削除の猶予とは別に管理します。
+        if (prefs.contains("verified")) {
+            roots.entries.firstOrNull { it.key !in verified }?.let { (id, root) ->
                 transfer.download(root)
-                remember(root)
+                verified.add(id)
             }
         }
-        val save = prefs.edit().putStringSet("verified", verified.toSet()).putStringSet("pending", ids - verified)
-        if (!same) save.putLong("pendingStart", elapsed).putInt("pendingBoot", boot)
-        save.save()
-        if (ids != verified) return
+        prefs.edit().putStringSet("verified", verified.toSet()).save()
+        if (roots.keys != verified) return
         val plan = CheckpointPlan(state.membership, index.roots.map { VerifiedCheckpoint(it.id, it.state, it.digest) },
             index.acks.map { it.ack })
         if (plan.blocked || state.membership.cuts.any { (actor, n) ->
