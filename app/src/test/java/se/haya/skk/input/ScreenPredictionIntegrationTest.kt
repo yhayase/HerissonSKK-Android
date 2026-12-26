@@ -124,11 +124,13 @@ class ScreenPredictionIntegrationTest {
         val searched = arrayListOf<String>()
         val completed = arrayListOf<String>()
         var predictionFailure: PredictionSearchFailure? = null
+        var publication = Any()
         val historyReads = arrayListOf<Triple<String, String?, Boolean>>()
         private val background = Queue()
         private val callbacks = Queue()
         private val terms = mapOf("かれ" to "試験候補", "れぷら" to "試験正規", "かき" to "試験別候補") + extraTerms
         private val dictionary = object : BasicSkkDictionary {
+            override val predictionPublication: Any get() = publication
             override fun lookup(query: DictionaryQuery) = if (builtIn) BuiltinDictionary.dictionary.lookup(query)
                 else listOfNotNull(terms[query.readingKey]?.let(::DictionaryCandidate))
             override fun complete(query: CompletionQuery): List<String> {
@@ -808,6 +810,26 @@ class ScreenPredictionIntegrationTest {
         assertEquals("試験別候補", f.text)
         assertEquals("かき", f.learned.single().query.readingKey)
         assertEquals("かき", f.history.single().first.reading)
+    }
+
+    @Test fun `辞書変更の通知前でも表示済みの予測を確定しない`() {
+        val f = Fixture()
+        f.touch("か", boundary = true)
+        f.drain()
+        val old = f.tap("試験候補")
+        val text = f.text
+        f.publication = Any()
+
+        assertNull(f.session.view.prediction)
+        assertTrue(f.session.handleTouch(old))
+        assertEquals(text, f.text)
+        assertTrue(f.learned.isEmpty())
+        assertTrue(f.history.isEmpty())
+
+        f.drain()
+        assertEquals(listOf("か", "か"), f.searched)
+        assertTrue(f.session.handleTouch(f.tap("試験候補")))
+        assertEquals("試験候補", f.text)
     }
 
     @Test fun `手動開始とシフト固定の読みから選んだ辞書候補は個人辞書へ一度ずつ学習する`() {

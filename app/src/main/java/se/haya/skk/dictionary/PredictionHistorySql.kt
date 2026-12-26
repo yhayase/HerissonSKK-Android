@@ -44,18 +44,25 @@ internal fun SQLiteDatabase.insertHistory(entry: PredictionHistoryEntry) {
     ))
 }
 
-internal fun Cursor.historyEntry() = PredictionHistoryEntry(
-    getString(0), getString(1), getString(2).ifEmpty { null }, getInt(3), getLong(4), getInt(5) != 0,
-    getString(6).ifEmpty { null }, getInt(7) != 0,
+internal fun Cursor.historyEntry(offset: Int = 0) = PredictionHistoryEntry(
+    getString(offset), getString(offset + 1), getString(offset + 2).ifEmpty { null }, getInt(offset + 3),
+    getLong(offset + 4), getInt(offset + 5) != 0, getString(offset + 6).ifEmpty { null }, getInt(offset + 7) != 0,
 )
 
-private fun SQLiteDatabase.nextHistorySequence(): Long {
+internal class HistoryDeltaCapture(val excludeSuppressed: String) {
+    val removed = mutableListOf<PredictionHistoryEntry>()
+    var upserts = emptyList<PredictionHistoryEntry>()
+    var invalidate = false
+}
+
+private fun SQLiteDatabase.nextHistorySequence(capture: HistoryDeltaCapture?): Long {
     val latest = rawQuery("SELECT COALESCE(MAX(sequence),0) FROM prediction_history", null).use {
         check(it.moveToFirst())
         it.getLong(0)
     }
     if (latest < Long.MAX_VALUE) return latest + 1
 
+    capture?.invalidate = true
     // 正の値を昇順に詰めるため、未更新の値とは衝突しません。同じ確定の集計を同順位に保ちます。
     val sequences = rawQuery("SELECT DISTINCT sequence FROM prediction_history ORDER BY sequence", null).use {
         buildList { while (it.moveToNext()) add(it.getLong(0)) }
@@ -69,11 +76,12 @@ private fun SQLiteDatabase.nextHistorySequence(): Long {
 
 internal fun SQLiteDatabase.recordHistory(
     reading: String, surface: String, previousWord: String?, katakana: Boolean, suffix: String?, opening: Boolean,
-    syncEnabled: Boolean,
+    syncEnabled: Boolean, capture: HistoryDeltaCapture? = null,
 ): SyncDeadline? {
     val revision = advanceSyncRevision()
     val batch = if (syncEnabled) SyncBatch(this, revision, LEARNING_DELAY) else null
-    val next = nextHistorySequence()
+    val next = nextHistorySequence(capture)
+    val delta = capture?.takeUnless { it.invalidate }
     val joined by lazy(LazyThreadSafetyMode.NONE) {
         scalar("SELECT EXISTS(SELECT 1 FROM delta_state WHERE bucket='live')") != 0L
     }
@@ -120,12 +128,16 @@ internal fun SQLiteDatabase.recordHistory(
     val excess = scalar("SELECT COUNT(*) FROM prediction_history") - PredictionHistoryEntry.MAX_ENTRIES
     if (excess > 0) {
         // 上限を超えた件数だけ、保持順位の低い側から取得します。
-        val victims = rawQuery("""SELECT rowid,delta_key FROM prediction_history
+        val capturedColumns = if (delta == null) "" else
+            ", $HISTORY_ENTRY_COLUMNS, (h.inserted_revision<>? AND ${delta.excludeSuppressed})"
+        val args = if (delta == null) arrayOf(excess.toString()) else arrayOf(revision.toString(), excess.toString())
+        val victims = rawQuery("""SELECT h.rowid,h.delta_key$capturedColumns FROM prediction_history h
             ORDER BY sequence ASC, (previous_word='' AND suffix='' AND opening=0) ASC, delta_key ASC, rowid ASC
-            LIMIT ?""", arrayOf(excess.toString())).use { cursor ->
+            LIMIT ?""", args).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
                     val key = if (cursor.isNull(1)) null else cursor.getString(1)
+                    if (delta != null && cursor.getInt(10) != 0) delta.removed.add(cursor.historyEntry(offset = 2))
                     add(cursor.getString(0) to key)
                 }
             }
@@ -142,6 +154,15 @@ internal fun SQLiteDatabase.recordHistory(
                 }
             }
             delete("prediction_history", "rowid=?", arrayOf(rowid))
+        }
+    }
+    if (delta != null) {
+        // この確定で更新し、押し出し後も残る可視行だけを取得します。
+        delta.upserts = rawQuery("""
+            SELECT $HISTORY_ENTRY_COLUMNS FROM prediction_history h
+            WHERE h.reading=? AND h.surface=? AND h.sequence=? AND ${delta.excludeSuppressed}
+        """.trimIndent(), arrayOf(reading, surface, next.toString())).use { cursor ->
+            buildList { while (cursor.moveToNext()) add(cursor.historyEntry()) }
         }
     }
     return batch?.reservation()

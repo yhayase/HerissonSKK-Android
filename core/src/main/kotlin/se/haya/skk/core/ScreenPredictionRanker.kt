@@ -5,40 +5,33 @@ import java.io.InputStream
 import java.text.Normalizer
 import java.util.zip.GZIPInputStream
 import kotlin.math.ln1p
-import se.haya.skk.core.date.DateExpression
-import se.haya.skk.core.dictionary.SkkDictionarySection
 
 /** 端末内の語彙・遷移と辞書候補を、予測ラボの suffix 順位で評価します。 */
 class ScreenPredictionRanker private constructor(
     private val words: List<Word>,
-    private val ids: Map<Term, Int>,
+    private val ids: Map<HistoryTerm, Int>,
     private val transitions: Map<String, IntArray>,
 ) {
-    private data class Term(val reading: String, val surface: String)
-    private data class Word(val term: Term, val frequency: Int, val openings: Int)
-    private class UserCounts {
-        val entries = HashMap<Term, PredictionHistoryEntry>()
-        var total = 0L
+    private data class Word(val term: HistoryTerm, val frequency: Int, val openings: Int)
+    private class UserCounts : HistoryCounts {
+        val entries = HashMap<HistoryTerm, PredictionHistoryEntry>()
+        override var total = 0L
             private set
 
-        fun add(term: Term, entry: PredictionHistoryEntry) {
+        fun add(term: HistoryTerm, entry: PredictionHistoryEntry) {
             val previous = entries[term]
             if (previous != null && previous.lastUsedSequence >= entry.lastUsedSequence) return
             entries[term] = entry
             total += entry.count.toLong() - (previous?.count ?: 0)
         }
 
-        // 収録件数を事前分布とし、同じ条件の個人履歴がない場合は元の件数を使います。
-        fun score(term: Term, baseCount: Int, baseTotal: Long): Double {
-            val count = entries[term]?.count ?: 0
-            return ln1p((baseTotal.coerceAtLeast(1).toDouble() * count + baseCount) / (total + 1.0))
-        }
+        override fun get(term: HistoryTerm) = entries[term]
     }
 
-    private class ContextSignal(val length: Int, val base: Map<Int, Int>, val user: UserCounts?) {
+    private class ContextSignal(val length: Int, val base: Map<Int, Int>, val user: HistoryCounts?) {
         private val total = base.values.sumOf(Int::toLong)
 
-        fun score(term: Term, id: Int?): Double {
+        fun score(term: HistoryTerm, id: Int?): Double {
             val count = base[id] ?: 0
             return user?.score(term, count, total) ?: logCount(count)
         }
@@ -60,6 +53,20 @@ class ScreenPredictionRanker private constructor(
         query: ScreenPredictionQuery,
         skk: Map<String, List<PredictionCandidate>> = emptyMap(),
         history: List<PredictionHistoryEntry> = emptyList(),
+    ): ScreenPredictionResult = rank(query, skk, history, null)
+
+    /** 集計済みの履歴と読み索引を使い、辞書候補とともに順位付けします。 */
+    fun rankIndexed(
+        query: ScreenPredictionQuery,
+        skk: Map<String, List<PredictionCandidate>>,
+        index: HistoryIndex.View,
+    ): ScreenPredictionResult = rank(query, skk, emptyList(), index.takeIf { query.options.enabled })
+
+    private fun rank(
+        query: ScreenPredictionQuery,
+        skk: Map<String, List<PredictionCandidate>>,
+        history: List<PredictionHistoryEntry>,
+        index: HistoryIndex.View?,
     ): ScreenPredictionResult {
         PredictionCancellation.check()
         val views = query.views()
@@ -79,34 +86,51 @@ class ScreenPredictionRanker private constructor(
         }
         val contextKeys = keysForView.values.flatten().toSet()
         val scoreOpening = query.options.context && views.any { it.keys.isEmpty() }
-        val frequency = UserCounts()
-        val openings = UserCounts()
-        val localCounts = HashMap<String, UserCounts>()
-        val replays = UserCounts()
-        var clock = 0L
-        val personalHistory = if (query.options.enabled) history.take(PredictionHistoryEntry.MAX_ENTRIES) else emptyList()
-        for (entry in personalHistory) {
-            PredictionCancellation.check()
-            if (!entry.isValid() || entry.katakana && !query.options.katakana ||
-                '#' in entry.reading || numericTemplate.containsMatchIn(entry.surface) ||
-                entry.surface.startsWith('(') && DateExpression.parse(entry.surface) != null
-            ) continue
-            val term = Term(entry.reading, entry.surface)
-            if (entry.katakana && query.typed.isNotEmpty()) replays.add(term, entry)
-            val counts = when {
-                entry.previousWord != null -> localCounts.forKey(ANCHOR_PREFIX + entry.previousWord, contextKeys)
-                entry.suffix != null -> localCounts.forKey(SUFFIX_PREFIX + entry.suffix, contextKeys)
-                entry.opening -> openings.takeIf { scoreOpening }
-                else -> frequency
+        val frequency: HistoryCounts
+        val openings: HistoryCounts
+        val contextCounts: (String) -> HistoryCounts?
+        val clock: Long
+        val matching: (String) -> Iterable<PredictionHistoryEntry>
+        if (index != null) {
+            frequency = index.frequency(query.options.katakana)
+            openings = index.opening()
+            contextCounts = index::context
+            clock = index.clock(query.options.katakana, scoreOpening, contextKeys)
+            matching = { prefix -> index.matching(prefix, query.options.katakana && query.typed.isNotEmpty()) }
+        } else {
+            val unigrams = UserCounts()
+            val sentenceOpenings = UserCounts()
+            val localCounts = HashMap<String, UserCounts>()
+            val replays = UserCounts()
+            var latest = 0L
+            val personalHistory = if (query.options.enabled) history.take(PredictionHistoryEntry.MAX_ENTRIES) else emptyList()
+            for (entry in personalHistory) {
+                PredictionCancellation.check()
+                if (!entry.isEligibleForScreenPrediction() || entry.katakana && !query.options.katakana) continue
+                val term = HistoryTerm(entry.reading, entry.surface)
+                if (entry.katakana && query.typed.isNotEmpty()) replays.add(term, entry)
+                val counts = when {
+                    entry.previousWord != null -> localCounts.forKey(ANCHOR_PREFIX + entry.previousWord, contextKeys)
+                    entry.suffix != null -> localCounts.forKey(SUFFIX_PREFIX + entry.suffix, contextKeys)
+                    entry.opening -> sentenceOpenings.takeIf { scoreOpening }
+                    else -> unigrams
+                }
+                counts?.add(term, entry)
+                if (counts != null) latest = maxOf(latest, entry.lastUsedSequence)
             }
-            counts?.add(term, entry)
-            if (counts != null) clock = maxOf(clock, entry.lastUsedSequence)
+            val personal = (unigrams.entries.values.filter(PredictionHistoryEntry::isPersonalCandidate) + replays.entries.values)
+                .sortedWith(PERSONAL_HISTORY_ORDER)
+            frequency = unigrams
+            openings = sentenceOpenings
+            contextCounts = localCounts::get
+            clock = latest
+            matching = { prefix ->
+                personal.asSequence().filter {
+                    PredictionCancellation.check()
+                    it.reading.startsWith(prefix)
+                }.asIterable()
+            }
         }
-        val personal = (frequency.entries.values.filter {
-            !it.katakana && SkkDictionarySection.infer(it.reading) == SkkDictionarySection.OKURI_NASI
-        } + replays.entries.values)
-            .sortedWith(compareByDescending<PredictionHistoryEntry> { it.lastUsedSequence }
-                .thenBy(CODE_POINT_ORDER) { it.reading }.thenBy(CODE_POINT_ORDER) { it.surface })
 
         val signals = contextKeys.associateWith { key ->
             val row = transitions[key]
@@ -114,13 +138,13 @@ class ScreenPredictionRanker private constructor(
                 if (row != null) for (i in row.indices step 2) put(row[i], row[i + 1])
             }
             val length = if (key.startsWith(ANCHOR_PREFIX)) 0 else key.codePointCount(2, key.length)
-            ContextSignal(length, base, localCounts[key])
+            ContextSignal(length, base, contextCounts(key))
         }
         val contextSignals = keysForView.mapValues { (_, keys) -> keys.map(signals::getValue) }
         val pool = LinkedHashMap<String, Score>()
         var readingSkkCount = 0
         fun add(
-            term: Term,
+            term: HistoryTerm,
             view: ScreenPredictionQuery.View,
             source: PredictionCandidate? = null,
             firstInView: Int = 0,
@@ -131,16 +155,16 @@ class ScreenPredictionRanker private constructor(
             val word = id?.let(words::get)
             var anchor = 0.0
             var suffix = 0.0
-            val single = frequency.entries[term]
+            val single = frequency[term]
             var latest = single?.lastUsedSequence ?: -1
             for (signal in contextSignals.getValue(view)) {
                 val score = signal.score(term, id)
                 if (signal.length == 0) anchor = score
                 else suffix = maxOf(suffix, score * signal.length / PredictionHistoryEntry.MAX_SUFFIX_CODE_POINTS)
-                latest = maxOf(latest, signal.user?.entries?.get(term)?.lastUsedSequence ?: -1)
+                latest = maxOf(latest, signal.user?.get(term)?.lastUsedSequence ?: -1)
             }
             val opening = if (scoreOpening && view.keys.isEmpty()) {
-                latest = maxOf(latest, openings.entries[term]?.lastUsedSequence ?: -1)
+                latest = maxOf(latest, openings[term]?.lastUsedSequence ?: -1)
                 openings.score(term, word?.openings ?: 0, openingTotal)
             } else 0.0
             val recent = if (latest < 0) 0.0 else 1 / (1 + ln1p((clock - latest).toDouble()))
@@ -166,13 +190,10 @@ class ScreenPredictionRanker private constructor(
                 val firstInView = pool.size
                 for (source in skk[view.prefix].orEmpty().take(PredictionQuery.MAX_RESULTS)) {
                     if (source.candidate.dateExpression || source.historyTarget.dateExpression) continue
-                    add(Term(source.historyTarget.readingKey, source.committedText), view, source, firstInView)
+                    add(HistoryTerm(source.historyTarget.readingKey, source.committedText), view, source, firstInView)
                 }
             }
-            for (entry in personal) {
-                PredictionCancellation.check()
-                if (entry.reading.startsWith(view.prefix)) add(Term(entry.reading, entry.surface), view)
-            }
+            for (entry in matching(view.prefix)) add(HistoryTerm(entry.reading, entry.surface), view)
             if (query.options.vocabulary) for (id in matchingWords(view.prefix)) add(words[id].term, view)
         }
 
@@ -225,11 +246,8 @@ class ScreenPredictionRanker private constructor(
         private const val MAX_WORDS = 8_000
         private const val MAX_CONTEXTS = MAX_WORDS + 12_000
         private const val MAX_TRANSITIONS = 12
-        private const val ANCHOR_PREFIX = "a:"
-        private const val SUFFIX_PREFIX = "s:"
-        private val numericTemplate = Regex("#[0-9]")
         private val kinds = setOf("kanji", "hira", "kata", "particle", "aux", "conjunction", "punct")
-        private val termOrder = compareBy<Term, String>(CODE_POINT_ORDER) { it.reading }
+        private val termOrder = compareBy<HistoryTerm, String>(CODE_POINT_ORDER) { it.reading }
             .thenBy(CODE_POINT_ORDER) { it.surface }
 
         /** 収録データは呼出側のバックグラウンド処理で一度読み込みます。 */
@@ -243,7 +261,7 @@ class ScreenPredictionRanker private constructor(
         internal fun read(source: InputStream): ScreenPredictionRanker {
             PredictionCancellation.check()
             val words = ArrayList<Word>()
-            val ids = HashMap<Term, Int>()
+            val ids = HashMap<HistoryTerm, Int>()
             val contexts = HashMap<String, IntArray>()
             var key = ""
             val row = IntArray(MAX_TRANSITIONS * 2)
@@ -263,7 +281,7 @@ class ScreenPredictionRanker private constructor(
                     when (fields.first()) {
                         "L" -> {
                             checkAsset(fields.size == 6 && words.size < MAX_WORDS && key.isEmpty())
-                            val term = Term(fields[1], fields[2])
+                            val term = HistoryTerm(fields[1], fields[2])
                             checkAsset(fields[3] in kinds &&
                                 (words.isEmpty() || termOrder.compare(words.last().term, term) < 0))
                             ids[term] = words.size
@@ -276,7 +294,7 @@ class ScreenPredictionRanker private constructor(
                                 key = fields[1]
                             }
                             checkAsset(size < row.size && (key.startsWith("a:") || key.startsWith("s:")))
-                            row[size++] = ids[Term(fields[2], fields[3])]
+                            row[size++] = ids[HistoryTerm(fields[2], fields[3])]
                                 ?: throw IOException("画面予測の遷移先が語彙にありません")
                             row[size++] = count(fields[4])
                         }
