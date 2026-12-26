@@ -117,13 +117,23 @@ internal fun SQLiteDatabase.recordHistory(
         }
     }
     if (opening) increment(single.copy(opening = true))
-    // 次の送信前に新しい語を個別削除しても、既に押し出した履歴の順位は失いません。
-    rawQuery("""SELECT rowid,delta_key FROM prediction_history
-        ORDER BY sequence DESC, (previous_word='' AND suffix='' AND opening=0) DESC, delta_key DESC, rowid DESC
-        LIMIT -1 OFFSET ${PredictionHistoryEntry.MAX_ENTRIES}""", null).use {
-        while (it.moveToNext()) {
-            if (!it.isNull(1) && joined) {
-                val evicted = deltaRow(LIVE, it.getString(1))
+    val excess = scalar("SELECT COUNT(*) FROM prediction_history") - PredictionHistoryEntry.MAX_ENTRIES
+    if (excess > 0) {
+        // 上限を超えた件数だけ、保持順位の低い側から取得します。
+        val victims = rawQuery("""SELECT rowid,delta_key FROM prediction_history
+            ORDER BY sequence ASC, (previous_word='' AND suffix='' AND opening=0) ASC, delta_key ASC, rowid ASC
+            LIMIT ?""", arrayOf(excess.toString())).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) {
+                    val key = if (cursor.isNull(1)) null else cursor.getString(1)
+                    add(cursor.getString(0) to key)
+                }
+            }
+        }
+        // 保持順位の高い側から処理し、送信前の個別削除で押し出した履歴の順位を失わないようにします。
+        for ((rowid, key) in victims.asReversed()) {
+            if (key != null && joined) {
+                val evicted = deltaRow(LIVE, key)
                 if (evicted != null) {
                     val prior = historyCutoff(EVICTION)
                     if (prior == null || !RowMerge.discarded(evicted, prior)) {
@@ -131,7 +141,7 @@ internal fun SQLiteDatabase.recordHistory(
                     }
                 }
             }
-            delete("prediction_history", "rowid=?", arrayOf(it.getString(0)))
+            delete("prediction_history", "rowid=?", arrayOf(rowid))
         }
     }
     return batch?.reservation()
