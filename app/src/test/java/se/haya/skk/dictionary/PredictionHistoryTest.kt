@@ -248,6 +248,46 @@ class PredictionHistoryTest {
         assertTrue(entry.katakana)
     }
 
+    @Test fun `同順位では単語と大きい同期キーと大きい rowid を優先する`() {
+        repository.dictionaryRevision()
+        fun word(surface: String) = PredictionHistoryEntry("どうじ", surface, lastUsedSequence = 1)
+        val tied = listOf(
+            word("直前語の組").copy(previousWord = "前") to "z",
+            word("末尾の組").copy(suffix = "末") to null,
+            word("文頭の集計").copy(opening = true) to "zz",
+            word("単語の大きいキー") to "z",
+            word("単語の小さいキー") to "a",
+            word("単語の古い行") to null,
+            word("単語の新しい行") to null,
+        )
+        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { db ->
+            db.execSQL("""
+                WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n<?)
+                INSERT INTO prediction_history (reading,surface,previous_word,uses,sequence,katakana,suffix,opening)
+                SELECT 'よみ' || n,'語' || n,'',1,n+1,0,'',0 FROM rows
+            """.trimIndent(), arrayOf(PredictionHistoryEntry.MAX_ENTRIES - tied.size))
+            for ((entry, deltaKey) in tied) {
+                db.insertHistory(entry)
+                db.execSQL("UPDATE prediction_history SET delta_key=? WHERE rowid=last_insert_rowid()", arrayOf(deltaKey))
+            }
+            fun remaining() = db.rawQuery("SELECT surface FROM prediction_history WHERE reading='どうじ'", null).use {
+                buildSet { while (it.moveToNext()) add(it.getString(0)) }
+            }
+            val expected = tied.map { it.first.surface }.toMutableSet()
+            fun save(surface: String, previousWord: String?, vararg victims: String) {
+                repository.recordPredictionHistory("ついか", surface, previousWord, false) { true }
+                expected.removeAll(victims.toSet())
+                assertEquals(expected, remaining())
+                assertEquals(PredictionHistoryEntry.MAX_ENTRIES.toLong(), db.scalar("SELECT COUNT(*) FROM prediction_history"))
+            }
+            save("一", null, "末尾の組")
+            save("二", "前", "文頭の集計", "直前語の組")
+            save("三", null, "単語の古い行")
+            save("四", null, "単語の新しい行")
+            save("五", null, "単語の小さいキー")
+        }
+    }
+
     @Test fun `版7からの移行は個人辞書を保持し新しい履歴だけを空で作る`() {
         repository.replacePersonal(SkkDictionaryCodec.parseText("かな /仮名/"))
         repository.close()
