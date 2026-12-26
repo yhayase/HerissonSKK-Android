@@ -317,6 +317,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 dictionaries.savePersonalCandidate(request.readingKey,
                     SkkDictionaryCandidate(request.candidateText, okuriCondition = request.okuriCondition),
                     learningAllowed, writeContext.value,
+                    explicitlyRegistered = true,
                     section = if (request.commonReading && request.okuriCondition == null)
                         se.haya.skk.core.dictionary.SkkDictionarySection.OKURI_NASI else null) { result ->
                     complete(when (result) {

@@ -77,6 +77,7 @@ class SettingsIndexFragment : PreferenceFragmentCompat() {
         row(dictionaries, "辞書の管理") { startActivity(Intent(context, DictionarySettingsActivity::class.java)) }
         row(dictionaries, "学習と補完") { basic("learning") }
         row(dictionaries, "バックアップと復元") { startActivity(Intent(context, CompleteDictionaryBackupActivity::class.java)) }
+        row(dictionaries, "端末間同期") { startActivity(Intent(context, SyncSettingsActivity::class.java)) }
         val other = category("その他")
         row(other, "プライバシーポリシー") { (requireActivity() as SettingsActivity).openPrivacyPolicy() }
         row(other, "ライセンス") { startActivity(Intent(context, LicensesActivity::class.java)) }

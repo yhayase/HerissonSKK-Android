@@ -15,7 +15,7 @@ enum class CompleteBackupFailure { INVALID_FORMAT, UNSUPPORTED_VERSION, LIMIT_EX
 sealed interface CompleteBackupResult<out T> {
     data class Applied<T>(val value: T) : CompleteBackupResult<T>
     data class SavedButNotApplied<T>(val value: T) : CompleteBackupResult<T>
-    data class Failed(val reason: CompleteBackupFailure) : CompleteBackupResult<Nothing>
+    data class Failed(val reason: CompleteBackupFailure, val networkWait: se.haya.skk.sync.NetworkWait? = null) : CompleteBackupResult<Nothing>
 }
 
 /** 検証済みの書き出しファイルです。利用終了時に専用領域のファイルを削除します。 */

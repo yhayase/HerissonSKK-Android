@@ -28,6 +28,7 @@ dependencyResolutionManagement {
                     includeGroupByRegex("androidx[.].*")
                     includeGroup("com.google.testing.platform")
                     includeGroup("com.google.android.material")
+                    includeGroup("com.google.android.gms")
                     includeModule("com.google.android.apps.common.testing.accessibility.framework",
                         "accessibility-test-framework")
                 }

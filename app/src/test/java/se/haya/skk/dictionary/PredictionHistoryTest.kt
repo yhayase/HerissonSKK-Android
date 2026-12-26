@@ -1,6 +1,7 @@
 package se.haya.skk.dictionary
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.Executor
@@ -140,6 +141,26 @@ class PredictionHistoryTest {
         }
     }
 
+    @Test fun `履歴の読み出しはテーブルの列順と同期用の列に依存しない`() {
+        SQLiteDatabase.create(null).use { db ->
+            db.execSQL("""
+                CREATE TABLE prediction_history (
+                    delta_key TEXT, opening INTEGER, suffix TEXT, katakana INTEGER,
+                    sequence INTEGER, uses INTEGER, previous_word TEXT, surface TEXT, reading TEXT
+                )
+            """.trimIndent())
+            val single = PredictionHistoryEntry("かな", "カナ", count = 3, lastUsedSequence = 18, katakana = true)
+            val contextual = single.copy(count = 2, lastUsedSequence = 19, katakana = false, suffix = "前")
+            db.insertHistory(single)
+            db.insertHistory(contextual)
+            db.execSQL("UPDATE prediction_history SET delta_key='同期用'")
+
+            assertEquals(listOf(single), db.readHistory("か", null, false, "1"))
+            assertEquals(listOf(contextual, single), db.readAllHistory("1"))
+            assertEquals(listOf(single), db.readKatakanaHistory("かな", true, "1"))
+        }
+    }
+
     @Test fun `完全バックアップ版7は全種類の履歴を復元し版6は単語と直前語を復元する`() {
         repository.recordPredictionHistory("かな", "カナ", null, true, opening = true) { true }
         repository.recordPredictionHistory("かな", "カナ", "前", true, suffix = "甲😀乙") { true }
@@ -232,6 +253,9 @@ class PredictionHistoryTest {
         repository.close()
         context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use {
             it.execSQL("DROP TABLE prediction_history")
+            it.execSQL("DROP TABLE sync_metadata")
+            it.execSQL("DROP TABLE sync_candidate_changes")
+            it.execSQL("DROP TABLE sync_baseline")
             it.version = 7
         }
         SQLiteDictionaryRepository(context, name).use {
@@ -245,6 +269,9 @@ class PredictionHistoryTest {
         repository.close()
         context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use {
             it.execSQL("DROP TABLE prediction_history")
+            it.execSQL("DROP TABLE sync_metadata")
+            it.execSQL("DROP TABLE sync_candidate_changes")
+            it.execSQL("DROP TABLE sync_baseline")
             it.execSQL("""
                 CREATE TABLE prediction_history (
                     reading TEXT NOT NULL, surface TEXT NOT NULL, previous_word TEXT NOT NULL,

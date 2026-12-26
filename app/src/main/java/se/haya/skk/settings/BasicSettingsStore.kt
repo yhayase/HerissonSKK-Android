@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import java.io.Closeable
 import java.util.concurrent.Executor
+import java.util.concurrent.FutureTask
 import java.util.concurrent.Executors
 import se.haya.skk.dictionary.DictionaryRuntime
 
@@ -44,6 +45,7 @@ internal class BasicSettingsStore(
     private val commitEditor: (SharedPreferences.Editor) -> Boolean = { it.commit() },
     private val predictionStatsDefault: Boolean = BasicSetting.RECORD_PREDICTION_STATS.defaultValue,
     private val setStatsAllowed: (Boolean) -> Unit = {},
+    private val onSaved: () -> Unit = {},
 ) {
     private fun storedValue(key: BasicSetting) = preferences.getBoolean(key.preferenceKey,
         if (key == BasicSetting.RECORD_PREDICTION_STATS) predictionStatsDefault else key.defaultValue)
@@ -94,17 +96,21 @@ internal class BasicSettingsStore(
         worker.execute {
             val hadValue = preferences.contains(key.preferenceKey)
             val previous = storedValue(key)
-            val saved = runCatching { commitEditor(preferences.edit().putBoolean(key.preferenceKey, value)) }
-                .getOrDefault(false)
-            if (!saved) {
-                // commit() が false でも SharedPreferences のメモリー値は変更され得ます。
-                runCatching {
-                    val undo = preferences.edit()
-                    if (hadValue) undo.putBoolean(key.preferenceKey, previous)
-                    else undo.remove(key.preferenceKey)
-                    commitEditor(undo)
+            val saved = SyncSettings.userMutation(SyncSettings.includesBasic(key)) {
+                val result = runCatching { commitEditor(preferences.edit().putBoolean(key.preferenceKey, value)) }
+                    .getOrDefault(false)
+                if (!result) {
+                    // commit() が false でも SharedPreferences のメモリー値は変更され得ます。
+                    runCatching {
+                        val undo = preferences.edit()
+                        if (hadValue) undo.putBoolean(key.preferenceKey, previous)
+                        else undo.remove(key.preferenceKey)
+                        commitEditor(undo)
+                    }
                 }
+                result
             }
+            if (saved && SyncSettings.includesBasic(key)) runCatching(onSaved)
             callback.execute {
                 synchronized(this) {
                     if (version > completedVersions.getValue(key)) {
@@ -161,14 +167,18 @@ internal class BasicSettingsStore(
             }
             val edit = preferences.edit()
             batch.values.forEach { (key, value) -> edit.putBoolean(key.preferenceKey, value) }
-            val saved = runCatching { commitEditor(edit) }.getOrDefault(false)
-            if (!saved) runCatching {
-                val undo = preferences.edit()
-                previous.forEach { (key, old) ->
-                    if (old.first) undo.putBoolean(key.preferenceKey, old.second) else undo.remove(key.preferenceKey)
+            val saved = SyncSettings.userMutation(batch.values.keys.any(SyncSettings::includesBasic)) {
+                val result = runCatching { commitEditor(edit) }.getOrDefault(false)
+                if (!result) runCatching {
+                    val undo = preferences.edit()
+                    previous.forEach { (key, old) ->
+                        if (old.first) undo.putBoolean(key.preferenceKey, old.second) else undo.remove(key.preferenceKey)
+                    }
+                    commitEditor(undo)
                 }
-                commitEditor(undo)
+                result
             }
+            if (saved && batch.values.keys.any(SyncSettings::includesBasic)) runCatching(onSaved)
             callback.execute {
                 synchronized(this) {
                     batch.values.forEach { (key, value) ->
@@ -192,6 +202,45 @@ internal class BasicSettingsStore(
                 complete(saved)
             }
         }
+    }
+
+    internal fun readSynced(keys: List<BasicSetting>): Map<String, String> {
+        val task = FutureTask {
+            keys.associate { "basic.${it.preferenceKey}" to storedValue(it).toString() }
+        }
+        worker.execute(task)
+        return awaitSyncStoreTask(task)
+    }
+
+    internal fun applySynced(original: Map<String, String>, values: Map<BasicSetting, Boolean>) {
+        if (values.isEmpty()) return
+        val task = FutureTask {
+            synchronized(this) {
+                val changes = values.filter { (key, _) ->
+                    states.getValue(key).status != BasicSaveStatus.PENDING &&
+                        storedValue(key).toString() == original["basic.${key.preferenceKey}"]
+                }
+                if (changes.isNotEmpty()) {
+                    val previous = changes.keys.associateWith { preferences.contains(it.preferenceKey) to storedValue(it) }
+                    val edit = preferences.edit()
+                    changes.forEach { (key, value) -> edit.putBoolean(key.preferenceKey, value) }
+                    if (!runCatching { commitEditor(edit) }.getOrDefault(false)) {
+                        val undo = preferences.edit()
+                        previous.forEach { (key, old) ->
+                            if (old.first) undo.putBoolean(key.preferenceKey, old.second) else undo.remove(key.preferenceKey)
+                        }
+                        runCatching { commitEditor(undo) }
+                        error("同期設定を保存できません")
+                    }
+                    changes.forEach { (key, value) ->
+                        states[key] = BasicSettingState(value, value, BasicSaveStatus.SAVED)
+                    }
+                }
+            }
+            callback.execute { notifyObservers() }
+        }
+        worker.execute(task)
+        awaitSyncStoreTask(task)
     }
 
     private data class BatchSave(
@@ -219,6 +268,7 @@ internal object BasicSettingsRuntime {
             { allowed -> DictionaryRuntime.get(application).personalDataPolicy.setAllowed(allowed) },
             predictionStatsDefault = PredictionSettingsStore.legacyRecordingDefault(application),
             setStatsAllowed = { DictionaryRuntime.get(application).predictionStatsPolicy.setAllowed(it) },
+            onSaved = { se.haya.skk.sync.SyncScheduler.changed(application) },
         ).also { instance = it }
     }
 }

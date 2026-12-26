@@ -5,6 +5,8 @@ import android.database.sqlite.SQLiteDatabase
 import java.text.Normalizer
 import se.haya.skk.core.PredictionCancellation
 import se.haya.skk.core.PredictionHistoryEntry
+import se.haya.skk.core.sync.checkpoint.CheckpointRow.History
+import se.haya.skk.core.sync.rows.RowMerge
 
 internal fun SQLiteDatabase.createPredictionHistory() {
     execSQL("""
@@ -33,7 +35,10 @@ internal fun SQLiteDatabase.migratePredictionHistoryFromV8() {
 }
 
 internal fun SQLiteDatabase.insertHistory(entry: PredictionHistoryEntry) {
-    execSQL("INSERT INTO prediction_history VALUES(?,?,?,?,?,?,?,?)", arrayOf<Any>(
+    execSQL("""
+        INSERT INTO prediction_history(reading,surface,previous_word,uses,sequence,katakana,suffix,opening)
+        VALUES(?,?,?,?,?,?,?,?)
+    """.trimIndent(), arrayOf<Any>(
         entry.reading, entry.surface, entry.previousWord.orEmpty(), entry.count, entry.lastUsedSequence,
         if (entry.katakana) 1 else 0, entry.suffix.orEmpty(), if (entry.opening) 1 else 0,
     ))
@@ -64,24 +69,39 @@ private fun SQLiteDatabase.nextHistorySequence(): Long {
 
 internal fun SQLiteDatabase.recordHistory(
     reading: String, surface: String, previousWord: String?, katakana: Boolean, suffix: String?, opening: Boolean,
-) {
+    syncEnabled: Boolean,
+): SyncDeadline? {
+    val revision = advanceSyncRevision()
+    val batch = if (syncEnabled) SyncBatch(this, revision, LEARNING_DELAY) else null
     val next = nextHistorySequence()
+    val joined by lazy(LazyThreadSafetyMode.NONE) {
+        scalar("SELECT EXISTS(SELECT 1 FROM delta_state WHERE bucket='live')") != 0L
+    }
     fun increment(entry: PredictionHistoryEntry) {
         require(entry.isValid())
+        batch?.record("history", reading, surface, entry.previousWord, entry.suffix, entry.opening.toString())
         val openingFlag = if (entry.opening) 1 else 0
         val replayFlag = if (entry.katakana) 1 else 0
         compileStatement("""
-            UPDATE prediction_history SET uses=MIN(uses+1,2147483647), sequence=?, katakana=MAX(katakana,?)
+            UPDATE prediction_history SET uses=MIN(uses+1,2147483647), sequence=?, katakana=MAX(katakana,?),
+                delta_increments=MIN(delta_increments+1,2147483647), delta_katakana=MAX(delta_katakana,?)
             WHERE reading=? AND surface=? AND previous_word=? AND suffix=? AND opening=?
         """.trimIndent()).use {
             it.bindLong(1, next)
             it.bindLong(2, replayFlag.toLong())
-            it.bindString(3, reading)
-            it.bindString(4, surface)
-            it.bindString(5, entry.previousWord.orEmpty())
-            it.bindString(6, entry.suffix.orEmpty())
-            it.bindLong(7, openingFlag.toLong())
-            if (it.executeUpdateDelete() == 0) insertHistory(entry)
+            val katakanaRevision = if (entry.katakana) revision else 0L
+            it.bindLong(3, katakanaRevision)
+            it.bindString(4, reading)
+            it.bindString(5, surface)
+            it.bindString(6, entry.previousWord.orEmpty())
+            it.bindString(7, entry.suffix.orEmpty())
+            it.bindLong(8, openingFlag.toLong())
+            if (it.executeUpdateDelete() == 0) {
+                insertHistory(entry)
+                execSQL("""UPDATE prediction_history SET inserted_revision=?,delta_increments=1,delta_katakana=?,delta_key=?
+                    WHERE rowid=last_insert_rowid()""", arrayOf<Any?>(revision, katakanaRevision,
+                    if (joined) RowMerge.key(History(entry)) else null))
+            }
         }
     }
     val single = PredictionHistoryEntry(reading, surface, lastUsedSequence = next)
@@ -97,16 +117,33 @@ internal fun SQLiteDatabase.recordHistory(
         }
     }
     if (opening) increment(single.copy(opening = true))
-    execSQL("""
-        DELETE FROM prediction_history WHERE rowid IN (
-            SELECT rowid FROM prediction_history
-            ORDER BY sequence DESC, (previous_word='' AND suffix='' AND opening=0) DESC, rowid DESC
-            LIMIT -1 OFFSET ${PredictionHistoryEntry.MAX_ENTRIES}
-        )
-    """.trimIndent())
+    // 次の送信前に新しい語を個別削除しても、既に押し出した履歴の順位は失いません。
+    rawQuery("""SELECT rowid,delta_key FROM prediction_history
+        ORDER BY sequence DESC, (previous_word='' AND suffix='' AND opening=0) DESC, delta_key DESC, rowid DESC
+        LIMIT -1 OFFSET ${PredictionHistoryEntry.MAX_ENTRIES}""", null).use {
+        while (it.moveToNext()) {
+            if (!it.isNull(1) && joined) {
+                val evicted = deltaRow(LIVE, it.getString(1))
+                if (evicted != null) {
+                    val prior = historyCutoff(EVICTION)
+                    if (prior == null || !RowMerge.discarded(evicted, prior)) {
+                        putDeltaRow(EVICTION, RowMerge.cutoff(evicted))
+                    }
+                }
+            }
+            delete("prediction_history", "rowid=?", arrayOf(it.getString(0)))
+        }
+    }
+    return batch?.reservation()
 }
 
-internal fun SQLiteDatabase.readHistory(prefix: String, previousWord: String?, exact: Boolean): List<PredictionHistoryEntry> {
+// historyEntry() が位置で読み取る順序に揃えます。
+private const val HISTORY_ENTRY_COLUMNS =
+    "h.reading, h.surface, h.previous_word, h.uses, h.sequence, h.katakana, h.suffix, h.opening"
+
+internal fun SQLiteDatabase.readHistory(
+    prefix: String, previousWord: String?, exact: Boolean, excludeSuppressed: String,
+): List<PredictionHistoryEntry> {
     if (prefix.isEmpty() && previousWord.isNullOrEmpty()) return emptyList()
     val condition = when {
         prefix.isEmpty() -> """EXISTS (SELECT 1 FROM prediction_history p
@@ -116,14 +153,15 @@ internal fun SQLiteDatabase.readHistory(prefix: String, previousWord: String?, e
     }
     val args = arrayOf(previousWord.orEmpty(), prefix.ifEmpty { previousWord.orEmpty() })
     return rawQuery("""
-        SELECT * FROM prediction_history h WHERE suffix='' AND opening=0 AND previous_word IN ('',?) AND $condition
+        SELECT $HISTORY_ENTRY_COLUMNS FROM prediction_history h
+        WHERE suffix='' AND opening=0 AND previous_word IN ('',?) AND $condition AND $excludeSuppressed
         ORDER BY sequence DESC, reading, surface, previous_word
     """.trimIndent(), args).use { it.readHistoryEntries() }
 }
 
 internal fun SQLiteDatabase.readAllHistory(excludeSuppressed: String): List<PredictionHistoryEntry> =
     rawQuery("""
-        SELECT h.* FROM prediction_history h WHERE $excludeSuppressed
+        SELECT $HISTORY_ENTRY_COLUMNS FROM prediction_history h WHERE $excludeSuppressed
         ORDER BY sequence DESC, reading, surface, previous_word, suffix, opening
         LIMIT ${PredictionHistoryEntry.MAX_ENTRIES}
     """.trimIndent(), null).use { it.readHistoryEntries() }
@@ -134,7 +172,7 @@ internal fun SQLiteDatabase.readKatakanaHistory(
     if (prefix.isEmpty()) return emptyList()
     val readingCondition = if (exact) "reading=?" else "instr(reading,?)=1"
     return rawQuery("""
-        SELECT h.* FROM prediction_history h WHERE katakana=1 AND $readingCondition AND $excludeSuppressed
+        SELECT $HISTORY_ENTRY_COLUMNS FROM prediction_history h WHERE katakana=1 AND $readingCondition AND $excludeSuppressed
         ORDER BY sequence DESC, reading, surface
         LIMIT ${PredictionHistoryEntry.MAX_ENTRIES}
     """.trimIndent(), arrayOf(prefix)).use { it.readHistoryEntries() }

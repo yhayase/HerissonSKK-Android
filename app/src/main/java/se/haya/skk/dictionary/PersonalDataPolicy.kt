@@ -13,6 +13,8 @@ class PersonalDataPolicy(initiallyAllowed: Boolean = true) {
         }
     }
 
+    @Synchronized internal fun invalidatePermits() { revision++ }
+
     @Synchronized fun request(originAllowsSaving: Boolean): Permit? =
         if (allowed && originAllowsSaving) Permit(revision) else null
 

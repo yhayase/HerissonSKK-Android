@@ -45,7 +45,8 @@ def main():
         args.serial,
         "se.haya.skk.dictionary.SQLiteDictionaryAndroidTest,"
         "se.haya.skk.dictionary.DictionaryCrashRecoveryTest,"
-        "se.haya.skk.dictionary.CompleteDictionaryBackupAndroidTest",
+        "se.haya.skk.dictionary.CompleteDictionaryBackupAndroidTest,"
+        "se.haya.skk.sync.DriveSyncAndroidTest",
         "se.haya.skk.test/androidx.test.runner.AndroidJUnitRunner",
         timeout=300,
     )

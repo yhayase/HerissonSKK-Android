@@ -75,6 +75,7 @@ internal object PredictionSettingsStore {
         return PredictionKeyboard.entries.none { stored["${it.prefix}_learning"] == false }
     }
 
+    @Synchronized
     fun readProfiles(context: Context): Map<PredictionKeyboard, KeyboardPredictionSettings> {
         val stored = preferences(context).all
         return PredictionKeyboard.entries.associateWith { readProfile(stored, it) }
@@ -90,7 +91,19 @@ internal object PredictionSettingsStore {
         val prefs = preferences(context)
         val stored = prefs.all
         if (changes.keys.any { readProfile(stored, it) != original.getValue(it) }) return false
-        return saveProfiles(prefs, stored, changes)
+        return SyncSettings.userMutation(changes.isNotEmpty()) { saveProfiles(prefs, stored, changes) }.also {
+            if (it && changes.isNotEmpty()) runCatching { se.haya.skk.sync.SyncScheduler.changed(context) }
+        }
+    }
+
+    @Synchronized
+    fun applySync(context: Context, transform: (Map<PredictionKeyboard, KeyboardPredictionSettings>) ->
+        Map<PredictionKeyboard, KeyboardPredictionSettings>) {
+        val prefs = preferences(context)
+        val stored = prefs.all
+        val current = PredictionKeyboard.entries.associateWith { readProfile(stored, it) }
+        val draft = transform(current)
+        check(saveProfiles(prefs, stored, draft.filter { (keyboard, value) -> value != current[keyboard] }))
     }
 
     @Synchronized
@@ -99,7 +112,9 @@ internal object PredictionSettingsStore {
         val stored = prefs.all
         val changes = profiles.filterKeys { profileKey(it) !in stored }
             .mapValues { KeyboardPredictionSettings(it.value) }
-        return saveProfiles(prefs, stored, changes)
+        return SyncSettings.userMutation(changes.isNotEmpty()) { saveProfiles(prefs, stored, changes) }.also {
+            if (it && changes.isNotEmpty()) runCatching { se.haya.skk.sync.SyncScheduler.changed(context) }
+        }
     }
 
     private fun preferences(context: Context) =

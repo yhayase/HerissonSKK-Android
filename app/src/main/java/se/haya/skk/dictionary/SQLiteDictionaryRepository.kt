@@ -10,6 +10,9 @@ import android.database.sqlite.SQLiteOpenHelper
 import java.io.Closeable
 import java.io.OutputStream
 import java.net.URI
+import se.haya.skk.core.sync.SyncChanges
+import se.haya.skk.core.sync.SyncData
+import se.haya.skk.sync.PendingBaseline
 import se.haya.skk.core.dictionary.BackupRecord
 import se.haya.skk.core.dictionary.BackupSummary
 import se.haya.skk.core.dictionary.CompleteDictionaryBackupCodec
@@ -127,9 +130,11 @@ class DictionaryDatabaseCorruptionException : SQLiteException("辞書データ�
  */
 class SQLiteDictionaryRepository internal constructor(
     context: Context,
-    databaseName: String,
+    databaseName: String = DEFAULT_DATABASE_NAME,
     private val failpoint: DictionaryWriteFailpoint,
     databaseConfigurator: DictionaryDatabaseConfigurator,
+    private val syncEnabled: () -> Boolean = { false },
+    private val pendingMerge: () -> Boolean = { false },
 ) : Closeable {
     constructor(
         context: Context,
@@ -203,8 +208,29 @@ class SQLiteDictionaryRepository internal constructor(
         return database.inTransaction {
             val current = requireSource(database, PERSONAL_SOURCE_ID)
             checkGeneration(current, expectedGeneration)
-            val merged = mergeEntries(document.entries, readEntries(database, PERSONAL_SOURCE_ID))
-            replaceRows(database, PERSONAL_SOURCE_ID, merged)
+            // 取込対象外の順位は共有済みのため維持し、対象の読みだけを現在の先頭より上に置きます。
+            val maximum = maximumEntryRank(database, PERSONAL_SOURCE_ID)
+            document.entries.forEachIndexed { index, entry ->
+                val previous = readEntries(database, PERSONAL_SOURCE_ID, entry.key)
+                val merged = mergeEntries(listOf(entry), previous)
+                database.delete(TABLE_CANDIDATES,
+                    "$COLUMN_SOURCE_ID=? AND $COLUMN_ENTRY_KEY=? AND $COLUMN_ENTRY_RANK<=?",
+                    arrayOf(PERSONAL_SOURCE_ID, entry.key, maximum.toString()))
+                val rank = Math.addExact(maximum, (document.entries.size - index).toLong())
+                insertRows(database, PERSONAL_SOURCE_ID, merged, rank)
+                database.dirtyReading(entry.key)
+            }
+            val revision = database.advanceSyncRevision()
+            if (syncEnabled()) {
+                val batch = SyncBatch(database, revision, EXPLICIT_DELAY)
+                for (entry in document.entries) {
+                    for (candidate in entry.candidates) {
+                        batch.candidate(entry.key, candidate)
+                        if (batch.complete) break
+                    }
+                    if (batch.complete) break
+                }
+            }
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
             val published = publishNextGeneration(database, current)
             failpoint.hit(DictionaryWritePoint.BEFORE_PUBLICATION)
@@ -213,14 +239,25 @@ class SQLiteDictionaryRepository internal constructor(
     }
 
     /** 最新の個人辞書の一見出しだけを更新し、登録・学習候補を先頭へ移します。 */
-    @Synchronized
     fun promotePersonalCandidate(
         key: String,
         candidate: SkkDictionaryCandidate,
         historyTarget: PredictionHistoryTarget? = null,
         section: SkkDictionarySection? = null,
+        explicitlyRegistered: Boolean = false,
         mayWrite: () -> Boolean = { true },
-    ): DictionarySourceInfo {
+    ): DictionarySourceInfo =
+        promotePersonalCandidateWithSchedule(key, candidate, historyTarget, section, explicitlyRegistered, mayWrite).first
+
+    @Synchronized
+    internal fun promotePersonalCandidateWithSchedule(
+        key: String,
+        candidate: SkkDictionaryCandidate,
+        historyTarget: PredictionHistoryTarget?,
+        section: SkkDictionarySection?,
+        explicitlyRegistered: Boolean,
+        mayWrite: () -> Boolean,
+    ): Pair<DictionarySourceInfo, SyncDeadline?> {
         val incoming = SkkDictionaryEntry(key, listOf(candidate), section ?: SkkDictionarySection.infer(key))
         // 公開されたモデルを直接渡す経路でも、不正な辞書値を永続化しません。
         SkkDictionaryCodec.validate(SkkDictionaryDocument(listOf(incoming), SkkDictionaryEncoding.UTF8))
@@ -235,21 +272,59 @@ class SQLiteDictionaryRepository internal constructor(
             database.delete(TABLE_CANDIDATES,
                 "$COLUMN_SOURCE_ID = ? AND $COLUMN_ENTRY_KEY = ?", arrayOf(PERSONAL_SOURCE_ID, key))
             insertRows(database, PERSONAL_SOURCE_ID, merged, rank)
-            historyTarget?.let { recordPredictionUsage(database, it) }
+            database.dirtyReading(key)
+            if (explicitlyRegistered && database.revivesDeletedWord(key, candidate)) {
+                // 再登録そのものに伴う使用を記録する前に、削除後の通常学習を破棄します。
+                deleteOriginLearning(database, UsageDeletionIdentity(key, candidate.text, candidate.okuriCondition, candidate.dateExpression))
+            }
+            val syncRevision = database.advanceSyncRevision()
+            historyTarget?.let { recordPredictionUsage(database, it, syncRevision) }
+            val schedule = if (syncEnabled()) {
+                val batch = SyncBatch(database, syncRevision, if (explicitlyRegistered) EXPLICIT_DELAY else LEARNING_DELAY)
+                batch.candidate(key, candidate)
+                historyTarget?.let { batch.usage(it) }
+                batch.reservation()
+            } else null
+            if (explicitlyRegistered) {
+                database.trackSyncCandidate(syncRevision, true, key, candidate, retainedSection)
+            }
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
             val published = publishNextGeneration(database, current)
             failpoint.hit(DictionaryWritePoint.BEFORE_PUBLICATION)
-            published
+            published to schedule
         }
     }
 
+    /** 辞書の全置換を受け取ったときは、置換前の候補を戻さずに使用履歴だけを保存します。 */
+    @Synchronized
+    internal fun recordPredictionUsage(target: PredictionHistoryTarget, mayWrite: () -> Boolean): SyncDeadline? {
+        val database = helper.writableDatabase
+        return database.inTransaction {
+            if (!mayWrite()) throw PersonalDataPolicyRejectedException()
+            val revision = database.advanceSyncRevision()
+            recordPredictionUsage(database, target, revision)
+            val schedule = if (syncEnabled()) SyncBatch(database, revision, LEARNING_DELAY).run {
+                usage(target)
+                reservation()
+            } else null
+            failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
+            schedule
+        }
+    }
+
+    private fun SyncBatch.usage(target: PredictionHistoryTarget) =
+        record("usage", target.readingKey, target.templateText, target.okuriCondition,
+            target.dateExpression.toString(), target.committedText)
+
     /** 入力先へ受理された候補の予測順位を、通常学習と同じトランザクションで更新します。 */
-    private fun recordPredictionUsage(database: SQLiteDatabase, target: PredictionHistoryTarget) {
+    private fun recordPredictionUsage(database: SQLiteDatabase, target: PredictionHistoryTarget, revision: Long) {
         require(target.readingKey.isNotEmpty() && target.templateText.isNotEmpty() && target.committedText.isNotEmpty())
         val current = database.rawQuery(
             "SELECT $COLUMN_USAGE_SEQUENCE FROM $TABLE_METADATA WHERE singleton=1", null,
         ).use { cursor -> check(cursor.moveToFirst()); cursor.getLong(0) }
-        val next = Math.addExact(current, 1L)
+        val spacing = if (database.scalar("SELECT EXISTS(SELECT 1 FROM delta_state WHERE bucket='live')") != 0L &&
+            current <= Long.MAX_VALUE - USAGE_GAP) USAGE_GAP else 1L
+        val next = Math.addExact(current, spacing)
         database.execSQL(
             "UPDATE $TABLE_METADATA SET $COLUMN_USAGE_SEQUENCE=? WHERE singleton=1", arrayOf(next),
         )
@@ -261,9 +336,8 @@ class SQLiteDictionaryRepository internal constructor(
             put(COLUMN_LAST_USED_SEQUENCE, next)
             put(COLUMN_DATE_EXPRESSION, if (target.dateExpression) 1 else 0)
         }
-        check(database.insertWithOnConflict(
-            TABLE_USAGE, null, values, SQLiteDatabase.CONFLICT_REPLACE,
-        ) != -1L)
+        values.put("delta_revision", revision)
+        check(database.insertWithOnConflict(TABLE_USAGE, null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
     }
 
     /** 個人辞書を UTF-8、BOM なし、LF、末尾改行ありの SKK テキストへ書き出します。 */
@@ -311,9 +385,21 @@ class SQLiteDictionaryRepository internal constructor(
             checkGeneration(personal, request.expectedPersonalGeneration)
             validateDeletionOrigins(database, request.origins, immutableApprovals)
 
+            val syncRevision = database.advanceSyncRevision()
+            val enabled = syncEnabled()
+            // 初回統合を確認した後の停止中も、送信を予約せずに削除だけを記録します。
+            val trackDeletion = enabled || pendingMerge()
+            if (enabled) {
+                val batch = SyncBatch(database, syncRevision, EXPLICIT_DELAY)
+                for (origin in request.origins) {
+                    batch.record("candidate", origin.entryKey, origin.templateText, origin.okuriCondition,
+                        origin.dateExpression.toString())
+                }
+            }
             request.origins.filter { it.kind == CandidateOriginKind.PERSONAL }
                 .groupBy { it.entryKey }
                 .forEach { (entryKey, origins) ->
+                    database.dirtyReading(entryKey)
                     val removed = origins.map { CandidateIdentity(it.templateText, it.okuriCondition, it.dateExpression) }.toSet()
                     val previous = readEntries(database, PERSONAL_SOURCE_ID, entryKey).singleOrNull()
                         ?: throw CandidateOriginMismatchException()
@@ -323,6 +409,9 @@ class SQLiteDictionaryRepository internal constructor(
                     if (previous.candidates.size - retained.size != removed.size) {
                         throw CandidateOriginMismatchException()
                     }
+                    previous.candidates.filter {
+                        CandidateIdentity(it.text, it.okuriCondition, it.dateExpression) in removed
+                    }.forEach { database.trackSyncCandidate(syncRevision, false, entryKey, it, previous.section, trackDeletion) }
                     val rank = entryRank(database, PERSONAL_SOURCE_ID, entryKey) ?: throw CandidateOriginMismatchException()
                     database.delete(
                         TABLE_CANDIDATES,
@@ -338,17 +427,7 @@ class SQLiteDictionaryRepository internal constructor(
                 insertSuppression(database, origin.suppressionKey())
             }
             // 表示候補の全由来を削除・抑止した時点で、元候補に結び付く展開済み履歴も破棄します。
-            request.origins.map { it.usageDeletionIdentity() }.distinct()
-                .forEach { (entryKey, templateText, okuriCondition, dateExpression) ->
-                    database.delete(
-                        TABLE_USAGE,
-                        "$COLUMN_ENTRY_KEY=? AND $COLUMN_TEMPLATE_TEXT=? AND $COLUMN_OKURI=? AND $COLUMN_DATE_EXPRESSION=?",
-                        arrayOf(entryKey, templateText, okuriCondition ?: NO_OKURI, if (dateExpression) "1" else "0"),
-                    )
-                    if (!dateExpression && okuriCondition == null) {
-                        database.delete("prediction_history", "reading=? AND surface=?", arrayOf(entryKey, templateText))
-                    }
-                }
+            request.origins.map { it.usageDeletionIdentity() }.distinct().forEach { deleteOriginLearning(database, it) }
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
             val published = publishNextGeneration(database, personal)
             failpoint.hit(DictionaryWritePoint.BEFORE_PUBLICATION)
@@ -849,12 +928,13 @@ class SQLiteDictionaryRepository internal constructor(
     internal fun recordPredictionHistory(
         reading: String, surface: String, previousWord: String?, katakana: Boolean,
         suffix: String? = null, opening: Boolean = false, mayWrite: () -> Boolean,
-    ) {
+    ): SyncDeadline? {
         val database = helper.writableDatabase
-        database.inTransaction {
+        return database.inTransaction {
             if (!mayWrite()) throw PersonalDataPolicyRejectedException()
-            database.recordHistory(reading, surface, previousWord, katakana, suffix, opening)
+            val schedule = database.recordHistory(reading, surface, previousWord, katakana, suffix, opening, syncEnabled())
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
+            schedule
         }
     }
 
@@ -863,6 +943,14 @@ class SQLiteDictionaryRepository internal constructor(
         val database = helper.writableDatabase
         database.inTransaction {
             database.delete("prediction_history", null, null)
+            database.clearDeltaHistory()
+            val baseline = database.readSyncBaseline()
+            if (baseline.isNotEmpty()) {
+                database.writeSyncBaseline(PendingBaseline.decode(baseline).withoutHistory())
+            }
+            val revision = database.advanceSyncRevision()
+            if (syncEnabled()) database.scheduleImmediate(revision)
+            database.execSQL("UPDATE sync_metadata SET clear_revision=?", arrayOf(revision))
         }
     }
 
@@ -873,7 +961,7 @@ class SQLiteDictionaryRepository internal constructor(
         val database = helper.readableDatabase
         return database.inReadTransaction {
             checkReadRevision(database, expectedRevision)
-            database.readHistory(prefix, previousWord, exact)
+            database.readHistory(prefix, previousWord, exact, UNSUPPRESSED_HISTORY)
         }
     }
 
@@ -922,6 +1010,35 @@ class SQLiteDictionaryRepository internal constructor(
         return null
     }
 
+    /** 差分の準備だけでは辞書の版を進めません。反映した場合だけ同じトランザクションで公開します。 */
+    @Synchronized
+    internal fun <T> deltaTransaction(block: SQLiteDatabase.(() -> Unit) -> T): T {
+        check(!closed)
+        val database = helper.writableDatabase
+        return database.inReadTransaction {
+            database.block {
+                failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
+                publishNextGeneration(database, requireSource(database, PERSONAL_SOURCE_ID))
+                database.execSQL("UPDATE dictionary_metadata SET revision=? WHERE singleton=1",
+                    arrayOf(Math.addExact(readRevision(database), 1L)))
+                database.advanceSyncRevision()
+                failpoint.hit(DictionaryWritePoint.BEFORE_PUBLICATION)
+            }
+        }
+    }
+
+    @Synchronized internal fun syncSchedule() = helper.readableDatabase.syncSchedule()
+
+    @Synchronized internal fun syncSetupState(): Pair<Long, String?> =
+        helper.readableDatabase.rawQuery("SELECT revision,account_binding FROM sync_metadata", null).use {
+            check(it.moveToFirst())
+            it.getLong(0) to it.nullableString(1)
+        }
+
+    @Synchronized internal fun finishPublication() {
+        helper.writableDatabase.delete("sync_schedule", "identity=X'01'", null)
+    }
+
     @Synchronized fun dictionaryRevision(): Long = readRevision(helper.readableDatabase)
 
     private fun readRevision(database: SQLiteDatabase): Long =
@@ -933,6 +1050,162 @@ class SQLiteDictionaryRepository internal constructor(
         database.rawQuery("SELECT allow_fallback FROM dictionary_metadata WHERE singleton=1", null).use {
             check(it.moveToFirst()); it.getInt(0) != 0
         }
+
+    @Synchronized
+    internal fun syncSnapshot(): LocalSyncSnapshot {
+        val database = helper.readableDatabase
+        return database.inReadTransaction {
+            val candidates = buildList {
+                readEntries(database, PERSONAL_SOURCE_ID).forEachIndexed { index, entry ->
+                    entry.candidates.forEachIndexed { ordinal, candidate ->
+                        add(BackupRecord.Candidate(PERSONAL_SOURCE_ID, entry.key, ordinal, candidate.text,
+                            candidate.annotation, candidate.okuriCondition, entry.section, index.toLong(),
+                            candidate.annotationIsPersonal, candidate.dateExpression))
+                    }
+                }
+            }
+            val usage = database.rawQuery("SELECT entry_key,template_text,okuri_condition,committed_text,last_used_sequence,date_expression FROM candidate_usage", null).use { cursor ->
+                buildList {
+                    while (cursor.moveToNext()) add(BackupRecord.Usage(cursor.getString(0), cursor.getString(1),
+                        cursor.getString(2).ifEmpty { null }, cursor.getString(3), cursor.getLong(4), cursor.getInt(5) != 0))
+                }
+            }
+            val insertedHistory = hashSetOf<PredictionHistoryEntry>()
+            val history = database.rawQuery("SELECT * FROM prediction_history", null).use { cursor ->
+                val inserted = cursor.getColumnIndexOrThrow("inserted_revision")
+                buildList {
+                    while (cursor.moveToNext()) {
+                        val entry = cursor.historyEntry()
+                        add(entry)
+                        if (cursor.getLong(inserted) != 0L) insertedHistory.add(entry)
+                    }
+                }
+            }
+            val registered = linkedMapOf<BackupRecord.Candidate, Long>()
+            val deleted = linkedMapOf<BackupRecord.Candidate, Long>()
+            database.rawQuery("SELECT reading,candidate,okuri,date_expression,annotation,annotation_is_personal,section,registered,revision FROM sync_candidate_changes", null).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val candidate = BackupRecord.Candidate(PERSONAL_SOURCE_ID, cursor.getString(0), 0,
+                        cursor.getString(1), cursor.nullableString(4), cursor.getString(2).ifEmpty { null },
+                        readSection(cursor.getString(6)), annotationIsPersonal = cursor.getInt(5) != 0,
+                        dateExpression = cursor.getInt(3) != 0)
+                    if (cursor.getInt(7) != 0) registered[candidate] = cursor.getLong(8) else deleted[candidate] = cursor.getLong(8)
+                }
+            }
+            database.rawQuery("SELECT revision,replace_revision,clear_revision,restore_revision,account_binding FROM sync_metadata", null).use { cursor ->
+                check(cursor.moveToFirst())
+                val changeRevisions = SyncChangeRevisions(registered, deleted, cursor.getLong(1), cursor.getLong(2), cursor.getLong(3))
+                LocalSyncSnapshot(SyncData(candidates, usage, history),
+                    SyncChanges(registered = registered.keys.toList(), deleted = deleted.keys.toList(), replaceDictionary = cursor.getLong(1) != 0L,
+                        clearHistory = cursor.getLong(2) != 0L, restore = cursor.getLong(3) != 0L,
+                        deletedAfterReplace = changeRevisions.deletedAfterReplace(), insertedHistory = insertedHistory),
+                    cursor.getLong(0), cursor.nullableString(4), if (cursor.isNull(4)) null else database.readSyncBaseline(),
+                    changeRevisions)
+            }
+        }
+    }
+
+    /** 同期処理中の入力があった場合は適用せず、最新の状態から再計算できるようにします。 */
+    internal fun applySyncSnapshot(
+        expectedRevision: Long, data: SyncData, accountBinding: String, baseline: ByteArray,
+        original: SyncData? = null,
+        runCommit: (() -> Boolean) -> Boolean = { it() },
+    ): Boolean {
+        val old = original ?: syncSnapshot().let {
+            if (it.revision != expectedRevision) return false
+            it.data
+        }
+        fun entries(records: List<BackupRecord.Candidate>) = records.groupBy { it.entryKey }.values
+            .sortedBy { it.first().entryOrder }.map { group ->
+                val candidates = group.sortedBy { it.ordinal }
+                SkkDictionaryEntry(candidates.first().entryKey, candidates.map {
+                    SkkDictionaryCandidate(it.text, it.annotation, it.okuriCondition, it.annotationIsPersonal, it.dateExpression)
+                }, candidates.first().section)
+            }
+        val previous = entries(old.candidates)
+        val target = entries(data.candidates)
+        SkkDictionaryCodec.validate(SkkDictionaryDocument(target, SkkDictionaryEncoding.UTF8))
+        val previousByKey = previous.associateBy { it.key }
+        val targetByKey = target.associateBy { it.key }
+        val changed = (previousByKey.keys + targetByKey.keys).filterTo(hashSetOf()) { previousByKey[it] != targetByKey[it] }
+        val reorder = previous.map { it.key } != target.map { it.key }
+        val ranks = target.mapIndexed { index, entry -> entry.key to (target.size - index).toLong() }.toMap()
+        val retainedRanks = if (reorder) ranks.filterKeys { it !in changed } else emptyMap()
+        fun usageKey(usage: BackupRecord.Usage) = usage.copy(lastUsedSequence = 0)
+        val oldUsage = old.usage.associateBy(::usageKey)
+        val newUsage = data.usage.associateBy(::usageKey)
+        val usageChanges = (oldUsage.keys + newUsage.keys).filter { oldUsage[it] != newUsage[it] }
+        fun historyKey(entry: PredictionHistoryEntry) = entry.copy(count = 1, lastUsedSequence = 0, katakana = false)
+        val oldHistory = old.history.associateBy(::historyKey)
+        val newHistory = data.history.associateBy(::historyKey)
+        val historyChanges = (oldHistory.keys + newHistory.keys).filter { oldHistory[it] != newHistory[it] }
+
+        fun commit(): Boolean = synchronized(this) {
+            val database = helper.writableDatabase
+            database.inReadTransaction {
+                if (database.syncRevision() != expectedRevision) return@inReadTransaction false
+                for (key in changed) {
+                    val rank = if (reorder) ranks[key] else entryRank(database, PERSONAL_SOURCE_ID, key)
+                    database.delete(TABLE_CANDIDATES, "$COLUMN_SOURCE_ID=? AND $COLUMN_ENTRY_KEY=?", arrayOf(PERSONAL_SOURCE_ID, key))
+                    targetByKey[key]?.let { insertRows(database, PERSONAL_SOURCE_ID, listOf(it), checkNotNull(rank), verifySyncRows = true) }
+                }
+                if (reorder) {
+                    for ((key, rank) in retainedRanks) {
+                        database.execSQL("UPDATE dictionary_candidates SET entry_rank=? WHERE source_id=? AND entry_key=? AND entry_rank!=?",
+                            arrayOf<Any>(rank, PERSONAL_SOURCE_ID, key, rank))
+                    }
+                }
+                for (key in usageChanges) {
+                    database.delete(TABLE_USAGE, "entry_key=? AND template_text=? AND okuri_condition=? AND committed_text=? AND date_expression=?",
+                        arrayOf(key.readingKey, key.templateText, key.okuriCondition.orEmpty(), key.committedText, if (key.dateExpression) "1" else "0"))
+                    newUsage[key]?.let { usage ->
+                        database.execSQL("INSERT INTO candidate_usage(entry_key,template_text,okuri_condition,committed_text,last_used_sequence,date_expression) VALUES(?,?,?,?,?,?)",
+                            arrayOf<Any>(usage.readingKey, usage.templateText, usage.okuriCondition.orEmpty(), usage.committedText,
+                                usage.lastUsedSequence, if (usage.dateExpression) 1 else 0))
+                        if (usage.readingKey.length + usage.templateText.length + usage.okuriCondition.orEmpty().length +
+                            usage.committedText.length >= SYNC_ROW_READBACK_CHARS
+                        ) database.verifyLastSyncRow(TABLE_USAGE)
+                    }
+                }
+                if (usageChanges.isNotEmpty()) database.execSQL("UPDATE dictionary_metadata SET usage_sequence=? WHERE singleton=1",
+                    arrayOf(data.usage.maxOfOrNull { it.lastUsedSequence } ?: 0L))
+                for (key in historyChanges) {
+                    database.delete("prediction_history", "reading=? AND surface=? AND previous_word=? AND suffix=? AND opening=?",
+                        arrayOf(key.reading, key.surface, key.previousWord.orEmpty(), key.suffix.orEmpty(), if (key.opening) "1" else "0"))
+                    newHistory[key]?.let(database::insertHistory)
+                }
+                failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
+                if (changed.isNotEmpty() || reorder) publishNextGeneration(database, requireSource(database, PERSONAL_SOURCE_ID))
+                if (changed.isNotEmpty() || reorder || usageChanges.isNotEmpty() || historyChanges.isNotEmpty()) {
+                    database.execSQL("UPDATE dictionary_metadata SET revision=? WHERE singleton=1", arrayOf(Math.addExact(readRevision(database), 1L)))
+                }
+                database.acknowledgeSyncChanges(expectedRevision, accountBinding, baseline)
+                val revision = database.advanceSyncRevision()
+                // 統合の確定と公開待ちの記録を不可分にし、版の不一致や失敗では元の予約を残します。
+                if (syncEnabled()) {
+                    database.execSQL("INSERT INTO sync_schedule VALUES(X'01',?,0,0)", arrayOf(revision))
+                }
+                failpoint.hit(DictionaryWritePoint.BEFORE_PUBLICATION)
+                true
+            }
+        }
+        return runCommit(::commit)
+    }
+
+    /** 送信済みの版までを確定し、その後の変更を未送信として保持します。 */
+    @Synchronized
+    internal fun acknowledgeSyncSnapshot(revision: Long, accountBinding: String, baseline: ByteArray): Boolean {
+        val database = helper.writableDatabase
+        return database.inReadTransaction {
+            val allowed = database.rawQuery("SELECT revision,acknowledged_revision FROM sync_metadata", null).use {
+                check(it.moveToFirst()); revision in it.getLong(1)..it.getLong(0)
+            }
+            if (!allowed) return@inReadTransaction false
+            database.acknowledgeSyncChanges(revision, accountBinding, baseline)
+            database.advanceSyncRevision()
+            true
+        }
+    }
 
     /** 無効辞書と削除済み台帳も含め、同じ読取時点から順次出力します。 */
     @Synchronized fun writeCompleteBackup(
@@ -1092,6 +1365,10 @@ class SQLiteDictionaryRepository internal constructor(
                 }
                 database.execSQL("UPDATE $TABLE_METADATA SET $COLUMN_USAGE_SEQUENCE=? WHERE singleton=1", arrayOf(maximumUsage))
                 database.execSQL("UPDATE dictionary_metadata SET allow_fallback=0 WHERE singleton=1")
+                val syncRevision = database.advanceSyncRevision()
+                if (syncEnabled()) database.scheduleImmediate(syncRevision)
+                database.delete("sync_candidate_changes", null, null)
+                database.execSQL("UPDATE sync_metadata SET replace_revision=?,clear_revision=?,restore_revision=?", arrayOf(syncRevision, syncRevision, syncRevision))
                 failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
                 failpoint.hit(DictionaryWritePoint.BEFORE_PUBLICATION)
                 RestoreSummary(validated.summary, Collections.unmodifiableMap(generations))
@@ -1135,6 +1412,12 @@ class SQLiteDictionaryRepository internal constructor(
                 ).also { insertSource(database, it) }
             }
             replaceRows(database, id, document.entries)
+            if (kind == DictionarySourceKind.PERSONAL) {
+                database.delete("sync_candidate_changes", "registered=1", null)
+                val revision = database.advanceSyncRevision()
+                if (syncEnabled()) database.scheduleImmediate(revision)
+                database.execSQL("UPDATE sync_metadata SET replace_revision=?", arrayOf(revision))
+            }
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
             val published = publishNextGeneration(database, base.copy(name = name, originUrl = originUrl))
             failpoint.hit(DictionaryWritePoint.BEFORE_PUBLICATION)
@@ -1147,7 +1430,19 @@ class SQLiteDictionaryRepository internal constructor(
         insertRows(database, sourceId, entries)
     }
 
-    private fun insertRows(database: SQLiteDatabase, sourceId: String, entries: List<SkkDictionaryEntry>, rank: Long? = null) {
+    // 同じトランザクションの挿入直後に全列を読み、受信端末の CursorWindow に収まらなければ適用を取り消します。
+    private fun SQLiteDatabase.verifyLastSyncRow(table: String) {
+        // readSnapshot の結合結果は候補テーブルより数値列が一つ多いため、同じ列数で確認します。
+        val columns = if (table == TABLE_CANDIDATES) "*, 0" else "*"
+        rawQuery("SELECT $columns FROM $table WHERE rowid=last_insert_rowid()", null).use {
+            check(it.moveToFirst()) { "同期した行を読み取れません" }
+        }
+    }
+
+    private fun insertRows(
+        database: SQLiteDatabase, sourceId: String, entries: List<SkkDictionaryEntry>,
+        rank: Long? = null, verifySyncRows: Boolean = false,
+    ) {
         entries.forEachIndexed { entryIndex, entry ->
             entry.candidates.forEachIndexed { ordinal, candidate ->
                 val values = ContentValues().apply {
@@ -1163,6 +1458,9 @@ class SQLiteDictionaryRepository internal constructor(
                     put(COLUMN_DATE_EXPRESSION, if (candidate.dateExpression) 1 else 0)
                 }
                 check(database.insertOrThrow(TABLE_CANDIDATES, null, values) != -1L)
+                if (verifySyncRows && entry.key.length + candidate.text.length + candidate.annotation.orEmpty().length +
+                    candidate.okuriCondition.orEmpty().length >= SYNC_ROW_READBACK_CHARS
+                ) database.verifyLastSyncRow(TABLE_CANDIDATES)
             }
         }
     }
@@ -1487,6 +1785,18 @@ class SQLiteDictionaryRepository internal constructor(
         originUrl = nullableString(6),
     )
 
+    private fun deleteOriginLearning(database: SQLiteDatabase, origin: UsageDeletionIdentity) {
+        val (entryKey, templateText, okuriCondition, dateExpression) = origin
+        database.delete(
+            TABLE_USAGE,
+            "$COLUMN_ENTRY_KEY=? AND $COLUMN_TEMPLATE_TEXT=? AND $COLUMN_OKURI=? AND $COLUMN_DATE_EXPRESSION=?",
+            arrayOf(entryKey, templateText, okuriCondition ?: NO_OKURI, if (dateExpression) "1" else "0"),
+        )
+        if (!dateExpression && okuriCondition == null) {
+            database.delete("prediction_history", "reading=? AND surface=?", arrayOf(entryKey, templateText))
+        }
+    }
+
     private data class UsageDeletionIdentity(val entryKey: String, val templateText: String, val okuriCondition: String?, val dateExpression: Boolean)
     private fun StoredCandidateOriginRef.usageDeletionIdentity() = UsageDeletionIdentity(entryKey, templateText, okuriCondition, dateExpression)
 
@@ -1563,6 +1873,9 @@ class SQLiteDictionaryRepository internal constructor(
             createVersion5Tables(database)
             migrateVersion7(database)
             database.createPredictionHistory()
+            database.createSyncTracking()
+            database.createSyncSchedule()
+            database.createDeltaTables()
             val personal = ContentValues().apply {
                 put(COLUMN_ID, PERSONAL_SOURCE_ID)
                 put(COLUMN_NAME, PERSONAL_SOURCE_NAME)
@@ -1580,7 +1893,7 @@ class SQLiteDictionaryRepository internal constructor(
         }
 
         override fun onUpgrade(database: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            require(oldVersion in 1..8 && newVersion == 9)
+            require(oldVersion in 1..11 && newVersion == DATABASE_VERSION)
             if (oldVersion == 1) {
                 createVersion2Tables(database)
                 database.execSQL("INSERT INTO $TABLE_SOURCE_VERSIONS SELECT $COLUMN_ID, $COLUMN_GENERATION FROM $TABLE_SOURCES")
@@ -1590,7 +1903,14 @@ class SQLiteDictionaryRepository internal constructor(
             if (oldVersion < 5) createVersion5Tables(database)
             if (oldVersion < 6) migrateVersion6(database)
             if (oldVersion < 7) migrateVersion7(database)
-            if (oldVersion < 8) database.createPredictionHistory() else database.migratePredictionHistoryFromV8()
+            if (oldVersion < 8) database.createPredictionHistory() else if (oldVersion == 8) database.migratePredictionHistoryFromV8()
+            if (oldVersion < 10) database.createSyncTracking()
+            database.createSyncSchedule()
+            database.createDeltaTables()
+            if (oldVersion == 10) {
+                database.execSQL("""INSERT INTO sync_schedule
+                    SELECT X'00', revision, 0, 0 FROM sync_metadata WHERE account_binding IS NOT NULL""")
+            }
         }
 
         private fun migrateVersion7(database: SQLiteDatabase) {
@@ -1698,7 +2018,9 @@ class SQLiteDictionaryRepository internal constructor(
         const val PERSONAL_SOURCE_ID = "personal"
         private const val PERSONAL_SOURCE_NAME = "個人辞書"
         private const val DEFAULT_DATABASE_NAME = "skk-dictionaries.db"
-        private const val DATABASE_VERSION = 9
+        // 通常の短い行では追加照会を省きます。同期データの長さの上限ではありません。
+        private const val SYNC_ROW_READBACK_CHARS = 64 * 1024
+        private const val DATABASE_VERSION = 12
         private const val MISSING_GENERATION = -1L
         private const val KIND_PERSONAL = 0
         private const val KIND_SYSTEM = 1

@@ -4,7 +4,7 @@ HerissonSKK は、Android 向けの SKK 日本語入力アプリです。物理�
 
 対応下限は Android 8.0（API 26）です。アプリ ID は `se.haya.skk` です。Google Play での配布はまだ始めていません。ソースから試す場合は [開発ガイド](docs/development.md)に従って APK を作成し、[利用手順](docs/usage.md)から IME の有効化と辞書の準備を行ってください。
 
-変換と学習は端末内で処理します。初期設定で基本辞書がない場合は、公式の S 辞書をネットワークから取得します。辞書取得時の通信、バックアップ、クリップボードの扱いは[プライバシーポリシー](https://yhayase.github.io/HerissonSKK-Android/privacy-policy.html)に記載しています。
+変換と学習は端末内で処理します。希望する場合は、[端末間同期](docs/usage.md#端末間同期)で個人辞書・学習履歴・一部の入力設定を Google Drive のアプリ専用領域に保存できます。通信は HTTPS を使い、保存時の暗号化は Google が管理します。初期設定で基本辞書がない場合は、公式の S 辞書をネットワークから取得します。辞書取得時の通信、バックアップ、クリップボードの扱いは[プライバシーポリシー](https://yhayase.github.io/HerissonSKK-Android/privacy-policy.html)に記載しています。
 
 本体の独自コードと独自文書は [MIT ライセンス](LICENSE)です。ハリネズミのアプリアイコンには[別の利用条件](core/src/main/resources/META-INF/icon-usage.txt)が適用されます。第三者ライブラリと外部辞書にはそれぞれの条件があります。[ライセンスと出典](docs/licenses.md)、[アイコンの出典](docs/icon-provenance.md)を参照してください。
 
