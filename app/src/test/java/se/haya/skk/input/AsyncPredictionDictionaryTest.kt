@@ -8,6 +8,7 @@ import java.util.concurrent.Executor
 import se.haya.skk.core.BasicSkkDictionary
 import se.haya.skk.core.DictionaryCandidate
 import se.haya.skk.core.DictionaryQuery
+import se.haya.skk.core.HistoryIndex
 import se.haya.skk.core.PredictionCandidate
 import se.haya.skk.core.PredictionHistoryEntry
 import se.haya.skk.core.PredictionHistoryTarget
@@ -20,6 +21,7 @@ import se.haya.skk.core.PredictionSearchResult
 import se.haya.skk.core.ScreenPredictionContext
 import se.haya.skk.core.ScreenPredictionQuery
 import se.haya.skk.core.ScreenPredictionRanker
+import se.haya.skk.core.ScreenPredictionResult
 import se.haya.skk.core.dictionary.DeferredDictionaryReadException
 import se.haya.skk.core.dictionary.CandidateSelection
 import se.haya.skk.core.dictionary.SelectedCandidateOrigin
@@ -343,6 +345,125 @@ class AsyncPredictionDictionaryTest {
         }
     }
 
+    @Test fun `索引による画面予測は各入力形態で従来の履歴検索と同じ候補を返す`() {
+        val unknownWord = "𠮷𠮷𠮷"
+        val history = listOf(
+            PredictionHistoryEntry("かき", "柿", count = 40),
+            PredictionHistoryEntry("を", "を", previousWord = "花", count = 20),
+        )
+        val continuationHistory = listOf(
+            PredictionHistoryEntry("の", "の", previousWord = unknownWord, lastUsedSequence = 2),
+        )
+        val ranker = lazy { ScreenPredictionRanker.load() }
+        val opening = ScreenPredictionContext(sentenceOpening = true)
+        val context = ScreenPredictionContext().afterCommit("花")
+        for (screen in listOf(
+            ScreenPredictionQuery(context, "か"),
+            ScreenPredictionQuery(context, "か", direct = true),
+            ScreenPredictionQuery(context, "k", direct = true, alternativePrefixes = listOf("か", "き")),
+            ScreenPredictionQuery(context),
+            ScreenPredictionQuery(opening),
+            ScreenPredictionQuery(
+                ScreenPredictionContext().afterCommit(unknownWord),
+                options = PredictionOptions.EXTENDED.copy(learning = false),
+            ),
+        )) {
+            val query = PredictionQuery(screen.prefixes.firstOrNull().orEmpty(), screen = screen)
+            fun search(indexed: Boolean, rows: List<PredictionHistoryEntry>): PredictionSearchResult {
+                val index = HistoryIndex(rows)
+                val background = QueueExecutor()
+                val readPrefixes = mutableListOf<String>()
+                var rankAttempts = 0
+                var loaded = false
+                val delegate = object : BasicSkkDictionary {
+                    override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+                    override fun predict(query: PredictionQuery): PredictionSearchResult {
+                        readPrefixes += query.prefix
+                        val target = PredictionHistoryTarget(query.prefix + "な", "仮名", null, "仮名")
+                        return PredictionSearchResult.Ready(
+                            listOf(PredictionCandidate(DictionaryCandidate("仮名"), "仮名", target, lastUsedSequence = 1)),
+                            false,
+                        )
+                    }
+
+                    override fun rankWithPredictionHistory(
+                        ranker: ScreenPredictionRanker, query: ScreenPredictionQuery,
+                        skk: Map<String, List<PredictionCandidate>>,
+                    ): ScreenPredictionResult? {
+                        rankAttempts++
+                        checkNotNull(PredictionCancellation.current)
+                        assertEquals(screen, query)
+                        assertEquals(screen.prefixes.toSet(), skk.keys)
+                        if (!indexed) return null
+                        if (!loaded) throw DeferredDictionaryReadException { loaded = true }
+                        return ranker.rankIndexed(query, skk, index.view)
+                    }
+
+                    override fun allPredictionHistory(): List<PredictionHistoryEntry> {
+                        check(!indexed) { "索引が使える場合は履歴全件を取得しません" }
+                        return rows
+                    }
+                }
+                val dictionary = AsyncPredictionDictionary(delegate, background, QueueExecutor(),
+                    { AsyncPredictionRevision(1, 1, 1) }, screenRanker = ranker) { _, _ -> }
+                assertPending(dictionary.predict(query))
+                assertTrue(readPrefixes.isEmpty())
+                assertEquals(0, rankAttempts)
+                background.runAll()
+                assertEquals(screen.prefixes, readPrefixes)
+                assertEquals(if (indexed) 2 else 1, rankAttempts)
+                return dictionary.predict(query)
+            }
+
+            val rows = if (screen.options.learning) history else continuationHistory
+            val expected = search(indexed = false, rows = rows)
+            val actual = search(indexed = true, rows = rows)
+            assertEquals(expected, actual)
+            assertTrue(actual is PredictionSearchResult.Ready)
+            if (query.prefix.isNotEmpty()) {
+                assertTrue(screen.toString(), (actual as PredictionSearchResult.Ready).items.any {
+                    it.committedText == "仮名" && it.lastUsedSequence == 1L
+                })
+            }
+            if (!screen.options.learning) {
+                val baseline = search(indexed = true, rows = emptyList()) as PredictionSearchResult.Ready
+                assertTrue(baseline.items.indexOfFirst { it.committedText == "の" } > 0)
+                assertEquals("の", (actual as PredictionSearchResult.Ready).items.first().committedText)
+            }
+        }
+    }
+
+    @Test fun `保護欄から委譲された履歴操作も辞書に届かない`() {
+        val delegate = object : BasicSkkDictionary {
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun predict(query: PredictionQuery) = PredictionSearchResult.ConfirmedEmpty
+            override fun predictionUsage(target: PredictionHistoryTarget): Long = error("使用順")
+            override fun predictionHistory(prefix: String, previousWord: String?, exact: Boolean):
+                List<PredictionHistoryEntry> = error("履歴")
+            override fun katakanaPredictionHistory(prefix: String, exact: Boolean):
+                List<PredictionHistoryEntry> = error("カタカナ履歴")
+            override fun allPredictionHistory(): List<PredictionHistoryEntry> = error("全履歴")
+            override fun rankWithPredictionHistory(
+                ranker: ScreenPredictionRanker, query: ScreenPredictionQuery,
+                skk: Map<String, List<PredictionCandidate>>,
+            ): ScreenPredictionResult = error("履歴索引")
+        }
+        val executor = QueueExecutor()
+        val ranker = lazy { ScreenPredictionRanker.load() }
+        val dictionary = AsyncPredictionDictionary(delegate, executor, executor, { AsyncPredictionRevision(1, 1, 1) },
+            predictionHistoryAllowed = false, screenRanker = ranker) { _, _ -> }
+        val screen = ScreenPredictionQuery(ScreenPredictionContext(), "か", options = PredictionOptions(katakana = true))
+        assertEquals(null, dictionary.predictionUsage(PredictionHistoryTarget("か", "か", null, "か")))
+        assertEquals(emptyList<PredictionHistoryEntry>(), dictionary.predictionHistory("か"))
+        assertEquals(emptyList<PredictionHistoryEntry>(), dictionary.katakanaPredictionHistory("か"))
+        assertEquals(emptyList<PredictionHistoryEntry>(), dictionary.allPredictionHistory())
+        assertEquals(null, dictionary.rankWithPredictionHistory(ranker.value, screen, emptyMap()))
+        val query = PredictionQuery("か", screen = screen)
+        assertPending(dictionary.predict(query))
+        executor.runAll()
+        assertEquals(PredictionSearchResult.ConfirmedEmpty, dictionary.predict(query))
+    }
+
     @Test fun `一つの入力に属する複数の読みを全て検索してから順位と重複を解決する`() {
         val background = QueueExecutor()
         val callbacks = QueueExecutor()
@@ -484,6 +605,82 @@ class AsyncPredictionDictionaryTest {
         callbacks.runNext()
         assertEquals(1, notifications)
         assertEquals(2, reads)
+    }
+
+    @Test fun `通知を受け取る前の辞書公開でも古いキャッシュと配送は無効になる`() {
+        val background = QueueExecutor()
+        val callbacks = QueueExecutor()
+        data class Token(val state: String)
+        var publication = Token("公開済み")
+        var surface = "初版"
+        val delegate = object : BasicSkkDictionary {
+            override val predictionPublication: Any get() = publication
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun predict(query: PredictionQuery) = ready(surface)
+        }
+        val revision = AsyncPredictionRevision(1, 1, 1)
+        var notifications = 0
+        val dictionary = AsyncPredictionDictionary(delegate, background, callbacks, { revision }) { _, _ ->
+            notifications++
+        }
+        val query = PredictionQuery("かな")
+        assertPending(dictionary.predict(query))
+        background.runAll()
+        assertEquals(ready("初版"), dictionary.predict(query))
+
+        publication = publication.copy()
+        surface = "更新版"
+        callbacks.runAll()
+        assertEquals(0, notifications)
+        assertPending(dictionary.predict(query))
+        background.runAll()
+        callbacks.runAll()
+        assertEquals(1, notifications)
+        assertEquals(ready("更新版"), dictionary.predict(query))
+    }
+
+    @Test fun `辞書公開が変わった読込から履歴索引や遅延読込へ進まない`() {
+        val background = QueueExecutor()
+        val callbacks = QueueExecutor()
+        var publication = Any()
+        var searches = 0
+        var deferredReads = 0
+        var ranks = 0
+        val delegate = object : BasicSkkDictionary {
+            override val predictionPublication: Any get() = publication
+            override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+            override fun predict(query: PredictionQuery): PredictionSearchResult {
+                if (++searches == 1) {
+                    publication = Any()
+                    throw DeferredDictionaryReadException { deferredReads++ }
+                }
+                return ready("かな")
+            }
+
+            override fun rankWithPredictionHistory(
+                ranker: ScreenPredictionRanker, query: ScreenPredictionQuery,
+                skk: Map<String, List<PredictionCandidate>>,
+            ): ScreenPredictionResult {
+                ranks++
+                return ranker.rank(query, skk)
+            }
+        }
+        val revision = AsyncPredictionRevision(1, 1, 1)
+        val dictionary = AsyncPredictionDictionary(delegate, background, callbacks, { revision }) { _, _ -> }
+        val query = PredictionQuery("か", screen = ScreenPredictionQuery(ScreenPredictionContext(), "か"))
+        assertPending(dictionary.predict(query))
+        background.runAll()
+        assertEquals(0, deferredReads)
+        assertEquals(0, ranks)
+        assertEquals(0, dictionary.cacheStats.entries)
+        assertEquals(0, callbacks.size)
+
+        assertPending(dictionary.predict(query))
+        background.runAll()
+        assertEquals(2, searches)
+        assertEquals(1, ranks)
+        assertEquals(1, callbacks.size)
+        assertTrue(dictionary.predict(query) is PredictionSearchResult.Ready)
     }
 
     @Test fun `同じ問い合わせを待つ最新入力版へ完了を通知する`() {
