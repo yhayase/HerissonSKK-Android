@@ -109,6 +109,16 @@ fun interface BasicSkkDictionary {
         predictionHistory(prefix, exact = exact).filter { it.katakana }
     fun allPredictionHistory(): List<PredictionHistoryEntry>? = null
 
+    /** 非同期予測の途中で辞書の公開版が変わったかを参照同一性で判定します。 */
+    val predictionPublication: Any? get() = null
+
+    /** 履歴索引を辞書の管理下で検索します。未対応の場合は呼出側で履歴を取得します。 */
+    fun rankWithPredictionHistory(
+        ranker: ScreenPredictionRanker,
+        query: ScreenPredictionQuery,
+        skk: Map<String, List<PredictionCandidate>>,
+    ): ScreenPredictionResult? = null
+
     /** 公開済みのメモリー内スナップショットから、前方一致する見出し語を返します。 */
     fun complete(query: CompletionQuery): List<String> = emptyList()
 

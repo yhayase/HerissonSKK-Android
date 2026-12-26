@@ -34,6 +34,10 @@ import java.time.Clock
 import java.time.ZoneId
 import se.haya.skk.core.PredictionHistoryTarget
 import se.haya.skk.core.PredictionHistoryEntry
+import se.haya.skk.core.PredictionCandidate
+import se.haya.skk.core.ScreenPredictionQuery
+import se.haya.skk.core.ScreenPredictionRanker
+import se.haya.skk.core.ScreenPredictionResult
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchResult
 
@@ -180,6 +184,7 @@ class DictionaryManager(
         val inputWritesBlocked: Boolean = false,
         val sqlite: SQLiteSkkDictionary? = null,
         val revision: Long = 0L,
+        val publication: Any = Any(),
     )
 
     private data class PendingPromotion(
@@ -371,6 +376,19 @@ class DictionaryManager(
         else current.sqlite?.predictionHistory(prefix, previousWord, exact).orEmpty()
     }
 
+    private val historyCache = PredictionHistoryCache()
+    override val predictionPublication: Any get() = published.publication
+
+    override fun rankWithPredictionHistory(
+        ranker: ScreenPredictionRanker,
+        query: ScreenPredictionQuery,
+        skk: Map<String, List<PredictionCandidate>>,
+    ): ScreenPredictionResult? = readForCaller {
+        val current = published
+        if (current.inputWritesBlocked || current.sqlite == null || !query.options.enabled) null
+        else historyCache.rank(current.publication, ranker, query, skk, current.sqlite::allPredictionHistory)
+    }
+
     override fun allPredictionHistory(): List<PredictionHistoryEntry> = readForCaller {
         val current = published
         if (current.inputWritesBlocked) emptyList()
@@ -410,7 +428,7 @@ class DictionaryManager(
         serialExecutor.execute {
             val saved = runCatching {
                 if (resetAfter(acceptedRevision, reading, surface)) throw PersonalDataPolicyRejectedException()
-                repository.recordPredictionHistory(reading, surface, previousWord, katakana, suffix, opening) {
+                repository.recordPredictionHistoryDelta(reading, surface, previousWord, katakana, suffix, opening) {
                     requireInputWrite(inputContext)
                     personalDataPolicy.accepts(permit) && predictionStatsPolicy.accepts(statsPermit)
                 }
@@ -419,9 +437,10 @@ class DictionaryManager(
                 deliver(callback, PersonalWriteResult.Failed(personalWriteFailure(it)))
                 return@execute
             }
-            notifyLocalChange(saved.getOrThrow())
+            val delta = saved.getOrThrow()
+            notifyLocalChange(delta.syncDeadline)
             val loaded = runCatching { buildPublished() }
-            if (loaded.isSuccess) publish(loaded.getOrThrow()) else publishRefreshFailure()
+            if (loaded.isSuccess) publish(loaded.getOrThrow(), delta) else publishRefreshFailure()
             deliver(callback, if (loaded.isSuccess) PersonalWriteResult.Applied else PersonalWriteResult.SavedButNotApplied)
         }
     }
@@ -510,7 +529,8 @@ class DictionaryManager(
             val loaded = runCatching { buildPublished() }
             synchronized(this) {
                 pendingPromotions.remove(promotionId)
-                if (loaded.isSuccess) publish(loaded.getOrThrow()) else publishRefreshFailure()
+                if (loaded.isSuccess) publish(loaded.getOrThrow(), unchangedHistory = !explicitlyRegistered)
+                else publishRefreshFailure()
             }
             deliver(callback, if (loaded.isSuccess) PersonalWriteResult.Applied else PersonalWriteResult.SavedButNotApplied)
         }
@@ -877,7 +897,7 @@ class DictionaryManager(
     private fun invalidateInputContexts() {
         if (!closed) {
             pendingPromotions.clear()
-            published = published.copy(inputEpoch = Any(), inputWritesBlocked = true)
+            replacePublication(published.copy(inputEpoch = Any(), inputWritesBlocked = true))
         }
     }
 
@@ -921,7 +941,7 @@ class DictionaryManager(
         applyingSettingsDrafts.clear()
         settingsDraftCallbacks.clear()
         completedSettingsDrafts.clear()
-        published = Published(null, DictionaryManagerStatus.Unavailable(DictionaryUnavailableReason.FAILED))
+        replacePublication(Published(null, DictionaryManagerStatus.Unavailable(DictionaryUnavailableReason.FAILED)))
         operations.execute {
             val handles = synchronized(this) { backupHandles.toList() }
             handles.forEach { runCatching { it.close() } }
@@ -1051,11 +1071,17 @@ class DictionaryManager(
     }
 
     @Synchronized
-    private fun publish(next: Published) {
+    private fun publish(next: Published, delta: HistoryDelta? = null, unchangedHistory: Boolean = false) {
         if (closed) return
         if (next.inputEpoch !== published.inputEpoch || next.inputWritesBlocked) pendingPromotions.clear()
-        published = next
+        replacePublication(next, delta, unchangedHistory)
         observers.keys.toList().forEach { deliverObserver(it, next.status) }
+    }
+
+    private fun replacePublication(next: Published, delta: HistoryDelta? = null, unchangedHistory: Boolean = false) {
+        val token = Any()
+        historyCache.publish(token, published.revision, next.revision, delta, unchangedHistory)
+        published = next.copy(publication = token)
     }
 
     private fun <T> deliver(callback: (T) -> Unit, value: T) {
