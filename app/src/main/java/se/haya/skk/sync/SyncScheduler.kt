@@ -17,6 +17,7 @@ import androidx.work.WorkerParameters
 import se.haya.skk.dictionary.DictionaryManager
 import se.haya.skk.dictionary.DictionaryRuntime
 import se.haya.skk.dictionary.EXPLICIT_DELAY
+import se.haya.skk.dictionary.SyncDeadline
 import se.haya.skk.dictionary.SyncSchedule
 import se.haya.skk.settings.SyncSettings
 import se.haya.skk.sync.drive.DriveAccess
@@ -285,7 +286,7 @@ object SyncScheduler {
         synchronized(scheduleLock) {
             if (generation != generation(context)) return
             periodic(context, generation, ExistingPeriodicWorkPolicy.UPDATE)
-            schedule(context, schedule)
+            schedule(context, schedule.reservation())
         }
         // 設定の保存と通知の間に終了した場合も拾います。保存側が通知できるよう排他の外で読みます。
         val acknowledged = prefs.getString("acknowledgedSettings", null) ?: return
@@ -296,13 +297,13 @@ object SyncScheduler {
         }
     }
 
-    internal fun schedule(context: Context, schedule: SyncSchedule): Unit = synchronized(scheduleLock) {
+    internal fun schedule(context: Context, schedule: SyncDeadline): Unit = synchronized(scheduleLock) {
         val generation = generation(context) ?: return
         val deadline = deadline(prefs(context), schedule) ?: return
         reserve(context, generation, deadline)
     }
 
-    private fun deadline(prefs: SharedPreferences, schedule: SyncSchedule): Long? {
+    private fun deadline(prefs: SharedPreferences, schedule: SyncDeadline): Long? {
         if (prefs.getBoolean("publishing", false)) return 0L
         return minOf(schedule.deadline(prefs.getLong("lastStart", 0)) ?: Long.MAX_VALUE,
             prefs.getLong("settingsDeadline", Long.MAX_VALUE)).takeUnless { it == Long.MAX_VALUE }
@@ -379,7 +380,7 @@ object SyncScheduler {
             val settingsRevision = synchronized(scheduleLock) {
                 if (changed) {
                     reserved = null
-                    val due = deadline(prefs, manager.syncSchedule()) ?: return WorkResult.success()
+                    val due = deadline(prefs, manager.syncSchedule().reservation()) ?: return WorkResult.success()
                     if (due > System.currentTimeMillis()) {
                         reserve(context, generation, due)
                         return WorkResult.success()
@@ -410,7 +411,7 @@ object SyncScheduler {
                         save(edit)
                         manager.finishPublication()
                         reserved = null
-                        schedule(context, manager.syncSchedule())
+                        schedule(context, manager.syncSchedule().reservation())
                     }
                 }
             }

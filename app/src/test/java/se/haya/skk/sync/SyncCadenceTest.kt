@@ -30,7 +30,7 @@ class SyncCadenceTest {
         stored.edit().putBoolean("save_personal_data", false).commit()
         val pending = SyncSchedule(start + 3600000, 1, 60)
         SyncScheduler.recover(context, pending)
-        SyncScheduler.schedule(context, pending.copy(earliest = start + 3601000))
+        SyncScheduler.schedule(context, pending.copy(earliest = start + 3601000).reservation())
         val periodic = work.getWorkInfosForUniqueWork("drive-sync-periodic").get(5, TimeUnit.SECONDS).single { !it.state.isFinished }
         assertEquals(TimeUnit.HOURS.toMillis(6), periodic.periodicityInfo!!.repeatIntervalMillis)
         fun reservations() = work.getWorkInfosByTag(SyncScheduler.CHANGED).get(5, TimeUnit.SECONDS).filterNot { it.state.isFinished }

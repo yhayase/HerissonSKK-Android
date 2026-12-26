@@ -22,6 +22,12 @@ internal fun SQLiteDatabase.createSyncSchedule() {
 internal data class SyncSchedule(val earliest: Long?, val count: Int, val bytes: Long) {
     val full get() = count >= COUNT_LIMIT || bytes >= SIZE_LIMIT
 
+    fun reservation() = SyncDeadline(earliest, full)
+
+    fun deadline(lastStart: Long): Long? = reservation().deadline(lastStart)
+}
+
+internal data class SyncDeadline(val earliest: Long?, val full: Boolean) {
     fun deadline(lastStart: Long): Long? = earliest?.let {
         if (full) minOf(it, lastStart + EXPLICIT_DELAY) else it
     }
@@ -41,16 +47,28 @@ internal class SyncBatch(private val database: SQLiteDatabase, private val revis
     private val deadline = System.currentTimeMillis() + delay
     private val initial = database.syncSchedule()
     private var remaining = COUNT_LIMIT - initial.count
+    private var earliest = initial.earliest
+    private var bytesUpperBound = initial.bytes
+    private var replaced = false
 
     init {
         if (initial.full) {
             // 上限到達後にも最新の未送信版を残し、古い版の受領で予約を失わないようにします。
             database.execSQL("""UPDATE sync_schedule SET revision=?, deadline=MIN(deadline, ?)
                 WHERE rowid=(SELECT MIN(rowid) FROM sync_schedule WHERE identity != X'01')""", arrayOf(revision, deadline))
+            earliest = minOf(checkNotNull(earliest), deadline)
         }
     }
 
     val complete get() = remaining <= 0 || initial.full
+
+    fun reservation(): SyncDeadline? = when {
+        complete -> SyncDeadline(earliest, true)
+        bytesUpperBound < SIZE_LIMIT -> SyncDeadline(earliest, false)
+        !replaced -> SyncDeadline(earliest, true)
+        // 上限をまたぐ可能性があるときは、更新前の容量を差し引いた集計を読み直します。
+        else -> null
+    }
 
     fun candidate(key: String, candidate: SkkDictionaryCandidate) =
         record("candidate", key, candidate.text, candidate.okuriCondition, candidate.dateExpression.toString(),
@@ -75,9 +93,15 @@ internal class SyncBatch(private val database: SQLiteDatabase, private val revis
             it.bindLong(4, bytes.toLong())
             it.executeInsert() != -1L
         }
-        if (inserted) remaining--
-        else database.execSQL("""UPDATE sync_schedule SET revision=?, deadline=MIN(deadline, ?),
-            estimated_bytes=? WHERE identity=?""", arrayOf(revision, deadline, bytes, id))
+        earliest = earliest?.let { minOf(it, deadline) } ?: deadline
+        bytesUpperBound += bytes
+        if (inserted) {
+            remaining--
+        } else {
+            replaced = true
+            database.execSQL("""UPDATE sync_schedule SET revision=?, deadline=MIN(deadline, ?),
+                estimated_bytes=? WHERE identity=?""", arrayOf(revision, deadline, bytes, id))
+        }
     }
 }
 

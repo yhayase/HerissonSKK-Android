@@ -239,7 +239,6 @@ class SQLiteDictionaryRepository internal constructor(
     }
 
     /** 最新の個人辞書の一見出しだけを更新し、登録・学習候補を先頭へ移します。 */
-    @Synchronized
     fun promotePersonalCandidate(
         key: String,
         candidate: SkkDictionaryCandidate,
@@ -247,7 +246,18 @@ class SQLiteDictionaryRepository internal constructor(
         section: SkkDictionarySection? = null,
         explicitlyRegistered: Boolean = false,
         mayWrite: () -> Boolean = { true },
-    ): DictionarySourceInfo {
+    ): DictionarySourceInfo =
+        promotePersonalCandidateWithSchedule(key, candidate, historyTarget, section, explicitlyRegistered, mayWrite).first
+
+    @Synchronized
+    internal fun promotePersonalCandidateWithSchedule(
+        key: String,
+        candidate: SkkDictionaryCandidate,
+        historyTarget: PredictionHistoryTarget?,
+        section: SkkDictionarySection?,
+        explicitlyRegistered: Boolean,
+        mayWrite: () -> Boolean,
+    ): Pair<DictionarySourceInfo, SyncDeadline?> {
         val incoming = SkkDictionaryEntry(key, listOf(candidate), section ?: SkkDictionarySection.infer(key))
         // 公開されたモデルを直接渡す経路でも、不正な辞書値を永続化しません。
         SkkDictionaryCodec.validate(SkkDictionaryDocument(listOf(incoming), SkkDictionaryEncoding.UTF8))
@@ -267,33 +277,38 @@ class SQLiteDictionaryRepository internal constructor(
                 // 再登録そのものに伴う使用を記録する前に、削除後の通常学習を破棄します。
                 deleteOriginLearning(database, UsageDeletionIdentity(key, candidate.text, candidate.okuriCondition, candidate.dateExpression))
             }
-            historyTarget?.let { recordPredictionUsage(database, it) }
             val syncRevision = database.advanceSyncRevision()
-            if (syncEnabled()) {
+            historyTarget?.let { recordPredictionUsage(database, it, syncRevision) }
+            val schedule = if (syncEnabled()) {
                 val batch = SyncBatch(database, syncRevision, if (explicitlyRegistered) EXPLICIT_DELAY else LEARNING_DELAY)
                 batch.candidate(key, candidate)
                 historyTarget?.let { batch.usage(it) }
-            }
+                batch.reservation()
+            } else null
             if (explicitlyRegistered) {
                 database.trackSyncCandidate(syncRevision, true, key, candidate, retainedSection)
             }
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
             val published = publishNextGeneration(database, current)
             failpoint.hit(DictionaryWritePoint.BEFORE_PUBLICATION)
-            published
+            published to schedule
         }
     }
 
     /** 辞書の全置換を受け取ったときは、置換前の候補を戻さずに使用履歴だけを保存します。 */
     @Synchronized
-    internal fun recordPredictionUsage(target: PredictionHistoryTarget, mayWrite: () -> Boolean) {
+    internal fun recordPredictionUsage(target: PredictionHistoryTarget, mayWrite: () -> Boolean): SyncDeadline? {
         val database = helper.writableDatabase
-        database.inTransaction {
+        return database.inTransaction {
             if (!mayWrite()) throw PersonalDataPolicyRejectedException()
-            recordPredictionUsage(database, target)
             val revision = database.advanceSyncRevision()
-            if (syncEnabled()) SyncBatch(database, revision, LEARNING_DELAY).usage(target)
+            recordPredictionUsage(database, target, revision)
+            val schedule = if (syncEnabled()) SyncBatch(database, revision, LEARNING_DELAY).run {
+                usage(target)
+                reservation()
+            } else null
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
+            schedule
         }
     }
 
@@ -302,7 +317,7 @@ class SQLiteDictionaryRepository internal constructor(
             target.dateExpression.toString(), target.committedText)
 
     /** 入力先へ受理された候補の予測順位を、通常学習と同じトランザクションで更新します。 */
-    private fun recordPredictionUsage(database: SQLiteDatabase, target: PredictionHistoryTarget) {
+    private fun recordPredictionUsage(database: SQLiteDatabase, target: PredictionHistoryTarget, revision: Long) {
         require(target.readingKey.isNotEmpty() && target.templateText.isNotEmpty() && target.committedText.isNotEmpty())
         val current = database.rawQuery(
             "SELECT $COLUMN_USAGE_SEQUENCE FROM $TABLE_METADATA WHERE singleton=1", null,
@@ -321,7 +336,7 @@ class SQLiteDictionaryRepository internal constructor(
             put(COLUMN_LAST_USED_SEQUENCE, next)
             put(COLUMN_DATE_EXPRESSION, if (target.dateExpression) 1 else 0)
         }
-        values.put("delta_revision", Math.addExact(database.syncRevision(), 1L))
+        values.put("delta_revision", revision)
         check(database.insertWithOnConflict(TABLE_USAGE, null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
     }
 
@@ -913,12 +928,13 @@ class SQLiteDictionaryRepository internal constructor(
     internal fun recordPredictionHistory(
         reading: String, surface: String, previousWord: String?, katakana: Boolean,
         suffix: String? = null, opening: Boolean = false, mayWrite: () -> Boolean,
-    ) {
+    ): SyncDeadline? {
         val database = helper.writableDatabase
-        database.inTransaction {
+        return database.inTransaction {
             if (!mayWrite()) throw PersonalDataPolicyRejectedException()
-            database.recordHistory(reading, surface, previousWord, katakana, suffix, opening, syncEnabled())
+            val schedule = database.recordHistory(reading, surface, previousWord, katakana, suffix, opening, syncEnabled())
             failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
+            schedule
         }
     }
 

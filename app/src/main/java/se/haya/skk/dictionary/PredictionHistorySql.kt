@@ -70,11 +70,13 @@ private fun SQLiteDatabase.nextHistorySequence(): Long {
 internal fun SQLiteDatabase.recordHistory(
     reading: String, surface: String, previousWord: String?, katakana: Boolean, suffix: String?, opening: Boolean,
     syncEnabled: Boolean,
-) {
+): SyncDeadline? {
     val revision = advanceSyncRevision()
     val batch = if (syncEnabled) SyncBatch(this, revision, LEARNING_DELAY) else null
     val next = nextHistorySequence()
-    val joined = scalar("SELECT EXISTS(SELECT 1 FROM delta_state WHERE bucket='live')") != 0L
+    val joined by lazy(LazyThreadSafetyMode.NONE) {
+        scalar("SELECT EXISTS(SELECT 1 FROM delta_state WHERE bucket='live')") != 0L
+    }
     fun increment(entry: PredictionHistoryEntry) {
         require(entry.isValid())
         batch?.record("history", reading, surface, entry.previousWord, entry.suffix, entry.opening.toString())
@@ -120,7 +122,7 @@ internal fun SQLiteDatabase.recordHistory(
         ORDER BY sequence DESC, (previous_word='' AND suffix='' AND opening=0) DESC, delta_key DESC, rowid DESC
         LIMIT -1 OFFSET ${PredictionHistoryEntry.MAX_ENTRIES}""", null).use {
         while (it.moveToNext()) {
-            if (joined && !it.isNull(1)) {
+            if (!it.isNull(1) && joined) {
                 val evicted = deltaRow(LIVE, it.getString(1))
                 if (evicted != null) {
                     val prior = historyCutoff(EVICTION)
@@ -132,6 +134,7 @@ internal fun SQLiteDatabase.recordHistory(
             delete("prediction_history", "rowid=?", arrayOf(it.getString(0)))
         }
     }
+    return batch?.reservation()
 }
 
 // historyEntry() が位置で読み取る順序に揃えます。

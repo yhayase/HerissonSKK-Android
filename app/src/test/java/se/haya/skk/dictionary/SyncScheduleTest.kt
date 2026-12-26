@@ -40,9 +40,12 @@ class SyncScheduleTest {
             it.promotePersonalCandidate("かな", candidate, explicitlyRegistered = true)
             assertEquals(1, it.syncSchedule().count)
             assertTrue(it.syncSchedule().earliest!! in start + 900000..System.currentTimeMillis() + 900000)
-            it.recordPredictionHistory("かな", "仮名", "前", false) { true }
-            it.recordPredictionHistory("かな", "仮名", "前", false) { true }
-            assertEquals(3, it.syncSchedule().count)
+            val inserted = it.recordPredictionHistory("かな", "仮名", "前", false) { true }
+            val repeated = it.recordPredictionHistory("かな", "仮名", "前", false) { true }
+            val schedule = it.syncSchedule()
+            assertEquals(3, schedule.count)
+            assertEquals(schedule.reservation(), inserted)
+            assertEquals(schedule.reservation(), repeated)
             it.clearPredictionHistory()
             assertEquals(0L, it.syncSchedule().deadline(start))
         }
@@ -134,11 +137,40 @@ class SyncScheduleTest {
             val start = System.currentTimeMillis()
             repeat(999) { batch.record("履歴", it.toString()) }
             assertTrue(db.syncSchedule().deadline(start)!! > start + 900000)
+            assertEquals(db.syncSchedule().reservation(), batch.reservation())
             batch.record("履歴", "999")
             assertEquals(start + 900000, db.syncSchedule().deadline(start))
+            assertEquals(db.syncSchedule().reservation(), batch.reservation())
+            val explicit = SyncBatch(db, 2, EXPLICIT_DELAY)
+            assertEquals(db.syncSchedule().reservation(), explicit.reservation())
             db.delete("sync_schedule", null, null)
             SyncBatch(db, 2, LEARNING_DELAY).record("候補", "a".repeat(1024 * 1024))
             assertEquals(start + 900000, db.syncSchedule().deadline(start))
+        }
+    }
+
+    @Test fun `同一候補の注釈更新で容量上限が不明なら保存後に集計する`() {
+        context.openOrCreateDatabase(name, Context.MODE_PRIVATE, null).use { db ->
+            db.createSyncSchedule()
+            val annotation = "a".repeat(600 * 1024)
+            val initial = SyncBatch(db, 1, LEARNING_DELAY)
+            initial.record("候補", annotation = annotation)
+            val before = db.syncSchedule()
+            assertEquals(before.reservation(), initial.reservation())
+
+            val sameSize = SyncBatch(db, 2, LEARNING_DELAY)
+            sameSize.record("候補", annotation = annotation)
+            assertNull(sameSize.reservation())
+            assertEquals(before, db.syncSchedule())
+
+            val larger = SyncBatch(db, 3, EXPLICIT_DELAY)
+            larger.record("候補", annotation = "a".repeat(1024 * 1024))
+            assertNull(larger.reservation())
+            val updated = db.syncSchedule()
+            assertEquals(1, updated.count)
+            assertEquals(1024 * 1024L + 32 + "候補".toByteArray().size, updated.bytes)
+            assertTrue(updated.full)
+            assertTrue(updated.earliest!! < before.earliest!!)
         }
     }
 

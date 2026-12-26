@@ -78,11 +78,11 @@ class DictionaryManager(
 ) : Closeable, BasicSkkDictionary {
     private val operations = DictionaryOperationGate(serialExecutor)
     internal var beforeReplace: (() -> Boolean)? = null
-    internal var onLocalChange: () -> Unit = {}
+    internal var onLocalChange: (SyncDeadline?) -> Unit = {}
 
-    private fun notifyLocalChange() {
+    private fun notifyLocalChange(schedule: SyncDeadline? = null) {
         // 同期予約の失敗で確定済みの保存結果を変更しません。
-        runCatching { onLocalChange() }
+        runCatching { onLocalChange(schedule) }
     }
 
     /** ワーカー専用です。通信中も入力由来の保存を受け付けます。 */
@@ -419,7 +419,7 @@ class DictionaryManager(
                 deliver(callback, PersonalWriteResult.Failed(personalWriteFailure(it)))
                 return@execute
             }
-            notifyLocalChange()
+            notifyLocalChange(saved.getOrThrow())
             val loaded = runCatching { buildPublished() }
             if (loaded.isSuccess) publish(loaded.getOrThrow()) else publishRefreshFailure()
             deliver(callback, if (loaded.isSuccess) PersonalWriteResult.Applied else PersonalWriteResult.SavedButNotApplied)
@@ -486,7 +486,7 @@ class DictionaryManager(
                 }
                 if (explicitlyRegistered || acceptedPromotion === promotionEpoch &&
                     !resetAfter(acceptedRevision, key, candidate.text, candidate.okuriCondition, candidate.dateExpression)) {
-                    repository.promotePersonalCandidate(key, candidate, usage, section, explicitlyRegistered, mayWrite)
+                    repository.promotePersonalCandidateWithSchedule(key, candidate, usage, section, explicitlyRegistered, mayWrite).second
                 } else if (usage != null) {
                     repository.recordPredictionUsage(usage, mayWrite)
                 } else {
@@ -506,7 +506,7 @@ class DictionaryManager(
                 deliver(callback, PersonalWriteResult.Failed(reason))
                 return@execute
             }
-            notifyLocalChange()
+            notifyLocalChange(saved.getOrThrow())
             val loaded = runCatching { buildPublished() }
             synchronized(this) {
                 pendingPromotions.remove(promotionId)
