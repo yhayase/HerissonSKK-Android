@@ -134,6 +134,10 @@ internal fun SQLiteDatabase.recordHistory(
     }
 }
 
+// historyEntry() が位置で読み取る順序に揃えます。
+private const val HISTORY_ENTRY_COLUMNS =
+    "h.reading, h.surface, h.previous_word, h.uses, h.sequence, h.katakana, h.suffix, h.opening"
+
 internal fun SQLiteDatabase.readHistory(
     prefix: String, previousWord: String?, exact: Boolean, excludeSuppressed: String,
 ): List<PredictionHistoryEntry> {
@@ -146,7 +150,7 @@ internal fun SQLiteDatabase.readHistory(
     }
     val args = arrayOf(previousWord.orEmpty(), prefix.ifEmpty { previousWord.orEmpty() })
     return rawQuery("""
-        SELECT h.* FROM prediction_history h
+        SELECT $HISTORY_ENTRY_COLUMNS FROM prediction_history h
         WHERE suffix='' AND opening=0 AND previous_word IN ('',?) AND $condition AND $excludeSuppressed
         ORDER BY sequence DESC, reading, surface, previous_word
     """.trimIndent(), args).use { it.readHistoryEntries() }
@@ -154,7 +158,7 @@ internal fun SQLiteDatabase.readHistory(
 
 internal fun SQLiteDatabase.readAllHistory(excludeSuppressed: String): List<PredictionHistoryEntry> =
     rawQuery("""
-        SELECT h.* FROM prediction_history h WHERE $excludeSuppressed
+        SELECT $HISTORY_ENTRY_COLUMNS FROM prediction_history h WHERE $excludeSuppressed
         ORDER BY sequence DESC, reading, surface, previous_word, suffix, opening
         LIMIT ${PredictionHistoryEntry.MAX_ENTRIES}
     """.trimIndent(), null).use { it.readHistoryEntries() }
@@ -165,7 +169,7 @@ internal fun SQLiteDatabase.readKatakanaHistory(
     if (prefix.isEmpty()) return emptyList()
     val readingCondition = if (exact) "reading=?" else "instr(reading,?)=1"
     return rawQuery("""
-        SELECT h.* FROM prediction_history h WHERE katakana=1 AND $readingCondition AND $excludeSuppressed
+        SELECT $HISTORY_ENTRY_COLUMNS FROM prediction_history h WHERE katakana=1 AND $readingCondition AND $excludeSuppressed
         ORDER BY sequence DESC, reading, surface
         LIMIT ${PredictionHistoryEntry.MAX_ENTRIES}
     """.trimIndent(), arrayOf(prefix)).use { it.readHistoryEntries() }

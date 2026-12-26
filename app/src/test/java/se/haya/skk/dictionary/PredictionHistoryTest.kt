@@ -1,6 +1,7 @@
 package se.haya.skk.dictionary
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.Executor
@@ -137,6 +138,26 @@ class PredictionHistoryTest {
                 repo.recordPredictionHistory("かな", "カナ", "前", false, suffix = "直前") { true }
             }
             assertEquals(original, repo.allPredictionHistory(revision))
+        }
+    }
+
+    @Test fun `履歴の読み出しはテーブルの列順と同期用の列に依存しない`() {
+        SQLiteDatabase.create(null).use { db ->
+            db.execSQL("""
+                CREATE TABLE prediction_history (
+                    delta_key TEXT, opening INTEGER, suffix TEXT, katakana INTEGER,
+                    sequence INTEGER, uses INTEGER, previous_word TEXT, surface TEXT, reading TEXT
+                )
+            """.trimIndent())
+            val single = PredictionHistoryEntry("かな", "カナ", count = 3, lastUsedSequence = 18, katakana = true)
+            val contextual = single.copy(count = 2, lastUsedSequence = 19, katakana = false, suffix = "前")
+            db.insertHistory(single)
+            db.insertHistory(contextual)
+            db.execSQL("UPDATE prediction_history SET delta_key='同期用'")
+
+            assertEquals(listOf(single), db.readHistory("か", null, false, "1"))
+            assertEquals(listOf(contextual, single), db.readAllHistory("1"))
+            assertEquals(listOf(single), db.readKatakanaHistory("かな", true, "1"))
         }
     }
 
