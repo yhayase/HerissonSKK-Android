@@ -1,28 +1,62 @@
 ---
 name: herissonskk-github-release
-description: HerissonSKK-AndroidのGitHubリリースで、版番号更新、配布用release APKの署名と照合、注釈付きタグ、添付物の公開を行う。GitHubリリースの準備または公開を依頼されたときに使う。
+description: HerissonSKK-Android の GitHub リリースについて、版の相談、本文・記録の更新、配布用 APK の準備と検証、PR、タグ、公開や途中再開を依頼されたときに使います。Google Play への配信は対象外です。
 ---
 
-# HerissonSKKのGitHubリリース
+# HerissonSKK の GitHub リリース
 
-リポジトリの配布方針は [配布手順](../../../docs/distribution.md)、判定条件は [リリース受入条件](../../../docs/release-acceptance.md) を確認します。版固有の形式は `docs/releases/` の直近の公開記録と、対応するGitHub Releaseを参照します。この手順の配布先は `yhayase/HerissonSKK-Android` のGitHub Releasesです。Google Playへの操作は別の依頼として扱います。
+配布先は `yhayase/HerissonSKK-Android` の GitHub Releases です。[配布手順](../../../docs/distribution.md)と[リリース受入条件](../../../docs/release-acceptance.md)を参照します。対象の版、変更範囲、許可された操作を会話と実際の状態から確認します。
 
-## 準備と検証
+## 依頼範囲と再開位置
 
-1. `git status`、`git remote -v`、GitHubの最新リリース、ブランチ、タグを確認します。版が指定されていない通常の更新では次のパッチ版を使います。既存のタグやリリースに衝突する場合は、実際の状態を調べてから進めます。`git fetch origin main` で取得した `origin/main` から、無関係な変更や未追跡ファイルを含まない作業ツリーに準備用ブランチ `release/<version>` を作ります。直近タグからの差分を依頼範囲と照合し、`app/build.gradle.kts` の `versionName` と `versionCode` を更新してコミットします。
-2. 対象ソースで `python3 scripts/verify-local.py --offline` を実行します。キャッシュが足りなければ、実行環境で許可された方法で解消します。APIごとのテストはこのスクリプトに任せます。各検証で生成された `result.json` で `success` が `true`、`dirty` が `false`、`commit` がビルド対象のコミットIDと一致することを確認し、試験件数と未実施範囲を記録します。条件を満たさない場合は原因を解消して再検証します。利用者の試用は最終署名APKの端末試験と区別して記録します。
-3. Build Tools 35.0.0の `zipalign -P 16 -f 4` で `app/build/outputs/apk/release/app-release-unsigned.apk` を整列し、前版と同じ開発用鍵（通常は `~/.android/debug.keystore` の `androiddebugkey`）で `apksigner sign` します。出力は `build/releases/<version>/HerissonSKK-<version>.apk` に置きます。署名情報は公開証明書の指紋だけを記録します。鍵や認証情報の出力、版管理、添付は避けます。
-4. 署名後に `apksigner verify --verbose --print-certs` でv2／v3と直近公開APKとの証明書一致、`zipalign -c -P 16 4` で整列を確認します。`aapt dump badging`、`aapt dump permissions`、`aapt dump xmltree ... AndroidManifest.xml` で `se.haya.skk`、版番号、SDK、INTERNET権限、debuggable／testOnly、デバッグ・試験専用コンポーネントを確認します。ZIP整合性と署名前後の同梱内容を照合し、署名済みAPKのSHA-256から `SHA256SUMS` を作って検証します。証明書が異なる場合は、従来版からの更新互換性を確認できるまで公開を保留します。
-5. `docs/releases/<version>.md` に変更点、検証対象コミット、配布物の識別情報、検証済みの範囲と未実施の範囲を日本語で記録し、コミットします。準備だけの依頼では、検証済み候補と記録を渡して終了します。
+- **版の相談**では、直近の公開タグと対象ブランチの差分を確認し、版を提案して終了します。版指定のない通常の更新は従来どおり次のパッチ版を使います。
+- **本文の作成・修正・レビュー**では、下記の「本文と記録」だけを扱います。レビューだけならファイルを変更しません。版番号更新、ビルド、プッシュは行いません。
+- **リリース準備**では、ローカルで検証済み APK、チェックサム、本文、記録を用意し、作業ツリー、ブランチ、検証対象、成果物の場所、未確認事項を伝えて終了します。
+- **公開**では、既存の準備結果を照合し、不足する工程から PR、マージ、タグ、下書き、公開の順に進めます。PR 作成まで、下書きまでなどの指定と既存の承認範囲を守ります。
 
-## リリース準備のPR
+準備・公開を始めるときや失敗した操作を再試行するときは、`git status`、`git remote -v`、`git worktree list`、`git fetch origin main`、ローカルとリモートのブランチ・タグ、最新公開版、同じ版の PR（閉じたものも含む）と Release（下書きも含む）を確認します。通信失敗を未作成と判断しません。
 
-公開依頼がある場合は、準備用ブランチだけをプッシュし、`main` 宛てにPRを作成します。`main` への直接プッシュは行いません。PRの最新コミットで必須チェック `Android CI` の成功を確認し、レビュー指摘を解消してから、マージの承認範囲に従ってマージします。承認待ちやCI失敗時はタグ作成・公開に進みません。
+- 公開済みならタグ、本文、添付物を照合し、一致すれば URL を報告して終了します。不一致は報告し、公開物の置換やタグの付け直しは行いません。
+- 下書きやタグがあれば、マージ先と配布物の照合から再開します。下書きは既存の本文と添付物も確認し、欠けたものだけを追加します。別の版や異なる内容の添付物に衝突した場合は公開を止めます。
+- 既存 PR では状態・対象ブランチ・最新コミットを確認し、開いていれば CI とレビュー、マージ済みならマージ先の検証に進みます。未マージのまま閉じた理由を確認せず同じ PR を作り直しません。
+- 作業ツリーや成果物が残っていれば、対象ソース、検証記録、署名済み APK、本文の編集状況を確認して使います。版番号の二重更新や別の作業ツリーへの取り違えを避けます。
 
-## タグと公開
+## 本文と記録
 
-- マージ後に `git fetch origin main` を実行し、`gh pr view <PR番号> --json state,mergeCommit` で `MERGED` とマージ先のコミットIDを確認します。`git merge-base --is-ancestor <マージ先のコミットID> origin/main` で履歴に含まれることを確認します。
-- 検証対象コミットとマージ先のコミットを比較し、差分が当該版のリリース記録だけで、署名済みAPKのSHA-256が記録と一致する場合に既存の配布物を使います。それ以外は公開を保留し、直近の公開タグからの差分が依頼範囲に収まることを再確認してから、ビルド・署名・検証をやり直します。記録の訂正もPRを通し、マージ後に再度照合します。
-- 照合済みのコミットIDを指定して `git tag -a v<version> <マージ先のコミットID> -m "HerissonSKK <version>"` で注釈付きタグを作り、`git push origin refs/tags/v<version>` でそのタグだけを送ります。リモートのタグが照合済みのコミットを指すことを確認します。既存タグの参照先が異なる場合は上書きせず公開を中止します。
-- 日本語の変更点、Android対応範囲、署名・更新互換性、実施／未実施の試験、SHA-256、タグ上のリリース記録へのリンクを本文ファイルにまとめます。`gh release create --verify-tag --draft ... --notes-file <file>` で署名済みAPKと `SHA256SUMS` だけを添付します。GitHubから両方を取得してローカルと照合します。対象の版・変更内容・配布物について公開担当者の最終承認が得られている場合に限り、通常版は `gh release edit v<version> --draft=false --latest` で公開します。承認が未確定なら下書きのまま止めます。
-- 公開URL、タグ、公開状態、添付物をGitHub上で再確認して報告します。途中で失敗した場合は、既存の準備用ブランチ・PR・タグ・下書き・添付物を照合して途中から再開します。
+- **利用者向け本文**は `release-note-writing`（`~/.codex/skills/release-note-writing/SKILL.md`）に従い、主要機能は予備知識のない読者による独立レビューを行います。個人スキルがない環境でも、前版との違い、利用場面、操作例、利用時の注意を実装と照合し、可能なら新しい読者役に本文だけで伝わる内容を確認します。Android 対応範囲、署名と更新互換性、タグ上の記録へのリンクを添えます。利用判断に影響する制約を明記し、試験件数やハッシュの詳細は記録と添付物にまとめます。
+- **技術記録**は `docs/releases/<version>.md` に日本語で残します。直近の記録を参考に、変更点、ビルド環境・対象コミット・作業ツリーの状態、版と SDK、配布物のサイズ・SHA-256、証明書の指紋、試験結果・未実施範囲と判断を記載します。利用者の試用、CI の端末試験、最終署名 APK での試験を区別します。
+- 本文の標準パスは `build/releases/<version>/github-release.md` です。本文を更新するときは、ユーザーが編集した原稿が GitHub の下書きでも別の作業ツリーでも、その編集を優先します。双方に編集があれば差分を突き合わせ、両立しない編集の優先順位が判断できない場合だけ確認します。公開直前に本文を再生成しません。
+- 技術記録の更新先は対象版の準備ブランチがある作業ツリーです。本文と共通の事実だけを反映し、作業用の写しがあれば差分を確認してそろえます。別の開発ブランチには記録を追加しません。
+
+## ローカル準備
+
+1. 新規なら取得した `origin/main` から、無関係な変更や未追跡ファイルを含まない作業ツリーに `release/<version>` を作ります。直近タグからの差分と依頼範囲を照合し、`app/build.gradle.kts` の `versionName` と `versionCode` を更新してコミットします。
+2. `python3 scripts/verify-local.py --offline` を実行します。API 別試験はこのスクリプトに任せます。キャッシュ不足は許可された方法で解消します。対象の `result.json` で成功、未コミット変更なし、対象コミットの一致を確認します。失敗の原因を解消して再検証します。
+3. Build Tools 35.0.0 の `zipalign -P 16 -f 4` で `app/build/outputs/apk/release/app-release-unsigned.apk` を整列し、前版と同じ開発用鍵（通常は `~/.android/debug.keystore` の `androiddebugkey`）で `apksigner sign` します。出力は `build/releases/<version>/HerissonSKK-<version>.apk` です。署名情報は公開証明書の指紋だけを記録し、鍵や認証情報を出力・版管理・添付しません。
+4. 下記の準備時の検査をビルド対象コミットで実行します。成功後に本文と技術記録を用意し、記録だけを別途コミットします。
+
+### 署名済み APK の検査
+
+Python 3.9 以降で実行します。`RESULT` は当該ビルドの `build/reports/local-verification/<run>/result.json`、`PREVIOUS_APK` は直近の GitHub 公開版の APK です。`BUILD_COMMIT` は検証したコミット ID、`MERGE_COMMIT` は PR のマージ先 ID です。`OUT` は署名済み APK を置いたディレクトリです（通常は `build/releases/<version>`）。再ビルド時は既存の APK やチェックサムと混ぜず、新しいディレクトリで検査します。
+
+```sh
+# 準備時のみ、今回の技術記録を作成・訂正する前に実行します。
+python3 scripts/verify-release-apk.py --prepare \
+  --result "$RESULT" --previous-apk "$PREVIOUS_APK" \
+  --target "$BUILD_COMMIT" --output-dir "$OUT"
+
+# マージ後は技術記録を含めて照合します。
+python3 scripts/verify-release-apk.py \
+  --result "$RESULT" --previous-apk "$PREVIOUS_APK" \
+  --target "$MERGE_COMMIT" --output-dir "$OUT"
+```
+
+検査対象はビルドとの対応、前版との更新互換性、v2／v3 署名、16 KiB 整列、マニフェスト、権限、デバッグ・試験用要素の除外、ZIP 整合性と署名前後の内容です。`verification.json` と `SHA256SUMS` を確認します。依存ライブラリなどから追加される権限・コンポーネントは自動判定の対象外もあるため、`merged_permissions`、`merged_declared_permissions`、`merged_components` をマニフェストのマージレポートと照合します。マージ後は今回の実行が成功し、`release_target_commit` がマージ先の ID と一致し、`release_record_checked` が `true` であることを確認します。失敗時に以前の成功記録を流用しません。証明書の不一致や説明できない権限・コンポーネントの変更があれば公開を保留します。
+
+## PR と公開
+
+1. 準備ブランチだけをプッシュし、`pr-writing` に従って `main` 宛てに PR を作成します。直接プッシュはしません。最新コミットで必須チェック `Android CI` の成功を確認し、レビュー指摘を解消して承認範囲内でマージします。承認待ちや CI 失敗時はタグ作成・公開に進みません。
+2. `git fetch origin main` 後に `gh pr view <PR番号> --json state,mergeCommit` で `MERGED` とマージ先の ID を確認し、`git merge-base --is-ancestor <マージ先のID> origin/main` で履歴を確認します。マージ先を `MERGE_COMMIT` にして `--prepare` なしで再検査します。ビルド対象との差分が当該版の技術記録だけで、署名済み APK の SHA-256 がその記録と一致するときだけ流用します。それ以外は変更範囲を確認してビルド・署名・検証をやり直し、記録の訂正も PR 経由で行います。訂正した場合は再開時も訂正 PR のマージ先を照合とタグ作成の対象にします。
+3. `git tag -a v<version> <マージ先のID> -m "HerissonSKK <version>"` で注釈付きタグを作り、`git push origin refs/tags/v<version>` でそのタグだけを送ります。リモートのタグが照合済みのコミットを指すことを確認します。異なるタグは上書きしません。
+4. `gh release create v<version> --verify-tag --draft --title "HerissonSKK <version>" --notes-file <本文ファイル> <署名済みAPK> <SHA256SUMS>` で下書きを作ります。GitHub の本文と編集済み原稿を照合し、添付物が指定の 2 点だけであることを確認します。両方を新しいディレクトリにダウンロードし、ローカルとバイト単位で照合して `sha256sum -c SHA256SUMS` を実行します。
+5. 対象の版・変更内容・配布物について公開担当者の最終承認が得られている場合に限り、通常版は `gh release edit v<version> --draft=false --latest` で公開します。確認済みの版と成果物に対する明示的な公開依頼は承認として扱い、再開時に同じ承認を取り直しません。承認対象が不明な場合は下書きで止めます。公開 URL、タグ、公開状態、添付物を GitHub 上で再確認し、残る未確認事項とともに報告します。
