@@ -3,6 +3,7 @@ package se.haya.skk.core
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.zip.GZIPOutputStream
+import kotlin.random.Random
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -179,7 +180,10 @@ class ScreenPredictionRankerTest {
         val second = skk("か", "華", used = 2)
         val fourth = skk("か", "可", used = 1)
         val skk = listOf(first, second, skk("か", "仮"), fourth, skk("か", "嘉", used = 1))
-        val result = model.rank(ScreenPredictionQuery(ScreenPredictionContext(), "か"), mapOf("か" to skk))
+        val query = ScreenPredictionQuery(ScreenPredictionContext(), "か")
+        val sources = mapOf("か" to skk)
+        val result = model.rankIndexed(query, sources, HistoryIndex(emptyList()).view)
+        assertEquals(model.rank(query, sources).items, result.items)
         assertSame(first, result.items.first().skk)
         assertSame(second, result.items[1].skk)
         assertTrue(result.items.indexOfFirst { it.skk === fourth } <= 3)
@@ -247,11 +251,12 @@ class ScreenPredictionRankerTest {
             PredictionHistoryEntry("あす", "(skk-current-date)", count = 9999),
         )
         val context = ScreenPredictionContext().afterCommit("名")
-        val scored = model.rank(ScreenPredictionQuery(context, "あ"), history = history)
+        val index = HistoryIndex(history)
+        val scored = model.rankIndexed(ScreenPredictionQuery(context, "あ"), emptyMap(), index.view)
         assertEquals(listOf("朝", "あ", "アト", "亜", "阿"), scored.items.map { it.surface })
-        val exact = model.rank(ScreenPredictionQuery(context, "あと"), history = history)
+        val exact = model.rankIndexed(ScreenPredictionQuery(context, "あと"), emptyMap(), index.view)
         assertEquals(listOf("アト"), exact.items.map { it.surface })
-        val zero = model.rank(ScreenPredictionQuery(context), history = history)
+        val zero = model.rankIndexed(ScreenPredictionQuery(context), emptyMap(), index.view)
         assertFalse(zero.items.any { it.surface == "アト" })
         assertFalse(zero.items.any { it.surface == "アオ" })
         assertTrue(zero.items.any { it.surface == "朝" })
@@ -366,6 +371,103 @@ class ScreenPredictionRankerTest {
         val query = ScreenPredictionQuery(ScreenPredictionContext(), oversized)
         assertTrue(query.prefixes.isEmpty())
         assertTrue(asset.rank(query).items.isEmpty())
+    }
+
+    @Test
+    fun `履歴差分を繰り返し反映しても全件からの再構築と同じ候補を返す`() {
+        val model = model(
+            "L\tあ\tあ\thira\t2\t1",
+            "L\tあ\t亜\tkanji\t12\t3",
+            "L\tあが\t吾賀\tkanji\t1\t0",
+            "T\ta:𠮷\tあ\t亜\t4",
+            "T\ts:が𠮷\tあ\t亜\t6",
+        )
+        val templates = listOf(
+            PredictionHistoryEntry("あ", "亜"),
+            PredictionHistoryEntry("あ", "亜", previousWord = "𠮷"),
+            PredictionHistoryEntry("あ", "亜", suffix = "が𠮷"),
+            PredictionHistoryEntry("あ", "亜", opening = true),
+            PredictionHistoryEntry("あ", "ア"),
+            PredictionHistoryEntry("あが", "吾賀"),
+            PredictionHistoryEntry("あが", "吾賀", suffix = "𠮷"),
+            PredictionHistoryEntry("あがr", "上がる"),
+            PredictionHistoryEntry("あと", "アト", katakana = true),
+            PredictionHistoryEntry("あす", "(skk-current-date)"),
+            PredictionHistoryEntry("あどれす#", "住所"),
+            PredictionHistoryEntry("あどれす", "住所#0"),
+            PredictionHistoryEntry("あお", "空 白"),
+        )
+        val rows = templates.withIndex().associate { (id, row) -> id to row }.toMutableMap()
+        val index = HistoryIndex(rows.values.toList())
+        val random = Random(61)
+        val context = ScreenPredictionContext().afterCommit("が").afterCommit("𠮷")
+        val sources = mapOf("あ" to listOf(skk("あ", "登録", registration = true), skk("あ", "亜", used = 3)))
+        val queries = listOf(
+            ScreenPredictionQuery(context, "あ"),
+            ScreenPredictionQuery(context, "あ", direct = true),
+            ScreenPredictionQuery(context),
+            ScreenPredictionQuery(context.afterCommit("。")),
+            ScreenPredictionQuery(context.afterDirectKana("あ"), "k", direct = true, alternativePrefixes = listOf("が")),
+            ScreenPredictionQuery(ScreenPredictionContext(), "あと"),
+        )
+        val options = listOf(
+            PredictionOptions.EXTENDED,
+            PredictionOptions.EXTENDED.copy(katakana = false),
+            PredictionOptions.EXTENDED.copy(context = false, learning = false),
+            PredictionOptions.EXTENDED.copy(vocabulary = false, learning = false),
+            PredictionOptions.TRADITIONAL,
+        )
+        repeat(80) {
+            val removals = rows.keys.shuffled(random).take(random.nextInt(3)).mapNotNull(rows::remove)
+            val upserts = templates.indices.shuffled(random).take(random.nextInt(4)).map { id ->
+                val template = templates[id]
+                val row = template.copy(
+                    lastUsedSequence = random.nextLong(8),
+                    count = if (random.nextBoolean()) Int.MAX_VALUE else random.nextInt(1, 20),
+                    katakana = template.katakana || id == 4 && random.nextBoolean(),
+                )
+                rows[id] = row
+                row
+            }
+            assertTrue(index.applyDelta(upserts, removals))
+            val history = rows.values.toList()
+            val rebuilt = HistoryIndex(history).view
+            for (query in queries) for (mode in options) {
+                val configured = query.copy(options = mode)
+                val expected = model.rank(configured, sources, history)
+                for (view in listOf(index.view, rebuilt)) {
+                    val actual = model.rankIndexed(configured, sources, view)
+                    assertEquals(expected.items, actual.items)
+                    assertEquals(expected.zeroKind, actual.zeroKind)
+                    assertEquals(expected.hasMore, actual.hasMore)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `使用時点の同順位を保ち削除後も Unicode 順でページを返す`() {
+        val model = model("L\tあ\t亜\tkanji\t1\t0")
+        val latest = PredictionHistoryEntry("あ", "甲", lastUsedSequence = Long.MAX_VALUE)
+        val tied = latest.copy(surface = "乙")
+        val rows = List(PredictionQuery.MAX_RESULTS + 1) { i ->
+            PredictionHistoryEntry("あ", String(Character.toChars(0x20000 + i)))
+        } + PredictionHistoryEntry("あ", "豈") + latest + tied
+        val index = HistoryIndex(rows)
+        val options = PredictionOptions(learning = true)
+        val query = ScreenPredictionQuery(ScreenPredictionContext(), "あ", options = options)
+        assertEquals(Long.MAX_VALUE, index.view.clock(false, false, emptySet()))
+        assertTrue(index.applyDelta(emptyList(), listOf(latest)))
+        assertEquals(Long.MAX_VALUE, index.view.clock(false, false, emptySet()))
+        assertFalse(index.applyDelta(listOf(tied.copy(count = 9)), listOf(latest)))
+        assertEquals(tied, index.view.frequency(false)[HistoryTerm("あ", "乙")])
+        assertTrue(index.applyDelta(emptyList(), listOf(tied)))
+        assertEquals(0L, index.view.clock(false, false, emptySet()))
+        val result = model.rankIndexed(query, emptyMap(), index.view)
+        assertTrue(result.hasMore)
+        assertEquals("豈", result.items.first().surface)
+        assertEquals(model.rank(query, history = rows.dropLast(2)).items,
+            (result.items.indices step 4).flatMap { result.page(it, 4) })
     }
 
     private fun skk(reading: String, text: String, registration: Boolean = false, used: Long? = null): PredictionCandidate {

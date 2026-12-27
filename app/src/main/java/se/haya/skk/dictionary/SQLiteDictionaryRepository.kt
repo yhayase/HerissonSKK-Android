@@ -71,6 +71,16 @@ internal data class DictionaryReadStats(
     val fullSnapshotReads: Long,
 )
 
+/** 確定した履歴の可視行の差分です。使用順を詰め直した場合は再読み込みが必要です。 */
+internal data class HistoryDelta(
+    val baseRevision: Long,
+    val targetRevision: Long,
+    val upserts: List<PredictionHistoryEntry>,
+    val removed: List<PredictionHistoryEntry>,
+    val invalidate: Boolean,
+    val syncDeadline: SyncDeadline?,
+)
+
 /** 候補行を読まずに固定する公開世代です。 */
 data class DictionaryMetadata(
     val sources: List<DictionarySourceInfo>,
@@ -931,11 +941,34 @@ class SQLiteDictionaryRepository internal constructor(
     ): SyncDeadline? {
         val database = helper.writableDatabase
         return database.inTransaction {
-            if (!mayWrite()) throw PersonalDataPolicyRejectedException()
-            val schedule = database.recordHistory(reading, surface, previousWord, katakana, suffix, opening, syncEnabled())
-            failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
-            schedule
+            writePredictionHistory(database, reading, surface, previousWord, katakana, suffix, opening, mayWrite)
         }
+    }
+
+    @Synchronized
+    internal fun recordPredictionHistoryDelta(
+        reading: String, surface: String, previousWord: String?, katakana: Boolean,
+        suffix: String? = null, opening: Boolean = false, mayWrite: () -> Boolean,
+    ): HistoryDelta {
+        val database = helper.writableDatabase
+        return database.inTransaction {
+            val baseRevision = readRevision(database)
+            val capture = HistoryDeltaCapture(UNSUPPRESSED_HISTORY)
+            val schedule = writePredictionHistory(database, reading, surface, previousWord, katakana, suffix, opening, mayWrite, capture)
+            HistoryDelta(baseRevision, Math.addExact(baseRevision, 1L), capture.upserts,
+                capture.removed.toList(), capture.invalidate, schedule)
+        }
+    }
+
+    private fun writePredictionHistory(
+        database: SQLiteDatabase,
+        reading: String, surface: String, previousWord: String?, katakana: Boolean,
+        suffix: String?, opening: Boolean, mayWrite: () -> Boolean, capture: HistoryDeltaCapture? = null,
+    ): SyncDeadline? {
+        if (!mayWrite()) throw PersonalDataPolicyRejectedException()
+        val schedule = database.recordHistory(reading, surface, previousWord, katakana, suffix, opening, syncEnabled(), capture)
+        failpoint.hit(DictionaryWritePoint.AFTER_ROWS_CHANGED)
+        return schedule
     }
 
     @Synchronized

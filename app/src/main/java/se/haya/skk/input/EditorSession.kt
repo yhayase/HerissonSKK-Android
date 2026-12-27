@@ -130,7 +130,10 @@ class EditorSession(
         touchCandidatePageCapacityProvider = touchCandidatePageCapacityProvider,
         physicalPredictionPageCapacityProvider = physicalPredictionPageCapacityProvider,
         initialMode = initialMode)
+    private var predictionPublication = predictionDictionary.predictionPublication
     var view = BasicSkkView(null, null, null)
+        // 辞書更新の通知が入力スレッドに届く前も、旧版の候補を表示しません。
+        get() = if (field.prediction != null && !isPredictionPublicationCurrent()) field.copy(prediction = null) else field
         private set
     var notice: String? = null
         private set
@@ -917,6 +920,7 @@ class EditorSession(
 
     private fun handleReady(action: BasicSkkAction, afterAcknowledgment: ((() -> Unit) -> Unit)? = null,
         fromCandidateRow: Boolean = false): Boolean {
+        if (!isPredictionPublicationCurrent()) refreshPredictionDictionary()
         if (view.prediction?.physical == true &&
             (action == BasicSkkAction.NextCandidatePage || action == BasicSkkAction.PreviousCandidatePage)) {
             // 画面の矢印でも、同じ予測結果を送ります。
@@ -1036,6 +1040,7 @@ class EditorSession(
         publishEditState(invalidate = true)
         val deleteCommittedCandidate = action == BasicSkkAction.Backspace &&
             engine.state.registrationDepth == 0 && view.candidate?.menu?.isEmpty() == true
+        if (screenTap != null && !isPredictionPublicationCurrent()) return true
         val result = engine.dispatch(action)
         val handled = applyResult(result,
             afterAcknowledgment?.takeIf { result.commit == null || action is BasicSkkAction.Text },
@@ -1411,6 +1416,7 @@ class EditorSession(
     /** 辞書公開版の変更後に、現在の読みだけを新しい版へ問い合わせ直します。 */
     fun refreshPredictionDictionary() {
         if (!active || failed) return
+        predictionPublication = predictionDictionary.predictionPublication
         predictionRevision.updateAndGet { it.copy(dictionary = it.dictionary + 1) }
         predictionDictionary.invalidateRevision()
         physicalSelection = null
@@ -1420,9 +1426,13 @@ class EditorSession(
         schedulePredictionFirstPageGrowth(notifyPublished = true)
     }
 
+    private fun isPredictionPublicationCurrent() =
+        predictionPublication === predictionDictionary.predictionPublication
+
     private fun refreshPredictionIfCurrent(revision: AsyncPredictionRevision) {
-        if (!active || failed || predictionRevision.get() != revision) return
+        if (!active || failed || predictionRevision.get() != revision || !isPredictionPublicationCurrent()) return
         if (!refreshPredictionStateOnly()) return
+        if (!isPredictionPublicationCurrent()) return
         onStateChanged()
         schedulePredictionFirstPageGrowth()
     }
@@ -1437,7 +1447,7 @@ class EditorSession(
 
     // 辞書待ちの操作は再試行まで以前の読みを保持するため、後続入力まで処理してから広げます。
     private fun canGrowPredictionFirstPage() = active && !failed && !dictionaryReadPending &&
-        queuedDictionaryOperations.isEmpty() && engine.canExtendPredictionFirstPage()
+        isPredictionPublicationCurrent() && queuedDictionaryOperations.isEmpty() && engine.canExtendPredictionFirstPage()
 
     private fun schedulePredictionFirstPageGrowth(notifyPublished: Boolean = false) {
         if (predictionGrowthPosted || !canGrowPredictionFirstPage()) return
@@ -1449,6 +1459,7 @@ class EditorSession(
                 predictionGrowthPosted = false
                 if (!canGrowPredictionFirstPage()) return@execute
                 val updated = engine.extendPredictionFirstPage()
+                if (!isPredictionPublicationCurrent()) return@execute
                 if (updated.prediction !== view.prediction) {
                     view = updated
                     publishEditState()

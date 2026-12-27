@@ -250,7 +250,7 @@ diff --git a/app/src/main/java/se/haya/skk/SkkInputMethodService.kt b/app/src/ma
 diff --git a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt b/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt
 --- a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt
 +++ b/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt
-@@ -96,7 +96,7 @@
+@@ -114,7 +114,7 @@
          }
          if (startWorker) {
              try {
@@ -259,24 +259,24 @@ diff --git a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt b/
              } catch (_: RejectedExecutionException) {
                  synchronized(this) {
                      workerRunning = false
-@@ -137,10 +137,12 @@
+@@ -159,10 +159,12 @@
                  }
                  Work(latest, PredictionCancellation()).also { running = it }
              }
 -            val result = try {
--                work.cancellation.run { load(work.demand.query) }
+-                work.cancellation.run { load(work) }
 -            } catch (_: PredictionCancelledException) {
 -                null
 +            val result = se.haya.skk.PredictionMeasurement.work(work.demand.query.screen?.prefixes?.size ?: 0) {
 +                try {
-+                    work.cancellation.run { load(work.demand.query) }
++                    work.cancellation.run { load(work) }
 +                } catch (_: PredictionCancelledException) {
 +                    null
 +                }
              }
              var notify: Demand? = null
              val continueRunning = synchronized(this) {
-@@ -240,7 +242,10 @@
+@@ -268,7 +270,10 @@
          val skk = linkedMapOf<String, List<PredictionCandidate>>()
          var budgetFailure: PredictionSearchResult.Indeterminate? = null
          val empty = if (screen.direct && searches.size > 1) {
@@ -288,12 +288,26 @@ diff --git a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt b/
          } else emptySet()
          for ((prefix, search) in searches) {
              if (search in empty) continue
-@@ -269,14 +274,14 @@
+@@ -294,6 +299,9 @@
+     ): ScreenPredictionResult {
+         val ranker = loadScreenRanker()
+         if (!predictionHistoryAllowed || !screen.options.enabled || prefixes.isEmpty()) return ranker.rank(screen, skk)
+-        return reads.read { rankWithPredictionHistory(ranker, screen, skk) }
++        return reads.read {
++            se.haya.skk.PredictionMeasurement.historyCall()
++            rankWithPredictionHistory(ranker, screen, skk)
++        }
+             ?: ranker.rank(screen, skk, loadScreenHistory(screen, prefixes, reads))
+     }
+@@ -308,14 +316,20 @@
+     }
  
      private fun loadScreenHistory(screen: ScreenPredictionQuery, prefixes: List<String>, reads: RequestReads): List<PredictionHistoryEntry> {
-         if (!predictionHistoryAllowed || !screen.options.enabled || prefixes.isEmpty()) return emptyList()
 -        reads.read { allPredictionHistory() }?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
-+        reads.read { se.haya.skk.PredictionMeasurement.historyCall(); allPredictionHistory() }?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
++        reads.read {
++            se.haya.skk.PredictionMeasurement.historyCall()
++            allPredictionHistory()
++        }?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
  
          val previousWord = screen.context.previousWord.takeIf { screen.options.context }
          val entries = LinkedHashSet<PredictionHistoryEntry>()
@@ -301,11 +315,14 @@ diff --git a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt b/
              PredictionCancellation.check()
              if (prefix.isEmpty() && previousWord == null) continue
 -            val rows = reads.read { predictionHistory(prefix, previousWord, exact = false) }
-+            val rows = reads.read { se.haya.skk.PredictionMeasurement.historyCall(); predictionHistory(prefix, previousWord, exact = false) }
++            val rows = reads.read {
++                se.haya.skk.PredictionMeasurement.historyCall()
++                predictionHistory(prefix, previousWord, exact = false)
++            }
              for (entry in rows) {
                  PredictionCancellation.check()
                  entries.add(entry)
-@@ -317,7 +322,9 @@
+@@ -356,7 +370,9 @@
          val perPrefixChars = (query.totalResultCharsLimit / prefixes.size.coerceAtLeast(1)).coerceAtLeast(1)
          for (prefix in prefixes) {
              PredictionCancellation.check()
@@ -316,16 +333,16 @@ diff --git a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt b/
                  prefix = prefix,
                  alternativePrefixes = emptyList(),
                  workLimit = perPrefixWork,
-@@ -346,7 +353,7 @@
+@@ -385,7 +401,7 @@
  
      private fun postReady(demand: Demand) {
          try {
 -            callbackExecutor.execute {
 +            se.haya.skk.PredictionMeasurement.execute(callbackExecutor) {
-                 val current = currentRevision()
                  val valid = synchronized(this) {
-                     active && latestDemand == demand && current == demand.revision &&
-@@ -403,6 +410,8 @@
+                     active && latestDemand == demand && isCurrent(demand) &&
+                         cache.containsKey(demand.key)
+@@ -441,6 +457,8 @@
          const val MAX_DEFERRED_RETRIES = 256
          const val MAX_ENTRIES = 8
          const val MAX_RETAINED_CHARS = 512L * 1024

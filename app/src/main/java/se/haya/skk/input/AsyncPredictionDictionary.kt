@@ -60,9 +60,25 @@ internal class AsyncPredictionDictionary(
     override fun katakanaPredictionHistory(prefix: String, exact: Boolean) =
         if (predictionHistoryAllowed) delegate.katakanaPredictionHistory(prefix, exact) else emptyList()
 
-    private data class CacheKey(val dictionaryRevision: Long, val query: PredictionQuery)
-    private data class Demand(val revision: AsyncPredictionRevision, val query: PredictionQuery) {
-        val key = CacheKey(revision.dictionary, query)
+    override fun predictionUsage(target: PredictionHistoryTarget) =
+        if (predictionHistoryAllowed) delegate.predictionUsage(target) else null
+
+    override fun rankWithPredictionHistory(
+        ranker: ScreenPredictionRanker,
+        query: ScreenPredictionQuery,
+        skk: Map<String, List<PredictionCandidate>>,
+    ): ScreenPredictionResult? =
+        if (predictionHistoryAllowed && query.options.enabled) delegate.rankWithPredictionHistory(ranker, query, skk)
+        else null
+
+    private class Publication(val token: Any?) {
+        override fun equals(other: Any?) = other is Publication && token === other.token
+        override fun hashCode() = System.identityHashCode(token)
+    }
+
+    private data class CacheKey(val dictionaryRevision: Long, val publication: Publication, val query: PredictionQuery)
+    private data class Demand(val revision: AsyncPredictionRevision, val publication: Publication, val query: PredictionQuery) {
+        val key = CacheKey(revision.dictionary, publication, query)
     }
     private data class Cached(val result: PredictionSearchResult, val chars: Long)
 
@@ -78,7 +94,8 @@ internal class AsyncPredictionDictionary(
         @Synchronized get() = AsyncPredictionCacheStats(cache.size, retainedChars)
 
     override fun predict(query: PredictionQuery): PredictionSearchResult {
-        val demand = Demand(currentRevision(), if (query.screen == null) query else query.copy(limit = PredictionQuery.MAX_RESULTS))
+        val requested = if (query.screen == null) query else query.copy(limit = PredictionQuery.MAX_RESULTS)
+        val demand = Demand(currentRevision(), Publication(predictionPublication), requested)
         var startWorker = false
         val obsolete = synchronized(this) {
             if (!active) return unavailable()
@@ -88,6 +105,7 @@ internal class AsyncPredictionDictionary(
         obsolete?.cancel()
         synchronized(this) {
             if (!active) return unavailable()
+            if (!isCurrent(demand)) return pending()
             cache[demand.key]?.let { return firstResults(it.result, query.limit) }
             if (!workerRunning) {
                 workerRunning = true
@@ -100,7 +118,7 @@ internal class AsyncPredictionDictionary(
             } catch (_: RejectedExecutionException) {
                 synchronized(this) {
                     workerRunning = false
-                    if (active && latestDemand == demand) put(demand.key, unavailable())
+                    if (active && latestDemand == demand && isCurrent(demand)) put(demand.key, unavailable())
                 }
                 return unavailable()
             }
@@ -108,9 +126,13 @@ internal class AsyncPredictionDictionary(
         // 同期実行する試験用Executorでは、executeから戻る前に読込が完了する場合があります。
         return synchronized(this) {
             if (!active) unavailable()
+            else if (!isCurrent(demand)) pending()
             else cache[demand.key]?.let { firstResults(it.result, query.limit) } ?: pending()
         }
     }
+
+    private fun isCurrent(demand: Demand) =
+        currentRevision() == demand.revision && predictionPublication === demand.publication.token
 
     private fun firstResults(result: PredictionSearchResult, limit: Int) =
         if (result is PredictionSearchResult.Ready && result.items.size > limit) {
@@ -130,7 +152,7 @@ internal class AsyncPredictionDictionary(
         while (true) {
             val work = synchronized(this) {
                 val latest = latestDemand
-                if (!active || latest == null || latest.revision != currentRevision() ||
+                if (!active || latest == null || !isCurrent(latest) ||
                     cache.containsKey(latest.key)) {
                     workerRunning = false
                     return
@@ -138,20 +160,19 @@ internal class AsyncPredictionDictionary(
                 Work(latest, PredictionCancellation()).also { running = it }
             }
             val result = try {
-                work.cancellation.run { load(work.demand.query) }
+                work.cancellation.run { load(work) }
             } catch (_: PredictionCancelledException) {
                 null
             }
             var notify: Demand? = null
             val continueRunning = synchronized(this) {
-                val current = currentRevision()
                 running = null
                 val latest = latestDemand
-                if (active && result != null && latest == work.demand && current == latest.revision) {
+                if (active && result != null && latest == work.demand && isCurrent(latest)) {
                     put(latest.key, result)
                     notify = latest
                 }
-                val needsAnother = active && latest != null && current == latest.revision &&
+                val needsAnother = active && latest != null && isCurrent(latest) &&
                     !cache.containsKey(latest.key) && (result == null || latest != work.demand)
                 workerRunning = needsAnother
                 needsAnother
@@ -161,40 +182,47 @@ internal class AsyncPredictionDictionary(
         }
     }
 
-    private class RequestReads {
+    private inner class RequestReads(private val work: Work) {
         private var retries = 0
+
+        fun checkCurrent() {
+            if (!isCurrent(work.demand)) work.cancellation.cancel()
+            PredictionCancellation.check()
+        }
 
         // 一つの辞書操作だけを再試行し、解決済みの別の読みを再検索しません。
         fun <T> read(block: () -> T): T {
             while (true) {
-                PredictionCancellation.check()
+                checkCurrent()
                 try {
-                    return block()
+                    return block().also { checkCurrent() }
                 } catch (pending: DeferredDictionaryReadException) {
                     if (++retries >= MAX_DEFERRED_RETRIES) throw IllegalStateException("辞書読込の再試行上限")
-                    PredictionCancellation.check()
+                    checkCurrent()
                     pending.load()
-                    PredictionCancellation.check()
+                    checkCurrent()
                 }
             }
         }
     }
 
-    private fun load(query: PredictionQuery): PredictionSearchResult {
+    private fun load(work: Work): PredictionSearchResult {
+        val query = work.demand.query
         val scope = DictionaryReadScope()
-        val reads = RequestReads()
+        val reads = RequestReads(work)
         return try {
             val result = scope.run {
                 if (query.screen == null) loadAllPrefixes(query, reads) else loadBoundedScreenPrediction(query, reads)
             }
+            reads.checkCurrent()
             if (result == pending()) unavailable() else result
         } catch (cancelled: PredictionCancelledException) {
             throw cancelled
         } catch (_: RuntimeException) {
-            PredictionCancellation.check()
+            reads.checkCurrent()
             unavailable()
         } catch (_: IOException) {
-            PredictionCancellation.check()
+            reads.checkCurrent()
             unavailable()
         } finally {
             scope.close()
@@ -225,7 +253,7 @@ internal class AsyncPredictionDictionary(
         val screen = checkNotNull(query.screen)
         if (screen.typed.isEmpty()) {
             if (!screen.options.continuation) return PredictionSearchResult.ConfirmedEmpty
-            val ranked = loadScreenRanker().rank(screen, history = loadScreenHistory(screen, listOf(""), reads))
+            val ranked = rankScreen(screen, emptyMap(), listOf(""), reads)
             val kind = ranked.zeroKind
             val show = kind == ScreenPredictionZeroKind.CONTEXT || kind == ScreenPredictionZeroKind.SENTENCE_OPENING
             return if (show) ranked.asSearchResult() else PredictionSearchResult.ConfirmedEmpty
@@ -254,8 +282,20 @@ internal class AsyncPredictionDictionary(
             }
         }
         PredictionCancellation.check()
-        val ranked = loadScreenRanker().rank(screen, skk, loadScreenHistory(screen, prefixes, reads)).asSearchResult()
+        val ranked = rankScreen(screen, skk, prefixes, reads).asSearchResult()
         return if (ranked == PredictionSearchResult.ConfirmedEmpty) budgetFailure ?: ranked else ranked
+    }
+
+    private fun rankScreen(
+        screen: ScreenPredictionQuery,
+        skk: Map<String, List<PredictionCandidate>>,
+        prefixes: List<String>,
+        reads: RequestReads,
+    ): ScreenPredictionResult {
+        val ranker = loadScreenRanker()
+        if (!predictionHistoryAllowed || !screen.options.enabled || prefixes.isEmpty()) return ranker.rank(screen, skk)
+        return reads.read { rankWithPredictionHistory(ranker, screen, skk) }
+            ?: ranker.rank(screen, skk, loadScreenHistory(screen, prefixes, reads))
     }
 
     private fun loadScreenRanker(): ScreenPredictionRanker {
@@ -268,7 +308,6 @@ internal class AsyncPredictionDictionary(
     }
 
     private fun loadScreenHistory(screen: ScreenPredictionQuery, prefixes: List<String>, reads: RequestReads): List<PredictionHistoryEntry> {
-        if (!predictionHistoryAllowed || !screen.options.enabled || prefixes.isEmpty()) return emptyList()
         reads.read { allPredictionHistory() }?.let { return it.take(PredictionHistoryEntry.MAX_ENTRIES) }
 
         val previousWord = screen.context.previousWord.takeIf { screen.options.context }
@@ -347,9 +386,8 @@ internal class AsyncPredictionDictionary(
     private fun postReady(demand: Demand) {
         try {
             callbackExecutor.execute {
-                val current = currentRevision()
                 val valid = synchronized(this) {
-                    active && latestDemand == demand && current == demand.revision &&
+                    active && latestDemand == demand && isCurrent(demand) &&
                         cache.containsKey(demand.key)
                 }
                 if (valid) onReady(demand.revision, demand.query)
