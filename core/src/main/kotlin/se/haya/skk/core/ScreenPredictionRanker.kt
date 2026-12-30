@@ -150,7 +150,17 @@ class ScreenPredictionRanker private constructor(
             firstInView: Int = 0,
         ) {
             PredictionCancellation.check()
-            if (term.surface == view.directText || term.surface in pool) return
+            if (term.surface == view.directText) return
+            val previous = pool[term.surface]
+            if (previous != null) {
+                if (previous.candidate.skk?.candidate?.predictionOnlySource == true &&
+                    source?.candidate?.predictionOnlySource != true && previous.candidate.reading == term.reading &&
+                    previous.candidate.replaceLength == view.replaceLength
+                ) {
+                    pool[term.surface] = previous.copy(candidate = previous.candidate.copy(skk = source))
+                }
+                return
+            }
             val id = ids[term]
             val word = id?.let(words::get)
             var anchor = 0.0
@@ -190,6 +200,7 @@ class ScreenPredictionRanker private constructor(
                 val firstInView = pool.size
                 for (source in skk[view.prefix].orEmpty().take(PredictionQuery.MAX_RESULTS)) {
                     if (source.candidate.dateExpression || source.historyTarget.dateExpression) continue
+                    if (source.candidate.predictionOnlySource && (!query.options.vocabulary || query.direct && !query.options.direct)) continue
                     add(HistoryTerm(source.historyTarget.readingKey, source.committedText), view, source, firstInView)
                 }
             }

@@ -13,6 +13,35 @@ import org.junit.Test
 class CompleteDictionaryBackupCodecTest {
     private val codec = CompleteDictionaryBackupCodec()
 
+    @Test fun `版8は拡張予測専用の指定を必須にし個人辞書と旧版への指定を拒否する`() {
+        val personal = BackupRecord.Source("personal", "個人", BackupSourceKind.PERSONAL, 0, true, 0)
+        val system = BackupRecord.Source("system", "追加", BackupSourceKind.SYSTEM, 1, false, 0, predictionOnly = true)
+        fun write(version: Int, personalSource: BackupRecord.Source, systemSource: BackupRecord.Source): String {
+            val output = ByteArrayOutputStream()
+            codec.write(sequenceOf(
+                BackupRecord.Header(COMPLETE_DICTIONARY_BACKUP_FORMAT, version, "test"),
+                personalSource, systemSource, BackupRecord.SourceVersion("personal", 0),
+                BackupRecord.SourceVersion("system", 1), BackupRecord.End(2, 0, 0, 2),
+            ), output)
+            return output.toString(Charsets.UTF_8.name())
+        }
+
+        val current = write(8, personal, system)
+        val decoded = mutableListOf<BackupRecord>()
+        codec.validate(current.byteInputStream(), decoded::add)
+        assertEquals(listOf(personal, system), decoded.filterIsInstance<BackupRecord.Source>())
+        val legacy = mutableListOf<BackupRecord>()
+        codec.validate(write(7, personal, system.copy(predictionOnly = false)).byteInputStream(), legacy::add)
+        assertTrue(legacy.filterIsInstance<BackupRecord.Source>().none { it.predictionOnly })
+        for (invalid in listOf(
+            current.replace(",\"predictionOnly\":true", ""),
+            current.replace("\"predictionOnly\":true", "\"predictionOnly\":1"),
+            current.replace("\"predictionOnly\":false", "\"predictionOnly\":true"),
+        )) assertThrows(CompleteDictionaryBackupException::class.java) { codec.validate(invalid.byteInputStream()) {} }
+        assertThrows(CompleteDictionaryBackupException::class.java) { write(7, personal, system) }
+        assertThrows(CompleteDictionaryBackupException::class.java) { write(8, personal.copy(predictionOnly = true), system) }
+    }
+
     @Test fun `予測履歴の偽のカタカナ指定と不正な集計と旧版への混入を拒否する`() {
         val valid = PredictionHistoryEntry("かな", "カナ", lastUsedSequence = 1, katakana = true)
         fun write(entry: PredictionHistoryEntry, version: Int = 6) {

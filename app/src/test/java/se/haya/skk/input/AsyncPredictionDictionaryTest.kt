@@ -42,6 +42,31 @@ class AsyncPredictionDictionaryTest {
         fun runAll() { while (tasks.isNotEmpty()) runNext() }
     }
 
+    @Test fun `同じ読みでも専用辞書の検索範囲ごとに候補ありと確定空を保持する`() {
+        for (firstScope in listOf(false, true)) {
+            val background = QueueExecutor()
+            val callbacks = QueueExecutor()
+            val searched = mutableListOf<Boolean>()
+            val delegate = object : BasicSkkDictionary {
+                override fun lookup(query: DictionaryQuery) = emptyList<DictionaryCandidate>()
+                override fun predict(query: PredictionQuery): PredictionSearchResult {
+                    searched += query.includePredictionOnlySources
+                    return if (query.includePredictionOnlySources) ready(query.prefix) else PredictionSearchResult.ConfirmedEmpty
+                }
+            }
+            AsyncPredictionDictionary(delegate, background, callbacks, { AsyncPredictionRevision(1, 1, 1) }) { _, _ -> }.use { dictionary ->
+                val queries = listOf(firstScope, !firstScope).map { PredictionQuery("かな", includePredictionOnlySources = it) }
+                for (query in queries) {
+                    assertPending(dictionary.predict(query))
+                    background.runAll()
+                }
+                assertEquals(ready("かな"), dictionary.predict(queries.single { it.includePredictionOnlySources }))
+                assertEquals(PredictionSearchResult.ConfirmedEmpty, dictionary.predict(queries.single { !it.includePredictionOnlySources }))
+                assertEquals(listOf(firstScope, !firstScope), searched)
+            }
+        }
+    }
+
     @Test fun `連続する問い合わせを一つの作業へまとめ通常検索は委譲する`() {
         val background = QueueExecutor()
         val callbacks = QueueExecutor()

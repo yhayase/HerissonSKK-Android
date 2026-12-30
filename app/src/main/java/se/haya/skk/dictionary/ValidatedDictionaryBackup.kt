@@ -65,7 +65,7 @@ class ValidatedDictionaryBackup private constructor(
                 val summary = SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
                     db.rawQuery("PRAGMA journal_mode=DELETE", null).use { check(it.moveToFirst()) }
                     db.setForeignKeyConstraintsEnabled(true)
-                    db.execSQL("CREATE TABLE sources(id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, kind INTEGER NOT NULL, generation INTEGER NOT NULL, enabled INTEGER NOT NULL, priority INTEGER NOT NULL)")
+                    db.execSQL("CREATE TABLE sources(id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, kind INTEGER NOT NULL, generation INTEGER NOT NULL, enabled INTEGER NOT NULL, priority INTEGER NOT NULL, prediction_only INTEGER NOT NULL)")
                     db.execSQL("CREATE TABLE candidates(source TEXT NOT NULL REFERENCES sources(id), entry TEXT NOT NULL, ordinal INTEGER NOT NULL, text TEXT NOT NULL, annotation TEXT, okuri TEXT NOT NULL, section TEXT NOT NULL, entry_order INTEGER NOT NULL, annotation_is_personal INTEGER NOT NULL, date_expression INTEGER NOT NULL CHECK(date_expression IN (0,1)), PRIMARY KEY(source,entry,ordinal), UNIQUE(source,entry,text,okuri,date_expression))")
                     db.execSQL("CREATE TABLE suppressions(source TEXT NOT NULL, entry TEXT NOT NULL, text TEXT NOT NULL, okuri TEXT NOT NULL, date_expression INTEGER NOT NULL CHECK(date_expression IN (0,1)), PRIMARY KEY(source,entry,text,okuri,date_expression))")
                     db.execSQL("CREATE TABLE versions(source TEXT PRIMARY KEY NOT NULL, generation INTEGER NOT NULL)")
@@ -80,7 +80,9 @@ class ValidatedDictionaryBackup private constructor(
                                 when (record) {
                                     is BackupRecord.Source -> {
                                         val kind = if (record.kind == BackupSourceKind.PERSONAL) 0 else 1
-                                        db.execSQL("INSERT INTO sources VALUES(?,?,?,?,?,?)", arrayOf<Any?>(record.id, record.name, kind, record.generation, if (record.enabled) 1 else 0, record.order))
+                                        db.execSQL("INSERT INTO sources VALUES(?,?,?,?,?,?,?)", arrayOf<Any?>(
+                                            record.id, record.name, kind, record.generation, if (record.enabled) 1 else 0,
+                                            record.order, if (record.predictionOnly) 1 else 0))
                                         sources += DictionarySourceInfo(
                                             record.id,
                                             record.name,
@@ -89,6 +91,7 @@ class ValidatedDictionaryBackup private constructor(
                                             record.enabled,
                                             record.order,
                                             record.originUrl,
+                                            record.predictionOnly,
                                         )
                                     }
                                     is BackupRecord.Candidate -> db.execSQL("INSERT INTO candidates VALUES(?,?,?,?,?,?,?,?,?,?)", arrayOf<Any?>(record.sourceId, record.entryKey, record.ordinal, record.text, record.annotation, record.okuriCondition ?: "", record.section.serializedName, record.entryOrder, if (record.annotationIsPersonal) 1 else 0, if (record.dateExpression) 1 else 0))

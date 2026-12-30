@@ -336,7 +336,8 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
                 dictionaries.savePersonalCandidate(request.query.readingKey,
                     SkkDictionaryCandidate(request.candidate.text, request.candidate.annotation,
                         request.query.okuri ?: request.candidate.okuriCondition, request.candidate.annotationIsPersonal, request.candidate.dateExpression), learningAllowed,
-                    writeContext.value, request.historyTarget, section = request.candidate.entrySection) { result ->
+                    writeContext.value, request.historyTarget, section = request.candidate.entrySection,
+                    selection = request.candidate.selection) { result ->
                     complete(when (result) {
                         PersonalWriteResult.Applied -> RegistrationSaveOutcome.Applied
                         PersonalWriteResult.SavedButNotApplied -> RegistrationSaveOutcome.SavedButNotApplied
@@ -981,7 +982,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             if ((preview != HardwareKeyMapper.Decoded.Pass || stateDependentPass) &&
                 preview != HardwareKeyMapper.Decoded.QuoteNext &&
                 (preview as? HardwareKeyMapper.Decoded.Action)?.action != BasicSkkAction.Cancel) {
-                return current.deferKey {
+                return current.deferKey((preview as? HardwareKeyMapper.Decoded.Action)?.action) {
                     if (handleConfiguredKey(current, event, replay = true)) true else current.replayUnhandledKey(event)
                 }
             }

@@ -28,6 +28,8 @@ class NumericSkkDictionary(
     private val raw: BasicSkkDictionary,
     private val predictionsIncludeUsage: Boolean = false,
 ) : BasicSkkDictionary {
+    override val conversionScopePublication: Any? get() = raw.conversionScopePublication
+
     override fun complete(query: CompletionQuery): List<String> = raw.complete(query)
 
     override fun predictionUsage(target: PredictionHistoryTarget): Long? = raw.predictionUsage(target)
@@ -73,7 +75,7 @@ class NumericSkkDictionary(
     private fun attachUsage(result: PredictionSearchResult, limit: Int): PredictionSearchResult = when (result) {
         is PredictionSearchResult.Ready -> when (val ranked = rankPredictionCandidates(
             result.items.filterNot { it.candidate.dateExpression || it.historyTarget.dateExpression }
-                .map { it.copy(lastUsedSequence = raw.predictionUsage(it.historyTarget)) }, limit)) {
+                .map { it.copy(lastUsedSequence = if (it.candidate.predictionOnlySource) null else raw.predictionUsage(it.historyTarget)) }, limit)) {
             is PredictionSearchResult.Ready -> ranked.copy(hasMore = ranked.hasMore || result.hasMore)
             else -> ranked
         }

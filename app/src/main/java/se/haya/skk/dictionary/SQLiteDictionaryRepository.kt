@@ -33,6 +33,7 @@ import se.haya.skk.core.predictionCandidateRetainedChars
 import se.haya.skk.core.dictionary.DictionaryUnavailableException
 import se.haya.skk.core.dictionary.DictionaryUnavailableReason
 import se.haya.skk.core.dictionary.CompositeSkkDictionary
+import se.haya.skk.core.dictionary.CandidateSelection
 import se.haya.skk.core.dictionary.SkkDictionaryCandidate
 import se.haya.skk.core.dictionary.SkkDictionaryCodec
 import se.haya.skk.core.dictionary.SkkDictionaryDocument
@@ -52,6 +53,7 @@ data class DictionarySourceInfo(
     val enabled: Boolean,
     val order: Int,
     val originUrl: String? = null,
+    val predictionOnly: Boolean = false,
 )
 
 /** 同じ読み取り時点で固定した個人辞書書き出しと、テキストへ含めない抑止件数です。 */
@@ -267,6 +269,8 @@ class SQLiteDictionaryRepository internal constructor(
         section: SkkDictionarySection?,
         explicitlyRegistered: Boolean,
         mayWrite: () -> Boolean,
+        selection: CandidateSelection? = null,
+        approvedImmutableSources: Map<String, Long> = emptyMap(),
     ): Pair<DictionarySourceInfo, SyncDeadline?> {
         val incoming = SkkDictionaryEntry(key, listOf(candidate), section ?: SkkDictionarySection.infer(key))
         // 公開されたモデルを直接渡す経路でも、不正な辞書値を永続化しません。
@@ -274,6 +278,9 @@ class SQLiteDictionaryRepository internal constructor(
         val database = helper.writableDatabase
         return database.inTransaction {
             if (!mayWrite()) throw PersonalDataPolicyRejectedException()
+            if (!explicitlyRegistered && selection != null) {
+                validateLearningOrigins(database, selection, approvedImmutableSources)
+            }
             val current = requireSource(database, PERSONAL_SOURCE_ID)
             val previous = readEntries(database, PERSONAL_SOURCE_ID, key)
             val retainedSection = previous.firstOrNull()?.section ?: incoming.section
@@ -515,13 +522,14 @@ class SQLiteDictionaryRepository internal constructor(
         database.inTransaction {
             // 個別操作の入れ子トランザクションは外側の確定まで永続化されません。
             if (edits.any { it is DictionarySettingsEdit.ImportSystem || it is DictionarySettingsEdit.RemoveSystem ||
-                    it is DictionarySettingsEdit.SetEnabled || it is DictionarySettingsEdit.SetOrder }) {
+                    it is DictionarySettingsEdit.SetEnabled || it is DictionarySettingsEdit.SetPredictionOnly ||
+                    it is DictionarySettingsEdit.SetOrder }) {
                 check(querySources(database).filter { it.kind == DictionarySourceKind.SYSTEM } == baselineSystems) {
                     "システム辞書は編集開始後に変更されました"
                 }
             }
             var personalChanged = false
-            edits.filterNot { it is DictionarySettingsEdit.SetOrder }.forEach { edit ->
+            edits.forEach { edit ->
                 when (edit) {
                     is DictionarySettingsEdit.ImportSystem -> importSystem(
                         edit.id, edit.name, edit.document, edit.expectedGeneration, edit.originUrl)
@@ -535,8 +543,13 @@ class SQLiteDictionaryRepository internal constructor(
                         personalChanged = true
                     }
                     is DictionarySettingsEdit.SetEnabled -> setSourceEnabled(edit.id, edit.enabled)
-                    is DictionarySettingsEdit.SetOrder -> Unit
+                    is DictionarySettingsEdit.SetPredictionOnly, is DictionarySettingsEdit.SetOrder -> Unit
                 }
+            }
+            edits.filterIsInstance<DictionarySettingsEdit.SetPredictionOnly>().forEach { edit ->
+                val source = requireSource(database, edit.id)
+                require(source.kind == DictionarySourceKind.SYSTEM) { "システム辞書ではありません" }
+                updateSource(database, source.copy(predictionOnly = edit.predictionOnly))
             }
             edits.filterIsInstance<DictionarySettingsEdit.SetOrder>().lastOrNull()?.let { setSystemOrder(it.ids) }
         }
@@ -614,7 +627,7 @@ class SQLiteDictionaryRepository internal constructor(
             }
             val upper = prefixUpperBound(query.prefix)
             for (source in sources) {
-                if (!source.enabled || query.scope == CompletionScope.PERSONAL_ONLY &&
+                if (!source.enabled || source.predictionOnly || query.scope == CompletionScope.PERSONAL_ONLY &&
                     source.kind != DictionarySourceKind.PERSONAL) continue
                 var after: String? = null
                 while (result.size < query.limit) {
@@ -658,7 +671,7 @@ class SQLiteDictionaryRepository internal constructor(
             }
             if (query.scope == CompletionScope.ALL && readAllowFallback(database)) {
                 val storedIds = sources.map { it.id }.toSet()
-                for (source in fallbackSystems.filter { it.enabled && it.id !in storedIds }) {
+                for (source in fallbackSystems.filter { it.enabled && !it.predictionOnly && it.id !in storedIds }) {
                     for (key in source.completionKeys(query.prefix)) {
                         if (result.size >= query.limit) return@inReadTransaction result.toList()
                         charge()
@@ -697,8 +710,12 @@ class SQLiteDictionaryRepository internal constructor(
             PredictionCancellation.check()
             val upper = prefixUpperBound(query.prefix)
             val args = mutableListOf(query.prefix)
-            val upperClause = if (upper == null) "" else " AND entry_key < ?".also { args += upper }
-            val (sourceInfo, fallbacks) = predictionSources(database, expectedRevision, fallbackSystems)
+            val upperClause = if (upper == null) "" else " AND c.$COLUMN_ENTRY_KEY < ?".also { args += upper }
+            val (allSources, fallbackInfo) = predictionSources(database, expectedRevision, fallbackSystems)
+            val sourceInfo = allSources.filter { it.enabled && (query.includePredictionOnlySources || !it.predictionOnly) }
+            val fallbacks = fallbackInfo.filter { it.enabled && (query.includePredictionOnlySources || !it.predictionOnly) }
+            val sourceScope = predictionSourceScope(query.includePredictionOnlySources)
+            val usageScope = predictionUsageScope(query, allSources, fallbacks)
             val collector = PredictionCandidateCollector(query.limit, query.totalResultCharsLimit)
             val distinct = hashSetOf<String>()
             var work = 0
@@ -714,7 +731,8 @@ class SQLiteDictionaryRepository internal constructor(
             // 読みの解決結果を再利用し、履歴順から読み順へ移る場合にも同じ読みを再取得しません。
             val readings = object : LinkedHashMap<String, List<PredictionCandidate>>(64, 0.75f, true) {}
             var cachedChars = 0L
-            val bodies = PredictionReadingBodies(database, query.totalResultCharsLimit, sourceInfo.mapIndexed { index, source -> source.id to index }.toMap())
+            val bodies = PredictionReadingBodies(database, query.totalResultCharsLimit,
+                sourceInfo.mapIndexed { index, source -> source.id to index }.toMap(), sourceScope, usageScope)
             fun prefetch(keys: List<String>) = bodies.prefetch(keys.distinct().filterNot(readings::containsKey), query.workLimit - work)
             fun resolve(key: String): List<PredictionCandidate> {
                 PredictionCancellation.check()
@@ -726,7 +744,8 @@ class SQLiteDictionaryRepository internal constructor(
                 }
                 // 空の辞書も残し、辞書順位と個人辞書世代を読みごとに変えません。
                 val builders = sourceInfo.associate { source ->
-                    source.id to SnapshotBuilder(source.id, source.generation, source.kind == DictionarySourceKind.PERSONAL)
+                    source.id to SnapshotBuilder(source.id, source.generation, source.kind == DictionarySourceKind.PERSONAL,
+                        source.predictionOnly)
                 }
                 bodies.visit(PredictionBodyKind.CANDIDATE, key, query.workLimit - work + 1) { row ->
                     chargeBody(row)
@@ -758,7 +777,8 @@ class SQLiteDictionaryRepository internal constructor(
                     builders.values.filterNot { it.personal }.map { it.asSource() } + fallbacks,
                     hidden, history::get,
                 )
-                val resolved = composite.predictionCandidatesForReading(key, query.abbrev)
+                val resolved = composite.predictionCandidatesForReading(key, query.abbrev,
+                    includePredictionOnlySources = query.includePredictionOnlySources)
                 val chars = resolved.sumOf(::predictionCandidateRetainedChars)
                 if (chars > query.totalResultCharsLimit) throw PredictionReadLimitException(PredictionSearchFailure.RESULT_LIMIT)
                 while (readings.isNotEmpty() && (readings.size >= PredictionQuery.MAX_RESULTS || cachedChars + chars > query.totalResultCharsLimit)) {
@@ -773,12 +793,13 @@ class SQLiteDictionaryRepository internal constructor(
             try {
                 // 使用済み候補の順位は索引の降順で確定します。同一連番の塊は最後まで解決します。
                 val historyComplete = predictionRead(database,
-                    """SELECT $COLUMN_ENTRY_KEY,
+                    """SELECT c.$COLUMN_ENTRY_KEY,
                               CASE WHEN length(CAST($COLUMN_TEMPLATE_TEXT AS BLOB))<=${query.totalResultCharsLimit * 3L} THEN $COLUMN_TEMPLATE_TEXT END,
                               CASE WHEN length(CAST($COLUMN_OKURI AS BLOB))<=${query.totalResultCharsLimit * 3L} THEN $COLUMN_OKURI END,
                               CASE WHEN length(CAST($COLUMN_COMMITTED_TEXT AS BLOB))<=${query.totalResultCharsLimit * 3L} THEN $COLUMN_COMMITTED_TEXT END,
                               $COLUMN_LAST_USED_SEQUENCE
-                         FROM $TABLE_USAGE INDEXED BY prediction_usage_recency WHERE $COLUMN_DATE_EXPRESSION=0 AND $COLUMN_ENTRY_KEY>=?$upperClause
+                         FROM $TABLE_USAGE c INDEXED BY prediction_usage_recency
+                         WHERE c.$COLUMN_DATE_EXPRESSION=0 AND c.$COLUMN_ENTRY_KEY>=?$upperClause$usageScope
                          ORDER BY $COLUMN_LAST_USED_SEQUENCE DESC,$COLUMN_ENTRY_KEY COLLATE BINARY,$COLUMN_COMMITTED_TEXT
                          LIMIT ${query.workLimit + 1}""".trimIndent(), args.toTypedArray(),
                 ) { cursor ->
@@ -810,7 +831,7 @@ class SQLiteDictionaryRepository internal constructor(
                             val committed = cursor.getString(3)
                             charge(key.length.toLong() + text.length + (okuri?.length ?: 0) + committed.length)
                             val target = PredictionHistoryTarget(key, text, okuri, committed)
-                            resolve(key).firstOrNull { it.historyTarget == target }?.let(::add)
+                            resolve(key).firstOrNull { it.historyTarget == target && it.lastUsedSequence == sequence }?.let(::add)
                         }
                         if (ready) check(cursor.moveToPosition(start + keys.size))
                     }
@@ -824,7 +845,7 @@ class SQLiteDictionaryRepository internal constructor(
                 predictionRead(database,
                     """SELECT DISTINCT c.$COLUMN_ENTRY_KEY FROM $TABLE_CANDIDATES c
                          JOIN $TABLE_SOURCES s ON c.$COLUMN_SOURCE_ID=s.$COLUMN_ID
-                         WHERE s.$COLUMN_ENABLED=1 AND c.$COLUMN_DATE_EXPRESSION=0 AND c.$COLUMN_ENTRY_KEY>=?$upperClause
+                         WHERE $sourceScope AND c.$COLUMN_DATE_EXPRESSION=0 AND c.$COLUMN_ENTRY_KEY>=?$upperClause
                          ORDER BY c.$COLUMN_ENTRY_KEY COLLATE BINARY LIMIT ${query.workLimit - work + 1}""".trimIndent(), args.toTypedArray(),
                 ) { cursor ->
                     var ready = cursor.moveToNext()
@@ -876,9 +897,26 @@ class SQLiteDictionaryRepository internal constructor(
         val allSources = querySources(database)
         val storedIds = allSources.map { it.id }.toSet()
         val fallbacks = if (readAllowFallback(database)) {
-            fallbackSystems.filter { it.enabled && it.id !in storedIds }
+            fallbackSystems.filter { it.id !in storedIds }
         } else emptyList()
-        return (allSources.filter { it.enabled } to fallbacks).also { scope?.put(key, it) }
+        return (allSources to fallbacks).also { scope?.put(key, it) }
+    }
+
+    private fun predictionUsageScope(
+        query: PredictionQuery,
+        allSources: List<DictionarySourceInfo>,
+        fallbacks: List<SkkDictionarySource>,
+    ): String {
+        if (allSources.none { it.predictionOnly } ||
+            fallbacks.any { !it.predictionOnly && it.completionKeys(query.prefix).iterator().hasNext() }) return ""
+        // 専用辞書だけに一致する使用記録は候補の順位にも作業上限にも含めません。
+        // 出典のない古い記録や通常辞書にも一致する記録は従来の扱いを維持します。
+        val origin = """SELECT 1 FROM $TABLE_CANDIDATES d
+            JOIN $TABLE_SOURCES s ON d.$COLUMN_SOURCE_ID=s.$COLUMN_ID
+            WHERE d.$COLUMN_ENTRY_KEY=c.$COLUMN_ENTRY_KEY AND d.$COLUMN_TEXT=c.$COLUMN_TEMPLATE_TEXT
+            AND COALESCE(d.$COLUMN_OKURI,'')=c.$COLUMN_OKURI AND d.$COLUMN_DATE_EXPRESSION=0""".trimIndent()
+        return " AND (NOT EXISTS ($origin AND s.$COLUMN_PREDICTION_ONLY=1) OR " +
+            "EXISTS ($origin AND ${predictionSourceScope(false)}))"
     }
 
     @Synchronized
@@ -893,7 +931,7 @@ class SQLiteDictionaryRepository internal constructor(
         val database = helper.readableDatabase
         return database.inReadTransaction {
             checkReadRevision(database, expectedRevision)
-            val (_, fallbacks) = predictionSources(database, expectedRevision, fallbackSystems)
+            val (allSources, fallbacks) = predictionSources(database, expectedRevision, fallbackSystems)
             val eligible = queries.filter { query ->
                 PredictionCancellation.check()
                 query.prefix.isNotEmpty() && query.prefix.length <= PredictionQuery.MAX_PREFIX_CHARS &&
@@ -901,7 +939,10 @@ class SQLiteDictionaryRepository internal constructor(
                     query.limit in 1..PredictionQuery.MAX_RESULTS &&
                     query.workLimit in 1..PredictionQuery.MAX_WORK_ITEMS &&
                     query.totalResultCharsLimit in 1..PredictionQuery.MAX_TOTAL_RESULT_CHARS &&
-                    fallbacks.none { it.completionKeys(query.prefix).iterator().hasNext() }
+                    fallbacks.none {
+                        it.enabled && (query.includePredictionOnlySources || !it.predictionOnly) &&
+                            it.completionKeys(query.prefix).iterator().hasNext()
+                    }
             }
             if (eligible.isEmpty()) return@inReadTransaction emptySet()
             // 使用履歴だけが残る読みも従来の検索で作業上限を消費するため除外しません。
@@ -909,16 +950,19 @@ class SQLiteDictionaryRepository internal constructor(
             val args = mutableListOf<String>()
             val sql = eligible.mapIndexed { index, query ->
                 val upper = prefixUpperBound(query.prefix)
-                val upperClause = if (upper == null) "" else " AND entry_key < ?"
+                val upperClause = if (upper == null) "" else " AND c.$COLUMN_ENTRY_KEY < ?"
+                val sourceScope = predictionSourceScope(query.includePredictionOnlySources)
+                // ここまで残る読みには代替辞書の候補がありません。
+                val usageScope = predictionUsageScope(query, allSources, emptyList())
                 repeat(2) {
                     args += query.prefix
                     if (upper != null) args += upper
                 }
                 """SELECT $index,
-                    EXISTS(SELECT 1 FROM $TABLE_USAGE WHERE $COLUMN_DATE_EXPRESSION=0 AND $COLUMN_ENTRY_KEY>=?$upperClause),
+                    EXISTS(SELECT 1 FROM $TABLE_USAGE c WHERE c.$COLUMN_DATE_EXPRESSION=0 AND c.$COLUMN_ENTRY_KEY>=?$upperClause$usageScope),
                     EXISTS(SELECT 1 FROM $TABLE_SOURCES s
                     CROSS JOIN $TABLE_CANDIDATES c ON c.$COLUMN_SOURCE_ID=s.$COLUMN_ID
-                    WHERE s.$COLUMN_ENABLED=1 AND c.$COLUMN_DATE_EXPRESSION=0 AND c.$COLUMN_ENTRY_KEY>=?$upperClause)""".trimIndent()
+                    WHERE $sourceScope AND c.$COLUMN_DATE_EXPRESSION=0 AND c.$COLUMN_ENTRY_KEY>=?$upperClause)""".trimIndent()
             }.joinToString(" UNION ALL ")
             predictionRead(database, sql, args.toTypedArray()) { cursor ->
                 buildSet {
@@ -1254,7 +1298,10 @@ class SQLiteDictionaryRepository internal constructor(
             require(fallback.map { it.id }.distinct().size == fallback.size)
             val systemOrder = stored.count { it.kind == DictionarySourceKind.SYSTEM }
             val sources = stored.mapIndexed { index, source -> source.copy(order = if (source.kind == DictionarySourceKind.PERSONAL) 0 else index - 1) } +
-                fallback.mapIndexed { index, source -> DictionarySourceInfo(source.id, source.id, DictionarySourceKind.SYSTEM, source.generation, source.enabled, systemOrder + index) }
+                fallback.mapIndexed { index, source ->
+                    DictionarySourceInfo(source.id, source.id, DictionarySourceKind.SYSTEM, source.generation, source.enabled,
+                        systemOrder + index, predictionOnly = source.predictionOnly)
+                }
             val records = sequence<BackupRecord> {
                 yield(BackupRecord.Header(
                     se.haya.skk.core.dictionary.COMPLETE_DICTIONARY_BACKUP_FORMAT,
@@ -1263,7 +1310,7 @@ class SQLiteDictionaryRepository internal constructor(
                 ))
                 sources.forEach { source -> yield(BackupRecord.Source(source.id, source.name,
                     if (source.kind == DictionarySourceKind.PERSONAL) se.haya.skk.core.dictionary.BackupSourceKind.PERSONAL else se.haya.skk.core.dictionary.BackupSourceKind.SYSTEM,
-                    source.generation, source.enabled, source.order, source.originUrl)) }
+                    source.generation, source.enabled, source.order, source.originUrl, source.predictionOnly)) }
                 var candidates = 0
                 stored.forEach { source ->
                     val maximumRank = maximumEntryRank(database, source.id)
@@ -1514,7 +1561,8 @@ class SQLiteDictionaryRepository internal constructor(
                 CandidateOriginKind.STORED_SYSTEM -> {
                     if (origin.sourceId == PERSONAL_SOURCE_ID) throw CandidateOriginMismatchException()
                     val source = findSource(database, origin.sourceId) ?: throw CandidateOriginMismatchException()
-                    if (source.kind != DictionarySourceKind.SYSTEM || source.generation != origin.sourceGeneration) {
+                    if (source.kind != DictionarySourceKind.SYSTEM || !source.enabled || source.predictionOnly ||
+                        source.generation != origin.sourceGeneration) {
                         throw CandidateOriginMismatchException()
                     }
                     if (!candidateExists(database, origin)) throw CandidateOriginMismatchException()
@@ -1529,6 +1577,25 @@ class SQLiteDictionaryRepository internal constructor(
                 }
             }
         }
+    }
+
+    private fun validateLearningOrigins(
+        database: SQLiteDatabase,
+        selection: CandidateSelection,
+        approvedImmutableSources: Map<String, Long>,
+    ) {
+        val eligible = selection.origins.any { origin ->
+            if (origin.predictionOnly) return@any false
+            if (origin.personal) return@any true
+            val source = findSource(database, origin.dictionaryId)
+            if (source == null) {
+                readAllowFallback(database) && approvedImmutableSources[origin.dictionaryId] == origin.generation
+            } else {
+                source.kind == DictionarySourceKind.SYSTEM && source.enabled && !source.predictionOnly &&
+                    source.generation == origin.generation
+            }
+        }
+        if (!eligible) throw CandidateOriginMismatchException()
     }
 
     private fun candidateExists(database: SQLiteDatabase, origin: StoredCandidateOriginRef): Boolean {
@@ -1566,15 +1633,21 @@ class SQLiteDictionaryRepository internal constructor(
         }
     }
 
-    private fun readSuppressions(database: SQLiteDatabase, key: String?): List<CandidateSuppressionInfo> = buildList {
-        database.query(
-            TABLE_SUPPRESSIONS,
-            arrayOf(COLUMN_SOURCE_ID, COLUMN_ENTRY_KEY, COLUMN_TEXT, COLUMN_OKURI, COLUMN_DATE_EXPRESSION),
-            if (key == null) null else "$COLUMN_ENTRY_KEY = ?",
+    private fun readSuppressions(
+        database: SQLiteDatabase,
+        key: String?,
+        includePredictionOnlySources: Boolean = true,
+    ): List<CandidateSuppressionInfo> = buildList {
+        val conditions = listOfNotNull(
+            if (key == null) null else "c.$COLUMN_ENTRY_KEY=?",
+            if (includePredictionOnlySources) null else "(s.$COLUMN_ID IS NULL OR ${predictionSourceScope(false)})",
+        )
+        val where = if (conditions.isEmpty()) "" else conditions.joinToString(" AND ", prefix = "WHERE ")
+        database.rawQuery(
+            """SELECT c.$COLUMN_SOURCE_ID,c.$COLUMN_ENTRY_KEY,c.$COLUMN_TEXT,c.$COLUMN_OKURI,c.$COLUMN_DATE_EXPRESSION
+                FROM $TABLE_SUPPRESSIONS c LEFT JOIN $TABLE_SOURCES s ON c.$COLUMN_SOURCE_ID=s.$COLUMN_ID
+                $where ORDER BY c.$COLUMN_SOURCE_ID,c.$COLUMN_ENTRY_KEY,c.$COLUMN_TEXT,c.$COLUMN_OKURI""".trimIndent(),
             key?.let { arrayOf(it) },
-            null,
-            null,
-            "$COLUMN_SOURCE_ID ASC, $COLUMN_ENTRY_KEY ASC, $COLUMN_TEXT ASC, $COLUMN_OKURI ASC",
         ).use { cursor ->
             while (cursor.moveToNext()) {
                 add(CandidateSuppressionInfo(CandidateSuppressionKey(
@@ -1698,21 +1771,22 @@ class SQLiteDictionaryRepository internal constructor(
     }
 
     private fun readSnapshot(database: SQLiteDatabase, key: String?): DictionaryLookupSnapshot {
-        val sources = linkedMapOf<String, SnapshotBuilder>()
+        val allSources = querySources(database)
+        val scope = predictionSourceScope(includePredictionOnlySources = key == null)
         // 個人辞書に一致行がない検索でも削除用の個人世代を保持します。
-        querySources(database).filter { it.enabled }.forEach { source ->
-            sources[source.id] = SnapshotBuilder(source.id, source.generation, source.kind == DictionarySourceKind.PERSONAL)
+        val sources = allSources.filter { it.enabled && (key == null || !it.predictionOnly) }.associate { source ->
+            source.id to SnapshotBuilder(source.id, source.generation, source.kind == DictionarySourceKind.PERSONAL,
+                source.predictionOnly)
         }
         val join = if (key == null) "LEFT JOIN" else "JOIN"
         val keyClause = if (key == null) "" else " AND c.$COLUMN_ENTRY_KEY = ?"
         database.rawQuery(
             """
-            SELECT s.$COLUMN_ID, s.$COLUMN_GENERATION, s.$COLUMN_KIND,
-                   c.$COLUMN_ENTRY_KEY, c.$COLUMN_ORDINAL, c.$COLUMN_TEXT,
+            SELECT s.$COLUMN_ID, c.$COLUMN_ENTRY_KEY, c.$COLUMN_TEXT,
                    c.$COLUMN_ANNOTATION, c.$COLUMN_OKURI, c.$COLUMN_SECTION, c.$COLUMN_ANNOTATION_IS_PERSONAL, c.$COLUMN_DATE_EXPRESSION
               FROM $TABLE_SOURCES s
               $join $TABLE_CANDIDATES c ON c.$COLUMN_SOURCE_ID = s.$COLUMN_ID$keyClause
-             WHERE s.$COLUMN_ENABLED = 1
+             WHERE $scope
              ORDER BY s.$COLUMN_KIND ASC, s.$COLUMN_ORDER ASC,
                       c.$COLUMN_ENTRY_RANK DESC, c.$COLUMN_ENTRY_KEY ASC, c.$COLUMN_ORDINAL ASC
             """.trimIndent(),
@@ -1720,21 +1794,15 @@ class SQLiteDictionaryRepository internal constructor(
         ).use { cursor ->
             while (cursor.moveToNext()) {
                 val id = cursor.getString(0)
-                val builder = sources.getOrPut(id) {
-                    SnapshotBuilder(
-                        id = id,
-                        generation = cursor.getLong(1),
-                        personal = cursor.getInt(2) == KIND_PERSONAL,
-                    )
-                }
-                if (!cursor.isNull(5)) {
-                    builder.sections.putIfAbsent(cursor.getString(3), readSection(cursor.getString(8)))
-                    builder.entries.getOrPut(cursor.getString(3)) { mutableListOf() } += SkkDictionaryCandidate(
-                        text = cursor.getString(5),
-                        annotation = cursor.nullableString(6),
-                        okuriCondition = cursor.nullableString(7),
-                        annotationIsPersonal = cursor.getInt(9) != 0,
-                        dateExpression = cursor.getInt(10) != 0,
+                val builder = sources.getValue(id)
+                if (!cursor.isNull(2)) {
+                    builder.sections.putIfAbsent(cursor.getString(1), readSection(cursor.getString(5)))
+                    builder.entries.getOrPut(cursor.getString(1)) { mutableListOf() } += SkkDictionaryCandidate(
+                        text = cursor.getString(2),
+                        annotation = cursor.nullableString(3),
+                        okuriCondition = cursor.nullableString(4),
+                        annotationIsPersonal = cursor.getInt(6) != 0,
+                        dateExpression = cursor.getInt(7) != 0,
                     )
                 }
             }
@@ -1742,15 +1810,11 @@ class SQLiteDictionaryRepository internal constructor(
         var personal: SkkDictionarySource? = null
         val systems = mutableListOf<SkkDictionarySource>()
         sources.values.forEach { source ->
-            val snapshot = SkkDictionarySource(
-                source.id,
-                source.generation,
-                source.entries.map { (entryKey, candidates) -> SkkDictionaryEntry(entryKey, candidates, source.sections.getValue(entryKey)) },
-            )
+            val snapshot = source.asSource()
             if (source.personal) personal = snapshot else systems += snapshot
         }
-        return DictionaryLookupSnapshot(personal, systems, readSuppressions(database, key),
-            querySources(database).map { it.id }.toSet(), readRevision(database), readAllowFallback(database))
+        return DictionaryLookupSnapshot(personal, systems, readSuppressions(database, key, includePredictionOnlySources = key == null),
+            allSources.map { it.id }.toSet(), readRevision(database), readAllowFallback(database))
     }
 
     private fun querySources(database: SQLiteDatabase): List<DictionarySourceInfo> = buildList {
@@ -1806,6 +1870,7 @@ class SQLiteDictionaryRepository internal constructor(
         put(COLUMN_ENABLED, if (enabled) 1 else 0)
         put(COLUMN_ORDER, order)
         putNullable(COLUMN_ORIGIN_URL, originUrl)
+        put(COLUMN_PREDICTION_ONLY, if (predictionOnly) 1 else 0)
     }
 
     private fun Cursor.sourceInfo() = DictionarySourceInfo(
@@ -1816,6 +1881,7 @@ class SQLiteDictionaryRepository internal constructor(
         enabled = getInt(4) != 0,
         order = getInt(5),
         originUrl = nullableString(6),
+        predictionOnly = getInt(7) != 0,
     )
 
     private fun deleteOriginLearning(database: SQLiteDatabase, origin: UsageDeletionIdentity) {
@@ -1838,11 +1904,13 @@ class SQLiteDictionaryRepository internal constructor(
         val id: String,
         val generation: Long,
         val personal: Boolean,
+        val predictionOnly: Boolean,
         val entries: LinkedHashMap<String, MutableList<SkkDictionaryCandidate>> = linkedMapOf(),
         val sections: LinkedHashMap<String, SkkDictionarySection> = linkedMapOf(),
     ) {
         fun asSource() = SkkDictionarySource(
             id, generation, entries.map { (key, candidates) -> SkkDictionaryEntry(key, candidates, sections.getValue(key)) },
+            predictionOnly = predictionOnly,
         )
     }
 
@@ -1876,7 +1944,8 @@ class SQLiteDictionaryRepository internal constructor(
                     $COLUMN_GENERATION INTEGER NOT NULL,
                     $COLUMN_ENABLED INTEGER NOT NULL,
                     $COLUMN_ORDER INTEGER NOT NULL,
-                    $COLUMN_ORIGIN_URL TEXT
+                    $COLUMN_ORIGIN_URL TEXT,
+                    $COLUMN_PREDICTION_ONLY $PREDICTION_ONLY_DEFINITION
                 )
                 """.trimIndent(),
             )
@@ -1926,7 +1995,7 @@ class SQLiteDictionaryRepository internal constructor(
         }
 
         override fun onUpgrade(database: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-            require(oldVersion in 1..11 && newVersion == DATABASE_VERSION)
+            require(oldVersion in 1..12 && newVersion == DATABASE_VERSION)
             if (oldVersion == 1) {
                 createVersion2Tables(database)
                 database.execSQL("INSERT INTO $TABLE_SOURCE_VERSIONS SELECT $COLUMN_ID, $COLUMN_GENERATION FROM $TABLE_SOURCES")
@@ -1943,6 +2012,15 @@ class SQLiteDictionaryRepository internal constructor(
             if (oldVersion == 10) {
                 database.execSQL("""INSERT INTO sync_schedule
                     SELECT X'00', revision, 0, 0 FROM sync_metadata WHERE account_binding IS NOT NULL""")
+            }
+            val hasPredictionOnly = database.rawQuery("PRAGMA table_info($TABLE_SOURCES)", null).use { columns ->
+                val nameColumn = columns.getColumnIndexOrThrow("name")
+                var found = false
+                while (!found && columns.moveToNext()) found = columns.getString(nameColumn) == COLUMN_PREDICTION_ONLY
+                found
+            }
+            if (!hasPredictionOnly) {
+                database.execSQL("ALTER TABLE $TABLE_SOURCES ADD COLUMN $COLUMN_PREDICTION_ONLY $PREDICTION_ONLY_DEFINITION")
             }
         }
 
@@ -2053,7 +2131,7 @@ class SQLiteDictionaryRepository internal constructor(
         private const val DEFAULT_DATABASE_NAME = "skk-dictionaries.db"
         // 通常の短い行では追加照会を省きます。同期データの長さの上限ではありません。
         private const val SYNC_ROW_READBACK_CHARS = 64 * 1024
-        private const val DATABASE_VERSION = 12
+        private const val DATABASE_VERSION = 13
         private const val MISSING_GENERATION = -1L
         private const val KIND_PERSONAL = 0
         private const val KIND_SYSTEM = 1
@@ -2071,6 +2149,9 @@ class SQLiteDictionaryRepository internal constructor(
         private const val COLUMN_ENABLED = "enabled"
         private const val COLUMN_ORDER = "source_order"
         private const val COLUMN_ORIGIN_URL = "origin_url"
+        private const val COLUMN_PREDICTION_ONLY = "prediction_only"
+        private const val PREDICTION_ONLY_DEFINITION =
+            "INTEGER NOT NULL DEFAULT 0 CHECK($COLUMN_PREDICTION_ONLY=0 OR ($COLUMN_PREDICTION_ONLY=1 AND $COLUMN_KIND=$KIND_SYSTEM))"
         private const val COLUMN_SOURCE_ID = "source_id"
         private const val COLUMN_ENTRY_KEY = "entry_key"
         private const val COLUMN_ORDINAL = "ordinal"
@@ -2095,6 +2176,7 @@ class SQLiteDictionaryRepository internal constructor(
         """
         private val SOURCE_COLUMNS = arrayOf(
             COLUMN_ID, COLUMN_NAME, COLUMN_KIND, COLUMN_GENERATION, COLUMN_ENABLED, COLUMN_ORDER, COLUMN_ORIGIN_URL,
+            COLUMN_PREDICTION_ONLY,
         )
     }
 }

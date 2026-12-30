@@ -3,12 +3,35 @@ package se.haya.skk.core.dictionary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import se.haya.skk.core.CompletionQuery
+import se.haya.skk.core.DictionaryQuery
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchResult
 
 class PredictionDictionaryTest {
-    private fun source(id: String, text: String) =
-        SkkDictionarySource(id, 1, SkkDictionaryCodec.parseText(text).entries)
+    private fun source(id: String, text: String, exclusive: Boolean = false) =
+        SkkDictionarySource(id, 1, SkkDictionaryCodec.parseText(text).entries, predictionOnly = exclusive)
+
+    @Test fun `専用辞書は通常の検索範囲に含めず重複時は通常の注釈を選ぶ`() {
+        val dictionary = CompositeSkkDictionary(
+            personal = source("personal", "べつ /別/"),
+            systems = listOf(source("exclusive", "かな /仮名;専用/専用語/\nかなみ /補完専用/", exclusive = true),
+                source("normal", "かな /仮名;通常/")),
+            usageLookup = { 10L },
+        )
+        assertEquals(listOf("仮名"), dictionary.lookup(DictionaryQuery("かな")).map { it.text })
+        assertEquals(emptyList<String>(), dictionary.complete(CompletionQuery("かな")))
+        val traditional = dictionary.predict(PredictionQuery("かな")) as PredictionSearchResult.Ready
+        assertEquals(listOf("仮名"), traditional.items.map { it.committedText })
+        val extended = dictionary.predict(PredictionQuery("かな", includePredictionOnlySources = true)) as PredictionSearchResult.Ready
+        val mixed = extended.items.single { it.committedText == "仮名" }
+        val exclusive = extended.items.single { it.committedText == "専用語" }
+        assertEquals("通常", mixed.candidate.annotation)
+        assertEquals(listOf(false, true), mixed.candidate.selection!!.origins.map { it.predictionOnly })
+        assertTrue(!mixed.candidate.predictionOnlySource)
+        assertTrue(exclusive.candidate.predictionOnlySource)
+        assertEquals(null, exclusive.lastUsedSequence)
+    }
 
     @Test fun `完全一致を含め読み順と辞書順で未使用候補を返し確定文字列を重複させない`() {
         val personal = source("personal", "かな /仮名/共通/")

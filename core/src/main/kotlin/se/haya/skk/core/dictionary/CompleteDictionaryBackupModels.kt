@@ -1,7 +1,7 @@
 package se.haya.skk.core.dictionary
 
 const val COMPLETE_DICTIONARY_BACKUP_FORMAT: String = "skk-android-dictionary-backup"
-const val COMPLETE_DICTIONARY_BACKUP_VERSION: Int = 7
+const val COMPLETE_DICTIONARY_BACKUP_VERSION: Int = 8
 
 enum class BackupSourceKind(val serializedName: String) {
     PERSONAL("personal"),
@@ -23,6 +23,7 @@ sealed interface BackupRecord {
         val enabled: Boolean,
         val order: Int,
         val originUrl: String? = null,
+        val predictionOnly: Boolean = false,
     ) : BackupRecord
 
     data class Candidate(

@@ -11,6 +11,7 @@ sealed interface DictionarySettingsEdit {
     data class ReplacePersonal(val document: SkkDictionaryDocument, val expectedGeneration: Long) : DictionarySettingsEdit
     data class MergePersonal(val document: SkkDictionaryDocument, val expectedGeneration: Long) : DictionarySettingsEdit
     data class SetEnabled(val id: String, val enabled: Boolean) : DictionarySettingsEdit
+    data class SetPredictionOnly(val id: String, val predictionOnly: Boolean) : DictionarySettingsEdit
     data class SetOrder(val ids: List<String>) : DictionarySettingsEdit
 }
 
@@ -27,8 +28,10 @@ class DictionarySettingsDraft internal constructor(initial: List<DictionarySourc
 
     internal fun snapshot(): List<DictionarySettingsEdit> =
         // 再取り込みで追加操作の位置が変わっても、作成前に有効状態を変更しません。
-        edits.filterNot { it is DictionarySettingsEdit.SetEnabled || it is DictionarySettingsEdit.SetOrder } +
+        edits.filterNot { it is DictionarySettingsEdit.SetEnabled || it is DictionarySettingsEdit.SetPredictionOnly ||
+            it is DictionarySettingsEdit.SetOrder } +
             edits.filterIsInstance<DictionarySettingsEdit.SetEnabled>() +
+            edits.filterIsInstance<DictionarySettingsEdit.SetPredictionOnly>() +
             edits.filterIsInstance<DictionarySettingsEdit.SetOrder>()
 
     fun stageImport(id: String, name: String, document: SkkDictionaryDocument,
@@ -46,6 +49,7 @@ class DictionarySettingsDraft internal constructor(initial: List<DictionarySourc
         edits += DictionarySettingsEdit.ImportSystem(id, name, document, originalSource?.generation, originUrl)
         stagedSources = if (prior == null) stagedSources + DictionarySourceInfo(
             id, name, DictionarySourceKind.SYSTEM, 0, true, stagedSources.count { it.kind == DictionarySourceKind.SYSTEM }, originUrl,
+            predictionOnly = originalSource?.predictionOnly ?: false,
         ) else stagedSources.map { if (it.id == id) it.copy(name = name, originUrl = originUrl) else it }
         updateOrder()
     }
@@ -55,6 +59,7 @@ class DictionarySettingsDraft internal constructor(initial: List<DictionarySourc
         val originalSource = original.firstOrNull { it.id == source.id }
         edits.removeAll { it is DictionarySettingsEdit.ImportSystem && it.id == source.id ||
             it is DictionarySettingsEdit.SetEnabled && it.id == source.id ||
+            it is DictionarySettingsEdit.SetPredictionOnly && it.id == source.id ||
             it is DictionarySettingsEdit.RemoveSystem && it.id == source.id }
         if (originalSource != null) edits += DictionarySettingsEdit.RemoveSystem(source.id, originalSource.generation)
         stagedSources = stagedSources.filterNot { it.id == source.id }
@@ -68,6 +73,15 @@ class DictionarySettingsDraft internal constructor(initial: List<DictionarySourc
             edits += DictionarySettingsEdit.SetEnabled(id, enabled)
         }
         stagedSources = stagedSources.map { if (it.id == id) it.copy(enabled = enabled) else it }
+    }
+
+    fun stagePredictionOnly(id: String, predictionOnly: Boolean) {
+        require(stagedSources.any { it.id == id && it.kind == DictionarySourceKind.SYSTEM })
+        edits.removeAll { it is DictionarySettingsEdit.SetPredictionOnly && it.id == id }
+        if ((original.firstOrNull { it.id == id }?.predictionOnly ?: false) != predictionOnly) {
+            edits += DictionarySettingsEdit.SetPredictionOnly(id, predictionOnly)
+        }
+        stagedSources = stagedSources.map { if (it.id == id) it.copy(predictionOnly = predictionOnly) else it }
     }
 
     fun stageOrder(ids: List<String>) {

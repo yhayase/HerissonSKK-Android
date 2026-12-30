@@ -6,15 +6,17 @@
 
 [要件](requirements.md) N12 の辞書バックアップ、N04 の失敗・中断時の既存データ保持を具体化します。[互換性](compatibility.md) K13 の標準 SKK テキスト往復は既存の別機能として維持します。本書を完全バックアップの形式・復元契約の正本とします。
 
-必須の保存対象は、個人辞書の全候補、注釈と個人マーカー、エントリー区分と見出し順、送り条件、候補順、システム候補の全抑止記録、全システム辞書の内容・ID・名前・世代・有効状態・優先順、候補確定の使用履歴、予測履歴、および形式の版情報です。無効な辞書も省略しません。抑止の同一性は `(sourceId, entryKey, templateText, okuriCondition, dateExpression)` です。注釈・現在のソース世代は抑止の同一性に含めません。削除済みソースを参照する抑止も保存します。
+必須の保存対象は、個人辞書の全候補、注釈と個人マーカー、エントリー区分と見出し順、送り条件、候補順、システム候補の全抑止記録、全システム辞書の内容・ID・名前・世代・有効状態・拡張予測専用の指定・優先順、候補確定の使用履歴、予測履歴、および形式の版情報です。無効な辞書も省略しません。抑止の同一性は `(sourceId, entryKey, templateText, okuriCondition, dateExpression)` です。注釈・現在のソース世代は抑止の同一性に含めません。削除済みソースを参照する抑止も保存します。
 
 設定、キー割り当て、入力途中の状態、入力先の本文、パスワード欄の情報、進行中の確認・保存トークンは対象外です。設定の書き出しはこの要件の必須項目に追加しません。バックアップは辞書を含む平文です。保存先選択画面でそのことを表示します。
 
 形式、上限、API、組み込み辞書の扱い、復元時の世代割り当ては以下の設計上の選択です。要件に特定の JSON 形式や容量が指定されているわけではありません。
 
-## 形式 v7 と v1〜v6 の読込み
+## 形式 v8 と v1〜v7 の読込み
 
-現行の書き出しは版7です。版7で末尾と文頭の集計を追加しました。版6の復元では単語と直前語の組を保持します。版1〜版5の復元時は予測履歴を空にします。版6以前の実装は版7を復元できません。
+現行の書き出しは版8です。各辞書に拡張予測専用の指定を保存します。個人辞書の指定は必ず false です。版1〜版7の復元時は全辞書を false として扱います。専用指定のある辞書は旧形式で書き出せません。版7以前の実装は版8を復元できません。
+
+版7で末尾と文頭の集計を追加しました。版6の復元では単語と直前語の組を保持します。版1〜版5の復元時は予測履歴を空にします。版6以前の実装は版7を復元できません。
 
 予測履歴は、単語、直前の確定語との組、直前の末尾との組、文頭の4種類の集計です。それぞれ読みと確定文字列を識別子に含め、回数と最終使用順を保持します。読み、確定文字列、直前語はそれぞれ空白・制御文字を含まない 1〜128 UTF-16 コード単位です。末尾は NFC の 1〜3 Unicode コードポイントとし、空白・制御文字を含む末尾を省きます。学習前に入力先の本文と照合しますが、本文の写しは保存しません。1 回の確定について、単語と該当する組・文頭を同じトランザクション内で同じ使用順に更新します。末尾は長さごとに集計します。合計 16,384 件を超えたら最終使用順の古いものから削除します。最終使用順が Long の上限に達した場合は、次の学習時に同じトランザクション内で同順位と前後関係を保ち、1 から振り直します。カタカナの再提示に使う q マーカーは単語の集計にだけ付けます。標準 SKK テキストには出力しません。辞書設定の「予測履歴を消去」はこの集計だけを消去し、従来の候補使用履歴と個人辞書を保持します。
 
@@ -32,13 +34,13 @@ SQLite の版9への移行では、版8の予測履歴の回数・使用順・q 
 
 | `type` | フィールド（`type` 以外）と意味 |
 | --- | --- |
-| `header` | `format` は上記識別子、`version` は整数 `7`（読込みは `1`〜`6` も対応）、`producerVersion` は作成アプリの表示用版文字列です |
-| `source` | `id`, `name`, `kind`（`personal` / `system`）, `generation`, `enabled`, `order`, `originUrl`（null可）。版1には`originUrl`を含めません。個人一件を先頭に、全システムを優先順に出力します |
+| `header` | `format` は上記識別子、`version` は整数 `8`（読込みは `1`〜`7` も対応）、`producerVersion` は作成アプリの表示用版文字列です |
+| `source` | `id`, `name`, `kind`（`personal` / `system`）, `generation`, `enabled`, `order`, `originUrl`（null可）, `predictionOnly`（版8以降で必須の真偽値）。版1には`originUrl`を含めません。個人一件を先頭に、全システムを優先順に出力します |
 | `candidate` | `sourceId`, `entryKey`, `ordinal`, `text`, `annotation`（null 可）, `okuriCondition`（null 可）, `section`（`okuri-ari` / `okuri-nasi`）, `entryOrder`（非負 Long）, `annotationIsPersonal`（真偽値）, `dateExpression`（真偽値、版5以降）。ソース順、見出し語のコードポイント順、候補順で出力し、元の見出し順は `entryOrder` で別に保持します。版1〜版3には `section`, `entryOrder`, `annotationIsPersonal` を含めず、版1〜版4には `dateExpression` を含めません |
 | `suppression` | `sourceId`, `entryKey`, `templateText`, `okuriCondition`（null 可）, `dateExpression`（真偽値、版5以降）。同一性の各文字列をコードポイント順で比較して出力します |
 | `sourceVersion` | `sourceId`, `lastGeneration`。削除済みソースを含む世代台帳を ID 順で出力します |
 | `usage` | `readingKey`, `templateText`, `okuriCondition`（null 可）, `committedText`, `lastUsedSequence`, `dateExpression`（真偽値、版5以降）。辞書上の元候補と実際の確定文字列を分離します。版1・版2には含めません |
-| `history` | 版6以降の `reading`, `surface`, `previousWord`（null 可）, `count`（正の Int）, `lastUsedSequence`（正の Long）, `katakana`（q 確定の単語のみ true）。版7では `suffix`（null 可）と `opening`（真偽値）を含めます。直前語、末尾、文頭の指定は一件につき一種類までです。読み・確定文字列・直前語・末尾・文頭の順に比較し、文字列はコードポイント順、null は先、false は true より先に出力します |
+| `history` | 版6以降の `reading`, `surface`, `previousWord`（null 可）, `count`（正の Int）, `lastUsedSequence`（正の Long）, `katakana`（q 確定の単語のみ true）。版7以降では `suffix`（null 可）と `opening`（真偽値）を含めます。直前語、末尾、文頭の指定は一件につき一種類までです。読み・確定文字列・直前語・末尾・文頭の順に比較し、文字列はコードポイント順、null は先、false は true より先に出力します |
 | `end` | `sourceCount`, `candidateCount`, `suppressionCount`, `sourceVersionCount`, `usageCount`, `historyCount`（版6以降）。各セクションの実測件数と完全一致させます。版1・版2には`usageCount`を含めません |
 
 `header` と `end` は各一件です。空セクションを許しますが、個人ソースは ID `personal`、`kind=personal`、`enabled=true`、`order=0` の一件が必須です。システム ID は個人 ID と衝突させず、システムの `order` は 0 起点の連番とします。空辞書は source のみで表現できます。

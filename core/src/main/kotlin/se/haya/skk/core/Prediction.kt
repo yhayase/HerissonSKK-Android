@@ -14,6 +14,7 @@ data class PredictionQuery(
     /** 共通見出し語は末尾英字から送りを推定しません。 */
     val commonReading: Boolean = false,
     val screen: ScreenPredictionQuery? = null,
+    val includePredictionOnlySources: Boolean = false,
 ) {
     val prefixes: List<String> get() = listOf(prefix) + alternativePrefixes
 
@@ -85,7 +86,12 @@ class PredictionCandidateCollector(
         PredictionCancellation.check()
         val previous = representatives[value.committedText]
         if (previous != null) {
-            if (comparePrediction(value, previous) < 0) representatives[value.committedText] = value
+            val sameReading = value.historyTarget.readingKey == previous.historyTarget.readingKey &&
+                value.replaceLength == previous.replaceLength
+            val preferred = if (sameReading && value.candidate.predictionOnlySource != previous.candidate.predictionOnlySource) {
+                !value.candidate.predictionOnlySource
+            } else comparePrediction(value, previous) < 0
+            if (preferred) representatives[value.committedText] = value
             return
         }
         if (representatives.size < limit) {

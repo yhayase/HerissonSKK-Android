@@ -131,6 +131,7 @@ class EditorSession(
         physicalPredictionPageCapacityProvider = physicalPredictionPageCapacityProvider,
         initialMode = initialMode)
     private var predictionPublication = predictionDictionary.predictionPublication
+    private var conversionScopePublication = predictionDictionary.conversionScopePublication
     var view = BasicSkkView(null, null, null)
         // 辞書更新の通知が入力スレッドに届く前も、旧版の候補を表示しません。
         get() = if (field.prediction != null && !isPredictionPublicationCurrent()) field.copy(prediction = null) else field
@@ -161,9 +162,14 @@ class EditorSession(
         private set
 
     /** 未処理のキーは辞書の到着後に最新の候補状態で解釈します。 */
-    fun deferKey(operation: () -> Boolean): Boolean {
+    fun deferKey(action: BasicSkkAction? = null, operation: () -> Boolean): Boolean {
         if (!dictionaryReadPending) return false
-        enqueueDictionaryOperation(operation)
+        val scope = conversionScopePublication
+        val candidateAction = action != null && !isOrdinaryInput(action) &&
+            (engine.state.phase == InputPhase.SELECTING || engine.state.completionCycling)
+        enqueueDictionaryOperation {
+            if (candidateAction && scope !== predictionDictionary.conversionScopePublication) true else operation()
+        }
         return true
     }
 
@@ -557,6 +563,7 @@ class EditorSession(
             invalidateDictionaryRead()
         }
         // 辞書待ちの再試行には、現在の物理キーの応答に属する処理を引き継ぎません。
+        if (deferKey(action) { handleReady(action) }) return true
         val immediate = afterAcknowledgment?.let { { handleReady(action, it) } }
         return dictionaryOperation(immediate = immediate) { handleReady(action) }
     }
@@ -564,10 +571,7 @@ class EditorSession(
     /** 通常入力の確定後だけ、同じ Enter を入力欄の改行・アクションとして続けます。 */
     fun handleHardwareEnter(): Boolean {
         if (!active || protectedInput || failed) return false
-        if (dictionaryReadPending) {
-            enqueueDictionaryOperation { handleHardwareEnter() }
-            return true
-        }
+        if (deferKey(BasicSkkAction.Enter) { handleHardwareEnter() }) return true
         val forwards = selectedPhysicalPrediction() == null && shouldForwardConfirmedEnter()
         val handled = handle(BasicSkkAction.Enter)
         if (handled && forwards && active && !failed) dispatchEditorEnter()
@@ -912,15 +916,30 @@ class EditorSession(
         }
     }
 
-    private fun shouldForwardConfirmedEnter(): Boolean =
-        engine.state.registrationDepth == 0 && !engine.state.registrationSaving &&
-            view.deletion == null &&
-            if (engine.state.phase == InputPhase.IDLE) engine.state.pendingRomaji.isNotEmpty()
-            else !confirmOnlyEnter
+    private fun shouldForwardConfirmedEnter(): Boolean {
+        val state = engine.state
+        if ((state.phase == InputPhase.SELECTING || state.completionCycling) && !isConversionScopeCurrent()) return false
+        if (state.registrationDepth != 0 || state.registrationSaving || view.deletion != null) return false
+        return if (state.phase == InputPhase.IDLE) state.pendingRomaji.isNotEmpty() else !confirmOnlyEnter
+    }
+
+    private fun isOrdinaryInput(action: BasicSkkAction): Boolean = when (action) {
+        is BasicSkkAction.Text -> !engine.isCandidateTextCommand(action)
+        is BasicSkkAction.Edit -> engine.state.phase != InputPhase.SELECTING ||
+            action.command != EditCommand.PAGE_UP && action.command != EditCommand.PAGE_DOWN
+        BasicSkkAction.Backspace -> engine.state.phase != InputPhase.SELECTING
+        is BasicSkkAction.TouchText, BasicSkkAction.Delete,
+        BasicSkkAction.Left, BasicSkkAction.Right, BasicSkkAction.Home, BasicSkkAction.End -> true
+        else -> false
+    }
 
     private fun handleReady(action: BasicSkkAction, afterAcknowledgment: ((() -> Unit) -> Unit)? = null,
         fromCandidateRow: Boolean = false): Boolean {
-        if (!isPredictionPublicationCurrent()) refreshPredictionDictionary()
+        if (!isPredictionPublicationCurrent() || !isConversionScopeCurrent()) {
+            val replay = isOrdinaryInput(action)
+            val refreshed = refreshDictionaryState()
+            if (refreshed && !replay || !active || failed) return true
+        }
         if (view.prediction?.physical == true &&
             (action == BasicSkkAction.NextCandidatePage || action == BasicSkkAction.PreviousCandidatePage)) {
             // 画面の矢印でも、同じ予測結果を送ります。
@@ -1285,8 +1304,8 @@ class EditorSession(
         val presentation = options.enabled && (!predictionFromTouch || touchCandidatePresentation)
         val offerContinuation = presentation && continuation && options.continuation && !hasComposition &&
             !hasEditorComposition && start != null && start >= 0 && selectionStart == selectionEnd
-        if (history != null || punctuation || implicitPunctuation != null || offerContinuation) {
-            val canRecord = historyEligible && (history?.katakana != true || options.katakana) &&
+        if (result.predictionOnlySourceCommit || history != null || punctuation || implicitPunctuation != null || offerContinuation) {
+            val canRecord = !result.predictionOnlySourceCommit && historyEligible && (history?.katakana != true || options.katakana) &&
                 (predictionHistoryRecorder != null || predictionLearner != null)
             var context = screenContext
             var erased = replacedLength
@@ -1307,7 +1326,10 @@ class EditorSession(
                 erased = 0
             }
             var trailing = text
-            if (implicitPunctuation != null) {
+            if (result.predictionOnlySourceCommit) {
+                context = context.afterCommit(text, erased, historyEligible = false)
+                trailing = ""
+            } else if (implicitPunctuation != null) {
                 if (snapshot != null) recordPrediction(PredictionHistoryEntry(implicitPunctuation, implicitPunctuation),
                     context, erased, options)
                 context = context.afterCommit(implicitPunctuation, erased, historyEligible = historyEligible)
@@ -1416,18 +1438,33 @@ class EditorSession(
     /** 辞書公開版の変更後に、現在の読みだけを新しい版へ問い合わせ直します。 */
     fun refreshPredictionDictionary() {
         if (!active || failed) return
+        dictionaryOperation { refreshDictionaryState() }
+    }
+
+    private fun refreshDictionaryState(): Boolean {
+        if (!active || failed) return false
+        val requestedScope = predictionDictionary.conversionScopePublication
         predictionPublication = predictionDictionary.predictionPublication
         predictionRevision.updateAndGet { it.copy(dictionary = it.dictionary + 1) }
         predictionDictionary.invalidateRevision()
         physicalSelection = null
         physicalPageSelection = null
         engine.resetPredictionDemand()
-        refreshPredictionStateOnly()
+        val changedSelection = if (conversionScopePublication !== requestedScope) {
+            val refreshed = engine.refreshConversionScope()
+            conversionScopePublication = requestedScope
+            applyResult(refreshed)
+        } else false
+        if (!changedSelection) refreshPredictionStateOnly()
         schedulePredictionFirstPageGrowth(notifyPublished = true)
+        return changedSelection
     }
 
     private fun isPredictionPublicationCurrent() =
         predictionPublication === predictionDictionary.predictionPublication
+
+    private fun isConversionScopeCurrent() =
+        conversionScopePublication === predictionDictionary.conversionScopePublication
 
     private fun refreshPredictionIfCurrent(revision: AsyncPredictionRevision) {
         if (!active || failed || predictionRevision.get() != revision || !isPredictionPublicationCurrent()) return

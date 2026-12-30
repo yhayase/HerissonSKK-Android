@@ -60,6 +60,36 @@ class TouchInputTest {
             }
     }
 
+    @Test fun everydayKatakanaPredictionsCanBeCommittedFromTheFirstPage() = withExtendedPredictionThroughSettings(instrumentation) {
+        val intent = android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
+            .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
+        // QWERTY の標準ローマ字規則では zn で長音を入力します。
+        for ((keys, reading, surface) in listOf(
+            Triple("Kiznbo", "きーぼ", "キーボード"),
+            Triple("Messe", "めっせ", "メッセージ"),
+        )) {
+            withCandidateEditor(intent, false) { _, editor ->
+                awaitText(editor, "")
+                touchRomaji(keys)
+                awaitText(editor, reading)
+                var candidate: AccessibilityNodeInfo? = null
+                awaitCondition("最初の予測候補ページで「$surface」を選べる") {
+                    val rows = findVisibleImeId("candidate_status_container") ?: return@awaitCondition false
+                    candidate = accessibilityDescendants(rows).firstOrNull { node ->
+                        node.refresh() && node.isVisibleToUser && node.isEnabled && node.isClickable &&
+                            (node.text?.toString() == surface || node.contentDescription?.toString() == surface) &&
+                            !Rect().also(node::getBoundsInScreen).isEmpty
+                    }
+                    candidate != null
+                }
+                val bounds = Rect().also(checkNotNull(candidate)::getBoundsInScreen)
+                assertTrue("「$surface」のタップを配送できません: $bounds", device.click(bounds.centerX(), bounds.centerY()))
+                awaitText(editor, surface)
+                awaitNoComposition(editor)
+            }
+        }
+    }
+
     @Test fun directAndContinuationPredictionsResizeTheEditor() = withExtendedPredictionThroughSettings(instrumentation) {
         val intent = android.content.Intent(instrumentation.targetContext, InputTestActivity::class.java)
             .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
