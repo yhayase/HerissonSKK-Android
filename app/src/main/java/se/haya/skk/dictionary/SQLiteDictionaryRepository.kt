@@ -721,7 +721,7 @@ class SQLiteDictionaryRepository internal constructor(
             } catch (failure: PredictionReadLimitException) {
                 return@inReadTransaction PredictionSearchResult.Indeterminate(failure.failure)
             }
-            val usageScope = if (hasPredictionOnlySources) predictionUsageScope(usageArgs) else ""
+            val usageScope = if (hasPredictionOnlySources) predictionUsageScope(query.abbrev, usageArgs) else ""
             val collector = PredictionCandidateCollector(query.limit, query.totalResultCharsLimit)
             val distinct = hashSetOf<String>()
             var work = 0
@@ -947,6 +947,7 @@ class SQLiteDictionaryRepository internal constructor(
     }
 
     private fun predictionUsageScope(
+        abbrev: Boolean,
         fallbackArgs: List<String> = emptyList(),
     ): String {
         // 専用辞書だけに一致する使用記録は候補の順位にも作業上限にも含めません。
@@ -955,6 +956,15 @@ class SQLiteDictionaryRepository internal constructor(
             JOIN $TABLE_SOURCES s ON d.$COLUMN_SOURCE_ID=s.$COLUMN_ID
             WHERE d.$COLUMN_ENTRY_KEY=c.$COLUMN_ENTRY_KEY AND d.$COLUMN_TEXT=c.$COLUMN_TEMPLATE_TEXT
             AND COALESCE(d.$COLUMN_OKURI,'')=c.$COLUMN_OKURI AND d.$COLUMN_DATE_EXPRESSION=0""".trimIndent()
+        val committed = if (abbrev) "d.$COLUMN_TEXT" else {
+            // 送りありで条件がない候補は連結結果が NULL になり、履歴に一致しません。
+            """CASE WHEN d.$COLUMN_SECTION='${SkkDictionarySection.OKURI_ARI.serializedName}'
+                THEN d.$COLUMN_TEXT || d.$COLUMN_OKURI ELSE d.$COLUMN_TEXT END""".trimIndent()
+        }
+        val ordinary = """$origin AND ${predictionSourceScope(false)} AND c.$COLUMN_COMMITTED_TEXT=$committed
+            AND (d.$COLUMN_SOURCE_ID='$PERSONAL_SOURCE_ID' OR NOT EXISTS (SELECT 1 FROM $TABLE_SUPPRESSIONS x
+                WHERE x.$COLUMN_SOURCE_ID=d.$COLUMN_SOURCE_ID AND x.$COLUMN_ENTRY_KEY=d.$COLUMN_ENTRY_KEY
+                AND x.$COLUMN_TEXT=d.$COLUMN_TEXT AND x.$COLUMN_OKURI=c.$COLUMN_OKURI AND x.$COLUMN_DATE_EXPRESSION=0))""".trimIndent()
         val fallback = if (fallbackArgs.isEmpty()) "" else {
             val rows = List(fallbackArgs.size / 5) { "(?,?,?,?,?)" }.joinToString(",")
             """ OR EXISTS (SELECT 1 FROM (VALUES $rows) f
@@ -964,7 +974,7 @@ class SQLiteDictionaryRepository internal constructor(
                     AND x.$COLUMN_OKURI=f.column4 AND x.$COLUMN_DATE_EXPRESSION=0))""".trimIndent()
         }
         return " AND (NOT EXISTS ($origin AND s.$COLUMN_PREDICTION_ONLY=1) OR " +
-            "EXISTS ($origin AND ${predictionSourceScope(false)})$fallback)"
+            "EXISTS ($ordinary)$fallback)"
     }
 
     @Synchronized
@@ -1001,7 +1011,7 @@ class SQLiteDictionaryRepository internal constructor(
                 val upperClause = if (upper == null) "" else " AND c.$COLUMN_ENTRY_KEY < ?"
                 val sourceScope = predictionSourceScope(query.includePredictionOnlySources)
                 // ここまで残る読みには代替辞書の候補がありません。
-                val usageScope = if (allSources.any { it.predictionOnly }) predictionUsageScope() else ""
+                val usageScope = if (allSources.any { it.predictionOnly }) predictionUsageScope(query.abbrev) else ""
                 repeat(2) {
                     args += query.prefix
                     if (upper != null) args += upper

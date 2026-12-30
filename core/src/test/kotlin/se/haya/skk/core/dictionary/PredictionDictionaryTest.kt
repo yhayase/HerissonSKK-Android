@@ -33,6 +33,33 @@ class PredictionDictionaryTest {
         assertEquals(null, exclusive.lastUsedSequence)
     }
 
+    @Test fun `通常辞書で送りが未指定でも専用辞書の送りなし候補を残す`() {
+        val normal = source("normal", ";; okuri-ari entries.\nおくr /送;通常/")
+        val exclusive = source("exclusive", ";; okuri-nasi entries.\nおくr /送;専用/", exclusive = true)
+        for (systems in listOf(listOf(normal, exclusive), listOf(exclusive, normal))) {
+            val dictionary = CompositeSkkDictionary(source("personal", "べつ /別/"), systems, usageLookup = { 10L })
+            assertEquals(PredictionSearchResult.ConfirmedEmpty, dictionary.predict(PredictionQuery("おく")))
+            val result = dictionary.predict(PredictionQuery("おく", includePredictionOnlySources = true))
+                as PredictionSearchResult.Ready
+            val item = result.items.single()
+            assertEquals("送", item.committedText)
+            assertEquals("専用", item.candidate.annotation)
+            assertTrue(item.candidate.predictionOnlySource)
+            assertEquals("exclusive", item.candidate.selection!!.origins.single().dictionaryId)
+            assertEquals(null, item.lastUsedSequence)
+        }
+    }
+
+    @Test fun `同じ送り条件でも辞書の区分で確定文字列が異なれば由来を分ける`() {
+        val dictionary = CompositeSkkDictionary(systems = listOf(
+            source("normal", ";; okuri-ari entries.\nおくr /[る/送/]/"),
+            source("exclusive", ";; okuri-nasi entries.\nおくr /[る/送/]/", exclusive = true),
+        ))
+        val items = dictionary.predictionCandidatesForReading("おくr", includePredictionOnlySources = true)
+        assertEquals(listOf("送る", "送"), items.map { it.committedText })
+        assertEquals(listOf(false, true), items.map { it.candidate.predictionOnlySource })
+    }
+
     @Test fun `完全一致を含め読み順と辞書順で未使用候補を返し確定文字列を重複させない`() {
         val personal = source("personal", "かな /仮名/共通/")
         val system = source("system", "かな /システム/\nかなう /共通/叶う/")

@@ -268,12 +268,12 @@ class CompositeSkkDictionary(
                     }
                 }
             }
-            val resolved = resolveForPrediction(key, selectedSources)
+            val resolved = resolveForPrediction(key, query.abbrev, selectedSources)
             work += resolved.size
             if (work > query.workLimit) {
                 return PredictionSearchResult.Indeterminate(PredictionSearchFailure.WORK_LIMIT)
             }
-            val values = predictionCandidatesForReading(key, query.abbrev, resolved)
+            val values = predictionCandidatesForReading(key, resolved)
             if (values.sumOf(::predictionCandidateRetainedChars) > query.totalResultCharsLimit) {
                 return PredictionSearchResult.Indeterminate(PredictionSearchFailure.RESULT_LIMIT)
             }
@@ -289,7 +289,8 @@ class CompositeSkkDictionary(
         includePredictionOnlySources: Boolean = false,
     ): List<PredictionCandidate> {
         if (abbrev && !key.isAscii()) return emptyList()
-        return predictionCandidatesForReading(key, abbrev, resolveForPrediction(key, predictionSources(includePredictionOnlySources)))
+        val resolved = resolveForPrediction(key, abbrev, predictionSources(includePredictionOnlySources))
+        return predictionCandidatesForReading(key, resolved)
     }
 
     private fun predictionSources(includePredictionOnlySources: Boolean) =
@@ -297,20 +298,17 @@ class CompositeSkkDictionary(
 
     private fun predictionCandidatesForReading(
         key: String,
-        abbrev: Boolean,
-        resolved: List<ResolvedDictionaryCandidate>,
+        resolved: Map<PredictionHistoryTarget, ResolvedDictionaryCandidate>,
     ): List<PredictionCandidate> {
         val values = mutableListOf<PredictionCandidate>()
-        resolved.forEachIndexed { candidateOrder, value ->
+        resolved.entries.forEachIndexed { candidateOrder, entry ->
+            val (historyTarget, value) = entry
             PredictionCancellation.check()
             val candidate = value.candidate
             val exclusive = value.origins.all(CandidateOrigin::predictionOnly)
             val entrySection = value.origins.firstOrNull()?.let { origin ->
                 sources.firstOrNull { it.first.id == origin.dictionaryId }?.first?.section(key)
             }
-            val okuri = if (!abbrev && entrySection == SkkDictionarySection.OKURI_ARI) {
-                candidate.okuriCondition ?: return@forEachIndexed
-            } else ""
             val displayed = DictionaryCandidate(
                 text = candidate.text,
                 annotation = candidate.annotation,
@@ -325,13 +323,9 @@ class CompositeSkkDictionary(
                 },
                 predictionOnlySource = exclusive,
             )
-            val committedText = displayed.text + okuri
-            val historyTarget = PredictionHistoryTarget(
-                key, candidate.text, candidate.okuriCondition, committedText,
-            )
             values += PredictionCandidate(
                 displayed,
-                committedText,
+                historyTarget.committedText,
                 historyTarget,
                 lastUsedSequence = if (exclusive) null else usageLookup(historyTarget),
                 dictionaryOrder = value.origins.firstOrNull()?.let { origin ->
@@ -343,24 +337,28 @@ class CompositeSkkDictionary(
         return values
     }
 
-    /** 同じ語幹でも送り条件ごとに完成語が異なるため、予測では条件を潰しません。 */
+    /** 同じ見出しでも辞書の区分によって確定文字列が異なるため、由来ごとに送りを解決します。 */
     private fun resolveForPrediction(
         key: String,
+        abbrev: Boolean,
         selectedSources: List<Pair<SkkDictionarySource, Boolean>>,
-    ): List<ResolvedDictionaryCandidate> {
-        val byIdentity = linkedMapOf<Triple<String, String?, Boolean>, MutableList<CandidateOrigin>>()
+    ): Map<PredictionHistoryTarget, ResolvedDictionaryCandidate> {
+        val byIdentity = linkedMapOf<PredictionHistoryTarget, MutableList<CandidateOrigin>>()
         for ((source, personal) in selectedSources) {
             PredictionCancellation.check()
+            val requiresOkuri = !abbrev && source.section(key) == SkkDictionarySection.OKURI_ARI
             source.candidates(key).filterNot { candidate ->
                 candidate.dateExpression || !personal && SuppressedDictionaryCandidate(
                     source.id, key, candidate.text, candidate.okuriCondition, candidate.dateExpression,
                 ) in suppressions
             }.forEach { candidate ->
-                byIdentity.getOrPut(Triple(candidate.text, candidate.okuriCondition, candidate.dateExpression)) { mutableListOf() }
+                val okuri = if (requiresOkuri) candidate.okuriCondition ?: return@forEach else ""
+                val target = PredictionHistoryTarget(key, candidate.text, candidate.okuriCondition, candidate.text + okuri)
+                byIdentity.getOrPut(target) { mutableListOf() }
                     .add(CandidateOrigin(source.id, source.generation, personal, candidate, source.predictionOnly))
             }
         }
-        return byIdentity.values.map { candidates ->
+        return byIdentity.mapValues { (_, candidates) ->
             val origins = candidates.sortedBy(CandidateOrigin::predictionOnly)
             val first = origins.first().candidate
             val annotated = origins.firstOrNull {

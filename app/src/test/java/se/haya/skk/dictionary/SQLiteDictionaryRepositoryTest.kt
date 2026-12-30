@@ -578,6 +578,30 @@ class SQLiteDictionaryRepositoryTest {
         }
     }
 
+    @Test fun `復元後に通常辞書で非表示の候補と専用辞書だけに残る履歴は予測の作業上限を消費しない`() {
+        val bytes = java.io.ByteArrayOutputStream()
+        SQLiteDictionaryRepository(context, databaseName()).use { repository ->
+            val source = repository.importSystem("ordinary", "通常", document("tea /紅茶/\ntest /共通/"))
+            repository.deleteCandidate(DeleteCandidateRequest(0, listOf(
+                StoredCandidateOriginRef(source.id, source.generation, CandidateOriginKind.STORED_SYSTEM, "test", "共通", null),
+            )), emptyMap())
+            repository.importSystem("exclusive", "専用", document("test /共通/"))
+            val draft = DictionarySettingsDraft(repository.listSources())
+            draft.stagePredictionOnly("exclusive", true)
+            repository.applySettingsEdits(draft.snapshot(), draft.baselineSystems)
+            repository.recordPredictionUsage(PredictionHistoryTarget("test", "共通", null, "共通")) { true }
+            repository.writeCompleteBackup(bytes, emptyList(), "suppressed-usage")
+        }
+        ValidatedDictionaryBackup.prepare(context, bytes.toByteArray().inputStream()).use { staged ->
+            SQLiteDictionaryRepository(context, databaseName()).use { target ->
+                target.restoreComplete(staged, target.dictionaryRevision())
+                val query = PredictionQuery("t", abbrev = true, workLimit = 5)
+                val result = target.predict(query, target.dictionaryRevision()) as PredictionSearchResult.Ready
+                assertEquals(listOf("紅茶"), result.items.map { it.committedText })
+            }
+        }
+    }
+
     @Test fun `日付辞書と異なる候補の代替辞書は専用辞書由来の巨大な使用履歴を復活させない`() {
         SQLiteDictionaryRepository(context, databaseName()).use { repository ->
             repository.importSystem("exclusive", "専用", document("test /対象外/共通/"))
