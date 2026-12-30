@@ -715,7 +715,13 @@ class SQLiteDictionaryRepository internal constructor(
             val sourceInfo = allSources.filter { it.enabled && (query.includePredictionOnlySources || !it.predictionOnly) }
             val fallbacks = fallbackInfo.filter { it.enabled && (query.includePredictionOnlySources || !it.predictionOnly) }
             val sourceScope = predictionSourceScope(query.includePredictionOnlySources)
-            val usageScope = predictionUsageScope(query, allSources, fallbacks)
+            val hasPredictionOnlySources = allSources.any { it.predictionOnly }
+            val usageArgs = try {
+                if (hasPredictionOnlySources) fallbackUsageArguments(query, fallbacks) else emptyList()
+            } catch (failure: PredictionReadLimitException) {
+                return@inReadTransaction PredictionSearchResult.Indeterminate(failure.failure)
+            }
+            val usageScope = if (hasPredictionOnlySources) predictionUsageScope(usageArgs) else ""
             val collector = PredictionCandidateCollector(query.limit, query.totalResultCharsLimit)
             val distinct = hashSetOf<String>()
             var work = 0
@@ -732,7 +738,7 @@ class SQLiteDictionaryRepository internal constructor(
             val readings = object : LinkedHashMap<String, List<PredictionCandidate>>(64, 0.75f, true) {}
             var cachedChars = 0L
             val bodies = PredictionReadingBodies(database, query.totalResultCharsLimit,
-                sourceInfo.mapIndexed { index, source -> source.id to index }.toMap(), sourceScope, usageScope)
+                sourceInfo.mapIndexed { index, source -> source.id to index }.toMap(), sourceScope, usageScope, usageArgs)
             fun prefetch(keys: List<String>) = bodies.prefetch(keys.distinct().filterNot(readings::containsKey), query.workLimit - work)
             fun resolve(key: String): List<PredictionCandidate> {
                 PredictionCancellation.check()
@@ -801,7 +807,8 @@ class SQLiteDictionaryRepository internal constructor(
                          FROM $TABLE_USAGE c INDEXED BY prediction_usage_recency
                          WHERE c.$COLUMN_DATE_EXPRESSION=0 AND c.$COLUMN_ENTRY_KEY>=?$upperClause$usageScope
                          ORDER BY $COLUMN_LAST_USED_SEQUENCE DESC,$COLUMN_ENTRY_KEY COLLATE BINARY,$COLUMN_COMMITTED_TEXT
-                         LIMIT ${query.workLimit + 1}""".trimIndent(), args.toTypedArray(),
+                         LIMIT ${query.workLimit + 1}""".trimIndent(),
+                    (if (usageArgs.isEmpty()) args else args + usageArgs).toTypedArray(),
                 ) { cursor ->
                     var previousSequence: Long? = null
                     var ready = cursor.moveToNext()
@@ -902,21 +909,62 @@ class SQLiteDictionaryRepository internal constructor(
         return (allSources to fallbacks).also { scope?.put(key, it) }
     }
 
-    private fun predictionUsageScope(
+    private fun fallbackUsageArguments(
         query: PredictionQuery,
-        allSources: List<DictionarySourceInfo>,
         fallbacks: List<SkkDictionarySource>,
+    ): List<String> = buildList {
+        var work = 0
+        var chars = 0L
+        fun chargeWork() {
+            PredictionCancellation.check()
+            if (++work > PredictionQuery.MAX_WORK_ITEMS) throw PredictionReadLimitException(PredictionSearchFailure.WORK_LIMIT)
+        }
+        for (source in fallbacks) {
+            if (!source.enabled || source.predictionOnly) continue
+            for (key in source.completionKeys(query.prefix)) {
+                chargeWork()
+                if (query.abbrev && key.any { it.code !in 0x20..0x7e }) continue
+                val requiresOkuri = !query.abbrev && source.section(key) == SkkDictionarySection.OKURI_ARI
+                for (candidate in source.candidates(key)) {
+                    chargeWork()
+                    if (candidate.dateExpression || requiresOkuri && candidate.okuriCondition == null) continue
+                    val okuri = candidate.okuriCondition.orEmpty()
+                    val suffix = if (requiresOkuri) okuri else ""
+                    chars += source.id.length.toLong() + key.length + candidate.text.length * 2L + okuri.length + suffix.length
+                    if (chars > PredictionQuery.MAX_TOTAL_RESULT_CHARS) {
+                        throw PredictionReadLimitException(PredictionSearchFailure.RESULT_LIMIT)
+                    }
+                    // API 26 のバインド数上限に一括読み込みの見出し分を残します。
+                    if (size >= 128 * 5) throw PredictionReadLimitException(PredictionSearchFailure.WORK_LIMIT)
+                    add(source.id)
+                    add(key)
+                    add(candidate.text)
+                    add(okuri)
+                    add(candidate.text + suffix)
+                }
+            }
+        }
+    }
+
+    private fun predictionUsageScope(
+        fallbackArgs: List<String> = emptyList(),
     ): String {
-        if (allSources.none { it.predictionOnly } ||
-            fallbacks.any { !it.predictionOnly && it.completionKeys(query.prefix).iterator().hasNext() }) return ""
         // 専用辞書だけに一致する使用記録は候補の順位にも作業上限にも含めません。
         // 出典のない古い記録や通常辞書にも一致する記録は従来の扱いを維持します。
         val origin = """SELECT 1 FROM $TABLE_CANDIDATES d
             JOIN $TABLE_SOURCES s ON d.$COLUMN_SOURCE_ID=s.$COLUMN_ID
             WHERE d.$COLUMN_ENTRY_KEY=c.$COLUMN_ENTRY_KEY AND d.$COLUMN_TEXT=c.$COLUMN_TEMPLATE_TEXT
             AND COALESCE(d.$COLUMN_OKURI,'')=c.$COLUMN_OKURI AND d.$COLUMN_DATE_EXPRESSION=0""".trimIndent()
+        val fallback = if (fallbackArgs.isEmpty()) "" else {
+            val rows = List(fallbackArgs.size / 5) { "(?,?,?,?,?)" }.joinToString(",")
+            """ OR EXISTS (SELECT 1 FROM (VALUES $rows) f
+                WHERE f.column2=c.$COLUMN_ENTRY_KEY AND f.column3=c.$COLUMN_TEMPLATE_TEXT AND f.column4=c.$COLUMN_OKURI
+                AND f.column5=c.$COLUMN_COMMITTED_TEXT AND NOT EXISTS (SELECT 1 FROM $TABLE_SUPPRESSIONS x
+                    WHERE x.$COLUMN_SOURCE_ID=f.column1 AND x.$COLUMN_ENTRY_KEY=f.column2 AND x.$COLUMN_TEXT=f.column3
+                    AND x.$COLUMN_OKURI=f.column4 AND x.$COLUMN_DATE_EXPRESSION=0))""".trimIndent()
+        }
         return " AND (NOT EXISTS ($origin AND s.$COLUMN_PREDICTION_ONLY=1) OR " +
-            "EXISTS ($origin AND ${predictionSourceScope(false)}))"
+            "EXISTS ($origin AND ${predictionSourceScope(false)})$fallback)"
     }
 
     @Synchronized
@@ -953,7 +1001,7 @@ class SQLiteDictionaryRepository internal constructor(
                 val upperClause = if (upper == null) "" else " AND c.$COLUMN_ENTRY_KEY < ?"
                 val sourceScope = predictionSourceScope(query.includePredictionOnlySources)
                 // ここまで残る読みには代替辞書の候補がありません。
-                val usageScope = predictionUsageScope(query, allSources, emptyList())
+                val usageScope = if (allSources.any { it.predictionOnly }) predictionUsageScope() else ""
                 repeat(2) {
                     args += query.prefix
                     if (upper != null) args += upper

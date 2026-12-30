@@ -9,6 +9,7 @@ import se.haya.skk.core.CompletionQuery
 import se.haya.skk.core.PredictionHistoryTarget
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchResult
+import se.haya.skk.core.date.DateSkkDictionary
 import se.haya.skk.core.dictionary.SkkDictionaryCodec
 import se.haya.skk.core.dictionary.SkkDictionaryCandidate
 import se.haya.skk.core.dictionary.SkkDictionaryDocument
@@ -574,6 +575,30 @@ class SQLiteDictionaryRepositoryTest {
         SQLiteDictionaryRepository(context, name).use { reopened ->
             val target = PredictionHistoryTarget("かな", "仮名", null, "仮名")
             assertTrue(checkNotNull(reopened.predictionUsage(target, reopened.dictionaryRevision())) > 0)
+        }
+    }
+
+    @Test fun `日付辞書と異なる候補の代替辞書は専用辞書由来の巨大な使用履歴を復活させない`() {
+        SQLiteDictionaryRepository(context, databaseName()).use { repository ->
+            repository.importSystem("exclusive", "専用", document("test /対象外/共通/"))
+            repository.importSystem("ordinary", "通常", document("tea /紅茶/"))
+            val draft = DictionarySettingsDraft(repository.listSources())
+            draft.stagePredictionOnly("exclusive", true)
+            repository.applySettingsEdits(draft.snapshot(), draft.baselineSystems)
+            val shared = PredictionHistoryTarget("test", "共通", null, "共通")
+            repository.recordPredictionUsage(shared) { true }
+            repository.recordPredictionUsage(PredictionHistoryTarget("test", "対象外", null, "履".repeat(1_100))) { true }
+            val revision = repository.dictionaryRevision()
+            val query = PredictionQuery("t", abbrev = true, totalResultCharsLimit = 1_000)
+            val dates = DateSkkDictionary.builtinSource()
+            val withoutDuplicate = repository.predict(query, revision, listOf(dates)) as PredictionSearchResult.Ready
+            assertEquals(listOf("紅茶"), withoutDuplicate.items.map { it.committedText })
+
+            val fallback = SkkDictionarySource("fallback", 0, document("test /共通/別/\ntoast /トースト/").entries)
+            val withDuplicate = repository.predict(query, revision, listOf(dates, fallback)) as PredictionSearchResult.Ready
+            assertEquals(listOf("共通", "紅茶", "別", "トースト"), withDuplicate.items.map { it.committedText })
+            assertEquals(shared, withDuplicate.items.first().historyTarget)
+            assertEquals(1L, withDuplicate.items.first().lastUsedSequence)
         }
     }
 

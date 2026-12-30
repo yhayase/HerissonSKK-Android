@@ -44,6 +44,7 @@ internal class PredictionReadingBodies(
     private val sourceOrder: Map<String, Int>,
     private val sourceScope: String,
     private val usageScope: String,
+    private val usageArgs: List<String>,
 ) {
     private val buffered = mutableMapOf<PredictionBodyKind, Map<String, List<PredictionBodyRow>>>()
 
@@ -102,7 +103,7 @@ internal class PredictionReadingBodies(
         }
         predictionRead(database,
             "SELECT c.entry_key,$oversized,$columns FROM ${kind.from} WHERE ${kind.where}$scope AND c.entry_key IN ($placeholders) ORDER BY $order LIMIT $limit",
-            keys.toTypedArray(),
+            (if (kind == PredictionBodyKind.USAGE && usageArgs.isNotEmpty()) usageArgs + keys else keys).toTypedArray(),
         ) { cursor ->
             while (cursor.moveToNext()) {
                 PredictionCancellation.check()
