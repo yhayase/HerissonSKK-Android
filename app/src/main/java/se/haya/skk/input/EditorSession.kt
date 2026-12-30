@@ -925,11 +925,11 @@ class EditorSession(
 
     private fun isOrdinaryInput(action: BasicSkkAction): Boolean = when (action) {
         is BasicSkkAction.Text -> !engine.isCandidateTextCommand(action)
-        is BasicSkkAction.Edit -> engine.state.phase != InputPhase.SELECTING ||
-            action.command != EditCommand.PAGE_UP && action.command != EditCommand.PAGE_DOWN
-        BasicSkkAction.Backspace -> engine.state.phase != InputPhase.SELECTING
-        is BasicSkkAction.TouchText, BasicSkkAction.Delete,
-        BasicSkkAction.Left, BasicSkkAction.Right, BasicSkkAction.Home, BasicSkkAction.End -> true
+        is BasicSkkAction.TouchText -> true
+        // 候補選択中の編集キーは、候補を閉じて復元した読みには適用しません。
+        is BasicSkkAction.Edit, BasicSkkAction.Backspace, BasicSkkAction.Delete,
+        BasicSkkAction.Left, BasicSkkAction.Right, BasicSkkAction.Home, BasicSkkAction.End ->
+            engine.state.phase != InputPhase.SELECTING
         else -> false
     }
 

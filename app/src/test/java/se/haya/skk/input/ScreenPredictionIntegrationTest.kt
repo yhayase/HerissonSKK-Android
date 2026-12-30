@@ -436,21 +436,30 @@ class ScreenPredictionIntegrationTest {
         assertTrue(f.learned.isEmpty())
     }
 
-    @Test fun `辞書更新の通知前に旧候補で押した物理 Backspace とページ操作は読みへ適用しない`() {
+    @Test fun `辞書更新の通知前に旧候補で押した編集キーは復元した読みとカーソルを変えない`() {
         val sources = { exclusive: Boolean -> listOf(source("scoped", "せんよう /専用語/", exclusive)) }
-        for (action in listOf(BasicSkkAction.Backspace,
-            BasicSkkAction.Edit(EditCommand.PAGE_UP), BasicSkkAction.Edit(EditCommand.PAGE_DOWN))) {
+        val actions = listOf(BasicSkkAction.Backspace, BasicSkkAction.Delete, BasicSkkAction.Left,
+            BasicSkkAction.Right, BasicSkkAction.Home, BasicSkkAction.End) +
+            EditCommand.entries.map { BasicSkkAction.Edit(it) }
+        for (action in actions) {
             val f = Fixture(systems = { sources(false) }, emacsEnabled = true)
             f.touch("せんよう", boundary = true)
+            f.session.handle(BasicSkkAction.Left)
+            assertEquals(3, f.session.engine.state.cursor)
             f.session.handle(BasicSkkAction.ConvertNext)
             assertEquals(InputPhase.SELECTING, f.session.engine.state.phase)
             f.changeScope(true, sources, notify = false)
-            assertTrue(f.session.handle(action))
+            assertTrue(action.toString(), f.session.handle(action))
+            f.drain()
             assertEquals(InputPhase.READING, f.session.engine.state.phase)
-            assertEquals("せんよう", f.text)
+            assertEquals(action.toString(), "せんよう", f.text)
+            assertEquals(action.toString(), 3, f.session.engine.state.cursor)
             assertNull(f.session.notice)
+            assertEquals(0, f.connection.commits)
+            assertEquals(0, f.connection.deletions)
             assertTrue(f.connection.editorActions.isEmpty())
             assertTrue(f.learned.isEmpty())
+            assertTrue(f.history.isEmpty())
         }
     }
 
