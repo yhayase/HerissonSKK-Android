@@ -1,11 +1,13 @@
 import collections
 import gzip
 import hashlib
+import lzma
 from pathlib import Path
 import tempfile
 import unittest
 
 from prediction import build_screen_asset as builder
+from prediction import extend_screen_asset as extension
 
 
 def token(surface, reading, kind):
@@ -74,10 +76,10 @@ class ScreenPredictionAssetTest(unittest.TestCase):
         self.assertIn(("すまーとふぉん", "スマートフォン", "kata", "0", "0"), words)
         self.assertTrue(any(len(reading) == 1 for reading, *_ in words))
         self.assertTrue(any(len(reading) >= 8 and int(total) > 0 for reading, _, _, total, _ in words))
-        self.assertLessEqual(len(words), builder.MAX_WORDS)
-        self.assertLessEqual(builder.ASSET.stat().st_size, 512 * 1024)
+        self.assertEqual(len(words), builder.MAX_WORDS + extension.ADDITIONS)
+        self.assertLessEqual(builder.ASSET.stat().st_size, extension.MAX_COMPRESSED_BYTES)
         self.assertEqual(
-            "4964571f256601b464e3646a611dc20c8c9c949534d17dc701651c879df7d2d5",
+            "c9b078c19088ec3426831a5983ea070b2932f363ea94039d88fe0f2dff1e14c5",
             hashlib.sha256(builder.ASSET.read_bytes()).hexdigest(),
         )
         keys = [row[:2] for row in words]
@@ -87,15 +89,73 @@ class ScreenPredictionAssetTest(unittest.TestCase):
         transitions = collections.defaultdict(list)
         for context, reading, surface, frequency in rows_from(text, "T"):
             self.assertIn((reading, surface), key_set)
-            self.assertGreaterEqual(int(frequency), builder.MIN_COUNT)
+            self.assertGreaterEqual(int(frequency), 2)
             transitions[context].append((-int(frequency), reading, surface))
         self.assertTrue(any(context.startswith("s:") for context in transitions))
         self.assertTrue(any(context.startswith("a:") for context in transitions))
+        self.assertLessEqual(len(transitions), extension.MAX_CONTEXTS)
         self.assertLessEqual(sum(context.startswith("s:") for context in transitions), builder.MAX_SUFFIXES)
         self.assertEqual(sorted(transitions), list(transitions))
         for group in transitions.values():
             self.assertLessEqual(len(group), builder.MAX_NEXT)
             self.assertEqual(sorted(set(group)), group)
+
+    def test_added_words_and_contexts_cover_daily_vocabulary(self):
+        words, transitions = extension.read_base(builder.ASSET)
+        for key in [("きーぼーど", "キーボード"), ("めっせーじ", "メッセージ")]:
+            kind, frequency, opening = words[key]
+            self.assertEqual(("kata", 0), (kind, opening))
+            self.assertGreater(frequency, 0)
+        self.assertGreater(transitions["a:音楽"]["そふと", "ソフト"], 0)
+        self.assertGreater(transitions["a:メッセージ"]["を", "を"], 0)
+        self.assertNotIn(("ぺーじ", "ページ"), transitions.get("a:この", {}))
+        self.assertNotIn(("まがじん", "マガジン"), transitions.get("a:メール", {}))
+        self.assertNotIn(("ばっく", "バック"), transitions.get("a:トラック", {}))
+        surfaces = {surface for _, surface in words}
+        self.assertTrue({"ピエロ", "イエロー", "クレープ", "パチンコ"} <= surfaces)
+        self.assertTrue({"アダルト", "アダルトサイト", "トラックバック", "トラバ",
+                         "プライバシーポリシー", "アフィリエイト"}.isdisjoint(surfaces))
+
+    def test_ngram_generation_preserves_base_rows_and_needs_an_explicit_context(self):
+        previous, following = ("じかい", "次回"), ("ちゅうもん", "注文")
+        words = {previous: ("kanji", 4, 0), following: ("kanji", 4, 0)}
+        transitions = {"a:次回": {following: 3}, "s:次回": {following: 6}}
+        compound = extension.Candidate("コーヒーメーカー", 100_000, False)
+        page = extension.Candidate("ページ", 100_000, True)
+        words["この", "この"] = ("hira", 4, 0)
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = [Path(temporary) / f"{order}.xz" for order in (1, 2, 3)]
+            paths[1].write_bytes(lzma.compress(
+                "次回 注文\t12000\nこの ページ\t1000000\n次回 ページ\t1000000\n".encode()
+            ))
+            paths[2].write_bytes(lzma.compress(
+                "次回 コーヒー メーカー\t16000\nコーヒー メーカー 注文\t8000\n".encode()
+            ))
+            rows, scale, matched = extension.context_data(
+                paths, words, transitions, [compound, page],
+                {("コーヒー", "メーカー"): compound.surface},
+            )
+        self.assertEqual((4000, 1), (scale, matched))
+        self.assertEqual({"a:次回": {compound.key: 16000}, "a:コーヒーメーカー": {following: 8000}}, rows)
+        merged_words = words | {compound.key: ("kata", 5, 0), page.key: ("kata", 5, 0)}
+        ranked = extension.ranked_transitions(merged_words, transitions, rows, {}, scale)
+        blob, contexts, count = extension.compact_text(merged_words, transitions, ranked)
+        self.assertEqual((3, 4), (contexts, count))
+        result = rows_from(gzip.decompress(blob).decode(), "T")
+        self.assertIn(("a:次回", "ちゅうもん", "注文", "3"), result)
+        self.assertIn(("s:次回", "ちゅうもん", "注文", "6"), result)
+        self.assertIn(("a:次回", *compound.key, "4"), result)
+        self.assertIn(("a:コーヒーメーカー", "ちゅうもん", "注文", "2"), result)
+
+    def test_pinned_input_hash_rejects_a_modified_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "1.xz"
+            source.write_bytes(b"fixture")
+            digest = hashlib.sha256(b"fixture").hexdigest()
+            extension.check_hash(source, digest)
+            source.write_bytes(b"changed fixture")
+            with self.assertRaises(ValueError):
+                extension.check_hash(source, digest)
 
     def test_notice_covers_fixed_source_cards(self):
         notice = (builder.ROOT / "core/src/main/resources/META-INF/Screen-Prediction.txt").read_text(encoding="utf-8")
@@ -109,6 +169,8 @@ class ScreenPredictionAssetTest(unittest.TestCase):
                 self.assertIn(card, notice)
             self.assertLessEqual(int(row["first_year"]), 1930)
         self.assertIn("https://www.aozora.gr.jp/guide/kijyunn.html", notice)
+        self.assertIn("https://www.s-yata.jp/corpus/nwc2010/ngrams/", notice)
+        self.assertIn("二次配布", notice)
         self.assertIn("Nara Institute of Science", notice)
         self.assertIn("NO WARRANTY", notice)
 

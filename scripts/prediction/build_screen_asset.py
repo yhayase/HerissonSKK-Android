@@ -254,7 +254,7 @@ def write_gzip(path, contents):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--books", type=Path, required=True, help="固定版 XHTML の保存先")
-    parser.add_argument("--output", type=Path, default=ASSET, help="生成先の gzip ファイル")
+    parser.add_argument("--output", type=Path, required=True, help="基礎資産の gzip 生成先")
     args = parser.parse_args()
     contents = asset_text(corpus_books(args.books), read_rows(SOURCE_DIR / "supplemental.tsv")).encode("utf-8")
     write_gzip(args.output, contents)

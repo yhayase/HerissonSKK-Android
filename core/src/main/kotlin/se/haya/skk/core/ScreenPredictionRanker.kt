@@ -243,8 +243,8 @@ class ScreenPredictionRanker private constructor(
     companion object {
         private const val ASSET = "/se/haya/skk/core/prediction/screen-v1.tsv.gz"
         private const val FIRST_PAGE_SIZE = 4
-        private const val MAX_WORDS = 8_000
-        private const val MAX_CONTEXTS = MAX_WORDS + 12_000
+        private const val MAX_WORDS = 13_000
+        private const val MAX_CONTEXTS = 20_000
         private const val MAX_TRANSITIONS = 12
         private val kinds = setOf("kanji", "hira", "kata", "particle", "aux", "conjunction", "punct")
         private val termOrder = compareBy<HistoryTerm, String>(CODE_POINT_ORDER) { it.reading }
