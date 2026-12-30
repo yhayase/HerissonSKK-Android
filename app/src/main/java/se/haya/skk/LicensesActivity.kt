@@ -79,7 +79,7 @@ internal enum class LicenseItem(
     APACHE_2_0("apache-2.0", "Apache License 2.0", "Apache-2.0", "META-INF/Apache-2.0.txt"),
     ICU("icu", "ICU License", "Unicode と ICU のライセンス", "META-INF/icu-LICENSE.txt"),
     PROJECT_X0213("project-x0213", "Project X0213 の文字コード対応表", "自由な利用・変更・配布の許諾と著作権表示", "META-INF/Project-X0213.txt"),
-    SCREEN_PREDICTION("screen-prediction", "画面キーボードの予測データ", "集計に使った作品と解析辞書の出典", "META-INF/Screen-Prediction.txt");
+    SCREEN_PREDICTION("screen-prediction", "画面キーボードの予測データ", "集計に使った作品・コーパス・解析辞書の出典", "META-INF/Screen-Prediction.txt");
 
     companion object {
         fun fromId(id: String): LicenseItem? = entries.firstOrNull { it.id == id }

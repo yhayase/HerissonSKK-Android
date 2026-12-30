@@ -717,6 +717,14 @@ class DictionarySettingsActivity : SettingsPageActivity() {
         setStatusText("変更はまだ保存されていません")
     }
 
+    internal fun setSourcePredictionOnly(id: String, predictionOnly: Boolean) {
+        val current = draft ?: return
+        if (busy || systemSources.none { it.id == id }) return
+        current.stagePredictionOnly(id, predictionOnly)
+        systemSources = systemSources.map { if (it.id == id) it.copy(predictionOnly = predictionOnly) else it }
+        setStatusText(if (current.hasChanges) "変更はまだ保存されていません" else null)
+    }
+
     internal fun showMoveSourceDialog(source: DictionarySourceInfo, index: Int) {
         if (busy || index !in systemSources.indices || systemSources[index].id != source.id) return
         val actions = buildList {

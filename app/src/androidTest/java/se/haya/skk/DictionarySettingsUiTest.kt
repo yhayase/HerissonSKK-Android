@@ -17,6 +17,7 @@ import androidx.test.espresso.assertion.ViewAssertions.matches
 import androidx.test.espresso.idling.CountingIdlingResource
 import androidx.test.espresso.matcher.RootMatchers.isDialog
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
+import androidx.test.espresso.matcher.ViewMatchers.isChecked
 import androidx.test.espresso.matcher.ViewMatchers.withContentDescription
 import androidx.test.espresso.matcher.ViewMatchers.withId
 import androidx.test.espresso.matcher.ViewMatchers.withText
@@ -30,6 +31,7 @@ import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.hamcrest.Matchers.not
 import se.haya.skk.core.dictionary.SkkDictionaryCodec
 import se.haya.skk.dictionary.DictionaryManager
 import se.haya.skk.dictionary.DictionaryManagerStatus
@@ -40,6 +42,51 @@ import se.haya.skk.dictionary.SQLiteDictionaryRepository
 /** 専用DBで実際のドラッグ、確認、保存を検証し、利用中の辞書には触れません。 */
 @RunWith(AndroidJUnit4::class)
 class DictionarySettingsUiTest {
+    @Test fun predictionOnlySingleDictionaryUsesDraftAndSurvivesRecreation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val database = "dictionary-ui-prediction-${UUID.randomUUID()}.db"
+        val repository = SQLiteDictionaryRepository(context, database)
+        val executor = Executors.newSingleThreadExecutor()
+        val handler = Handler(Looper.getMainLooper())
+        val work = CountingIdlingResource("辞書管理の処理")
+        IdlingRegistry.getInstance().register(work)
+        val manager = DictionaryManager(repository, work.track(executor),
+            work.track(Executor { check(handler.post(it)) }), ownedExecutor = executor)
+        var scenario: ActivityScenario<DictionarySettingsActivity>? = null
+        try {
+            repository.importSystem("single", "試験辞書", SkkDictionaryCodec.parseText("かな /甲/\n"))
+            manager.loadAsync()
+            onIdle()
+            DictionarySettingsActivity.managerFactoryForTest = { manager }
+            scenario = ActivityScenario.launch(DictionarySettingsActivity::class.java)
+            val checkbox = withContentDescription("試験辞書を拡張予測専用にする")
+            onView(checkbox).check(matches(not(isChecked()))).perform(click())
+            assertFalse(repository.listSources().first { it.id == "single" }.predictionOnly)
+            scenario.onActivity { activity ->
+                val field = DictionarySettingsActivity::class.java.getDeclaredField("draft").apply { isAccessible = true }
+                assertTrue((field.get(activity) as DictionarySettingsDraft).hasChanges)
+            }
+            scenario.recreate()
+            onView(checkbox).check(matches(isChecked())).perform(click())
+            scenario.onActivity { activity ->
+                val field = DictionarySettingsActivity::class.java.getDeclaredField("draft").apply { isAccessible = true }
+                assertFalse((field.get(activity) as DictionarySettingsDraft).hasChanges)
+            }
+            onView(checkbox).perform(click())
+            awaitSettingsFinished(DictionarySettingsActivity::class.java, "辞書管理の保存後") {
+                onView(withId(R.id.settings_save)).perform(click())
+            }
+            assertTrue(repository.listSources().first { it.id == "single" }.predictionOnly)
+        } finally {
+            IdlingRegistry.getInstance().unregister(work)
+            scenario?.close()
+            DictionarySettingsActivity.managerFactoryForTest = null
+            manager.close()
+            assertTrue(executor.awaitTermination(15, TimeUnit.SECONDS))
+            context.deleteDatabase(database)
+        }
+    }
+
     @Test fun multirowDragKeepsPreferenceAdapterAndDraftOrderInSync() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
