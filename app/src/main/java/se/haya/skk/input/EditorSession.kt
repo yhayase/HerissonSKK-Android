@@ -925,7 +925,7 @@ class EditorSession(
 
     private fun isOrdinaryInput(action: BasicSkkAction): Boolean = when (action) {
         is BasicSkkAction.Text -> !engine.isCandidateTextCommand(action)
-        is BasicSkkAction.TouchText -> true
+        is BasicSkkAction.TouchText, is BasicSkkAction.SetTouchPrediction -> true
         // 候補選択中の編集キーは、候補を閉じて復元した読みには適用しません。
         is BasicSkkAction.Edit, BasicSkkAction.Backspace, BasicSkkAction.Delete,
         BasicSkkAction.Left, BasicSkkAction.Right, BasicSkkAction.Home, BasicSkkAction.End ->

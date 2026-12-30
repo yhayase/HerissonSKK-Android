@@ -334,6 +334,25 @@ class ScreenPredictionIntegrationTest {
         }
     }
 
+    @Test fun `辞書更新の通知前に物理候補から画面候補へ切り替えても予測を表示する`() {
+        val sources = { exclusive: Boolean -> listOf(source("scoped", "かな /仮名/\nかなもの /金物/", exclusive)) }
+        val f = Fixture(systems = { sources(false) })
+        f.session.setTouchCandidatePresentation(false)
+        f.session.handle(BasicSkkAction.Text("Kana"))
+        f.session.handle(BasicSkkAction.ConvertNext)
+        assertEquals(InputPhase.SELECTING, f.session.engine.state.phase)
+
+        f.changeScope(true, sources, notify = false)
+        f.session.setTouchCandidatePresentation(true)
+        assertEquals(InputPhase.READING, f.session.engine.state.phase)
+        f.touch("も")
+        f.drain()
+        assertEquals("かなも", f.text)
+        assertFalse(f.session.view.prediction!!.physical)
+        assertEquals("金物", f.tap("金物").expectedCandidate!!.committedText)
+        assertTrue(f.learned.isEmpty())
+    }
+
     @Test fun `辞書更新の通知前に入力した文字は候補を閉じた後に一度だけ読みへ入る`() {
         val sources = { exclusive: Boolean -> listOf(source("scoped", "せんよう /専用語/", exclusive)) }
         for (defer in listOf(false, true)) {
