@@ -44,7 +44,7 @@ Akaza は開発上の参考に限ります。コード、辞書、統計を取�
 
 ## データ生成と配布
 
-[既存の生成手順](screen-prediction-data.md)で青空文庫11作品から作った基礎8,000語と遷移を維持します。現行の IPADIC の用途は形態素解析です。追加語の出典と頻度の算出方法は未決定です。IPADIC の単語コストは日常での出現頻度を示さないため、コスト順だけで採用語を決めません。
+[既存の生成手順](screen-prediction-data.md)で青空文庫11作品から作った基礎8,000語と遷移を維持します。現行の IPADIC の用途は形態素解析です。[NWC2010 の形態素 N-gram による試作](katakana-prediction-nwc2010.md)では、日常語の選定と頻度・共起の換算を試しました。配布用の語彙は未確定です。IPADIC の単語コストは日常での出現頻度を示さないため、コスト順だけで採用語を決めません。
 
 IPADIC から直接語彙を抽出する場合は、[COPYING](https://sources.debian.org/src/mecab-ipadic/2.7.0-20070801%2Bmain-2.1/COPYING) に従い、NAIST の著作権表示と許諾・免責の全文、ICOT の無保証条項を保持します。[現行の通知](../core/src/main/resources/META-INF/Screen-Prediction.txt)に抽出した語彙の出典と加工内容を追記し、配布物ごとに通知が含まれることを検証します。
 
