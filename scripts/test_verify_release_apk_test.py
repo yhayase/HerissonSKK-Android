@@ -4,7 +4,9 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 import warnings
 import zipfile
 
@@ -25,6 +27,12 @@ class SourceVerificationTest(unittest.TestCase):
         self.source = self.root / "source.txt"
         self.source.write_text("初回\n", encoding="utf-8")
         (self.root / ".gitignore").write_text("/build/\n", encoding="utf-8")
+        gradle = self.root / "app/build.gradle.kts"
+        gradle.parent.mkdir()
+        gradle.write_text(
+            'applicationId = "se.haya.skk"\nversionName = "1.0.0"\nversionCode = 2\nminSdk = 26\ntargetSdk = 36\n',
+            encoding="utf-8",
+        )
         self.commit = self.commit_all()
         self.record = "docs/releases/1.0.0.md"
         self.result = self.root / "build/reports/local-verification/test-run/result.json"
@@ -59,6 +67,42 @@ class SourceVerificationTest(unittest.TestCase):
         target = VERIFY.compare_target(self.root, self.commit, "HEAD", self.record, prepare=False)
         with self.assertRaisesRegex(ValueError, self.record):
             VERIFY.record_text(self.root, target, self.record)
+
+    def test_final_verification_checks_recorded_build_commit(self):
+        self.read_result()
+        record = self.root / self.record
+        record.parent.mkdir(parents=True)
+        correct = f"| ビルド対象 | `{self.commit}`（未コミットの変更なし） |\n"
+        record.write_text(correct, encoding="utf-8")
+        target = self.commit_all()
+        args = SimpleNamespace(result=self.result, target=target, prepare=False, build_tools=None)
+        with mock.patch.object(VERIFY, "find_build_tools", side_effect=RuntimeError("Build Tools")) as find_tools:
+            with self.assertRaisesRegex(RuntimeError, "Build Tools"):
+                VERIFY.verify(args)
+        find_tools.assert_called_once_with(self.root, None)
+
+        for content in (
+            "# リリース記録\n",
+            correct * 2,
+            correct + "| ビルド対象 | 未記入 |\n",
+            f"| ビルド対象 | `{self.commit[:7]}` |\n",
+            f"| ビルド対象 | `{'z' * 40}` |\n",
+            f"| ビルド対象 | `{'0' * 40}` |\n",
+            f"| ビルド対象 | `{target}` |\n",
+        ):
+            with self.subTest(content=content):
+                record.write_text(content, encoding="utf-8")
+                args.target = self.commit_all()
+                with self.assertRaisesRegex(ValueError, "ビルド対象"):
+                    VERIFY.verify(args)
+
+    def test_prepare_skips_current_record_check(self):
+        self.read_result()
+        args = SimpleNamespace(result=self.result, target=self.commit, prepare=True, build_tools=None)
+        with mock.patch.object(VERIFY, "find_build_tools", side_effect=RuntimeError("Build Tools")) as find_tools:
+            with self.assertRaisesRegex(RuntimeError, "Build Tools"):
+                VERIFY.verify(args)
+        find_tools.assert_called_once_with(self.root, None)
 
     def test_prepare_requires_exact_verified_commit(self):
         record = self.root / self.record

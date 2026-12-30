@@ -21,6 +21,7 @@ TOOLS_NS = "{http://schemas.android.com/tools}"
 COMPONENTS = {"activity", "activity-alias", "service", "provider", "receiver", "instrumentation"}
 REQUESTED_PERMISSIONS = {"uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m"}
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+"
+COMMIT_ID = r"[0-9a-f]{40}(?:[0-9a-f]{24})?"
 SHA256 = r"[0-9a-f]{64}"
 SIGNATURE_ENTRY = re.compile(r"META-INF/(?:MANIFEST\.MF|[^/]+\.(?:SF|RSA|DSA|EC)|SIG-[^/]+)", re.I)
 
@@ -59,7 +60,7 @@ def read_local_result(result_path):
     commit = result.get("commit", "")
     require(result.get("success") is True and result.get("dirty") is False,
             "ローカル検証が成功していないか、検証時に未コミットの変更がありました")
-    require(re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit)
+    require(re.fullmatch(COMMIT_ID, commit)
             and git(root, "rev-parse", "--verify", f"{commit}^{{commit}}").strip() == commit,
             "ローカル検証のコミットを確認できません")
     release_artifacts = [artifact for artifact in result.get("artifacts", []) if artifact.get("variant") == "release"]
@@ -109,6 +110,14 @@ def record_text(root, target, path):
     require(git(root, "ls-tree", "--name-only", target, "--", path).strip(),
             f"リリース対象に {path} がありません")
     return git(root, "show", f"{target}:{path}")
+
+
+def check_record_build_commit(record, commit):
+    fields = re.findall(r"^[ \t]*\|[ \t]*ビルド対象[ \t]*(?=\||$)(.*)$", record, re.M)
+    require(len(fields) == 1, "配布記録に「ビルド対象」の行を一つ記載してください")
+    recorded = re.fullmatch(rf"\|[ \t]*`({COMMIT_ID})`[ \t]*(?:（[^|`]*）[ \t]*)?\|[ \t]*", fields[0])
+    require(recorded, "配布記録の「ビルド対象」に完全なコミット ID を記載してください")
+    require(recorded[1] == commit, "配布記録の「ビルド対象」がローカル検証のコミットと一致しません")
 
 
 def record_values(record, labels, pattern):
@@ -288,6 +297,8 @@ def verify(args):
     path = f"docs/releases/{version}.md"
     target = compare_target(root, commit, args.target, path, args.prepare)
     candidate_record = None if args.prepare else record_text(root, target, path)
+    if candidate_record is not None:
+        check_record_build_commit(candidate_record, commit)
     build_tools = find_build_tools(root, args.build_tools)
     signed = args.output_dir.resolve() / f"HerissonSKK-{version}.apk"
     previous = args.previous_apk.resolve()
