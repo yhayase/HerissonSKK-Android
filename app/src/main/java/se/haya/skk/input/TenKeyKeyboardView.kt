@@ -134,7 +134,10 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
         for (rowIndex in 0..3) {
             val row = LinearLayout(context).apply { orientation = HORIZONTAL; isMotionEventSplittingEnabled = false }
             row.addView(when (rowIndex) {
-                0 -> key(when(controller.face) { TenKeyController.Face.KANA -> "ABC"; TenKeyController.Face.ALPHA -> "123"; else -> "かな" }) { controller.cycleFace(); updateModeForFace(); rebuild() }
+                0 -> key("") { controller.cycleFace(); updateModeForFace(); rebuild() }.apply {
+                    val index = controller.face.ordinal
+                    setModeChoices(listOf("あ", "A", "1"), index, "入力面切替", listOf("かな面", "英字面", "数字面")[index])
+                }
                 1 -> kindKey()
                 2 -> key("記号") { showSymbols(it) }
                 else -> {
@@ -289,8 +292,12 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
         if (shiftPending) action(BasicSkkAction.CancelTouchShift)
     }
     private fun kindKey(): Button {
-        val label = when(controller.face) { TenKeyController.Face.KANA -> if (controller.katakana) "あ" else "ア"; TenKeyController.Face.ALPHA -> if (controller.wideAlpha) "A" else "全Ａ"; else -> if (controller.wideNumber) "1" else "全１" }
-        return gestureKey(label, null, true)
+        val kana = controller.face == TenKeyController.Face.KANA
+        val selected = if (kana) controller.katakana else if (controller.face == TenKeyController.Face.ALPHA) controller.wideAlpha else controller.wideNumber
+        return gestureKey("", null, true).apply {
+            setModeChoices(if (kana) listOf("あ", "ア") else listOf("半", "全"), if (selected) 1 else 0,
+                "文字種切替", if (kana) { if (selected) "カタカナ" else "ひらがな" } else { if (selected) "全角" else "半角" })
+        }
     }
     private fun characterKey(group: List<String>): Button = gestureKey(
         if (controller.face == TenKeyController.Face.ALPHA && group[0].first().isLetter()) group.joinToString("").let { if (controller.uppercase) it.uppercase() else it }

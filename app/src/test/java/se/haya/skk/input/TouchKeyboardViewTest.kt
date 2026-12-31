@@ -183,7 +183,7 @@ class TouchKeyboardViewTest {
         val area = view.getChildAt(1) as ViewGroup
         assertEquals(4, area.childCount)
         assertEquals("空白", key(view, "␣").contentDescription)
-        assertEquals(listOf("", "123", "あ", "␣", ",", ".", "⏎"),
+        assertEquals(listOf("", "123", "あ A", "␣", ",", ".", "⏎"),
             buttons(area.getChildAt(3)).map { it.text.toString() })
         assertTrue(buttons(area.getChildAt(2)).any { it.text.toString() == "-" })
     }
@@ -210,13 +210,13 @@ class TouchKeyboardViewTest {
         val oldSwitch = buttons(view).filterIsInstance<LayoutSwitchKey>().single()
         oldSwitch.performClick()
         assertTrue(commands.isEmpty())
-        key(view, "ABC").performClick()
+        key(view, "あ A 1").performClick()
         key(view, "a/A").performClick()
-        key(view, "全Ａ").performClick()
+        key(view, "半 全").performClick()
         val oldTenKeyCharacter = key(view, "ABC")
         buttons(view).filterIsInstance<LayoutSwitchKey>().single().performClick()
         assertNotNull(key(view, "Q"))
-        assertNotNull(key(view, "ア"))
+        assertNotNull(key(view, "ア A"))
         oldSwitch.performClick()
         oldCharacter.performClick()
         oldTenKeyCharacter.performClick()
@@ -224,8 +224,8 @@ class TouchKeyboardViewTest {
         key(view, "123").performClick()
         key(view, "記号2").performClick()
         buttons(view).filterIsInstance<LayoutSwitchKey>().single().performClick()
-        assertNotNull(key(view, "ABC"))
-        assertNotNull(key(view, "A"))
+        assertNotNull(key(view, "あ A 1"))
+        assertNotNull(key(view, "半 全"))
         assertEquals(settings.copy(layout = ScreenKeyboardLayout.TEN_KEY),
             se.haya.skk.settings.TouchKeyboardSettingsStore.read(context))
         buttons(view).filterIsInstance<LayoutSwitchKey>().single().performClick()
@@ -550,11 +550,11 @@ class TouchKeyboardViewTest {
         view.updateMode(InputMode.DIRECT)
         view.updatePrimaryAction("検索")
         key(view, "123").performClick()
-        key(view, "A").performClick()
+        key(view, "あ A").performClick()
         assertEquals(TouchKeyboardCommand.Skk(BasicSkkAction.SetInputMode(InputMode.HIRAGANA)), commands.single())
         assertEquals("検索", buttons(view).filterIsInstance<PrimaryActionButton>().single().contentDescription)
         view.updateMode(InputMode.DIRECT, enabled = false)
-        assertFalse(key(view, "A").isEnabled)
+        assertFalse(key(view, "あ A").isEnabled)
         view.updatePrimaryAction("確定", enabled = false)
         assertFalse(key(view, "確定").isEnabled)
     }
@@ -1191,14 +1191,53 @@ class TouchKeyboardViewTest {
     private fun buttons(view: View): List<Button> = descendants(view).filterIsInstance<Button>()
     private fun descendants(view: View): List<View> = listOf(view) +
         if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
+    @Test fun `狭いキーでは選択中の文字を残し幅を戻すと選択肢を復元する`() {
+        val button = Button(RuntimeEnvironment.getApplication())
+        button.setModeChoices(listOf("あ", "A", "1"), 1, "入力面切替", "英字面")
+        button.layout(0, 0, 200, 48)
+        assertEquals("あ A 1", button.text.toString())
+        val text = button.text as android.text.Spanned
+        val colors = text.getSpans(0, text.length, android.text.style.ForegroundColorSpan::class.java)
+        assertTrue(colors.map { it.foregroundColor }.distinct().size > 1)
+        button.layout(0, 0, 4, 48)
+        assertEquals("A", button.text.toString())
+        assertEquals("英字面", androidx.core.view.ViewCompat.getStateDescription(button))
+        button.layout(0, 0, 200, 48)
+        assertEquals("あ A 1", button.text.toString())
+        button.clearModeChoices()
+        button.text = "変換"
+        button.layout(0, 0, 4, 48)
+        assertEquals("変換", button.text.toString())
+    }
+
+    @Test fun `入力モードの選択肢は現在値を強調し状態を通知する`() {
+        val view = view()
+        val cases = listOf(
+            Triple(InputMode.HIRAGANA, "あ A", "ひらがな"),
+            Triple(InputMode.KATAKANA, "ア A", "カタカナ"),
+            Triple(InputMode.HALFWIDTH, "ｱ A", "半角カナ"),
+            Triple(InputMode.DIRECT, "あ A", "直接英数"),
+            Triple(InputMode.FULLWIDTH, "あ Ａ", "全角英数"),
+        )
+        for ((input, label, state) in cases) {
+            view.updateMode(input)
+            val button = buttons(view).single { it.contentDescription == "入力モード切替" }
+            assertEquals(label, button.text.toString())
+            assertEquals(state, androidx.core.view.ViewCompat.getStateDescription(button))
+            val styled = button.text as android.text.Spanned
+            val bold = styled.getSpans(0, styled.length, android.text.style.StyleSpan::class.java).single()
+            assertEquals(if (input == InputMode.DIRECT || input == InputMode.FULLWIDTH) 2 else 0, styled.getSpanStart(bold))
+        }
+    }
+
     @Test fun `入力モード一覧の長押し補助記号は主ラベルと更新を保つ`() {
         val view = view(mutableListOf())
-        val mode = key(view, "あ") as AlternativeFunctionButton
+        val mode = key(view, "あ A") as AlternativeFunctionButton
         assertEquals("…", mode.alternativeHint)
         mode.layout(0, 0, 60, 46)
         assertTrue(mode.alternativeHintBounds().top > mode.height / 2f)
         view.updateMode(InputMode.DIRECT)
-        assertEquals("A", mode.text.toString())
+        assertEquals("あ A", mode.text.toString())
         val globe = buttons(view).filterIsInstance<LayoutSwitchKey>().single()
         assertNotNull(globe.centeredIcon)
         assertEquals(mode.currentTextColor, globe.currentTextColor)
@@ -1210,7 +1249,7 @@ class TouchKeyboardViewTest {
         val view = view(commands)
         view.updateReadingConversion(true)
         view.configure(TouchKeyboardSettings(layout = ScreenKeyboardLayout.TEN_KEY))
-        val kind = key(view, "ア")
+        val kind = key(view, "あ ア")
         event(kind, MotionEvent.ACTION_DOWN)
         event(kind, MotionEvent.ACTION_MOVE, x = 30f, y = -40f)
         event(kind, MotionEvent.ACTION_UP, x = 30f, y = -40f)

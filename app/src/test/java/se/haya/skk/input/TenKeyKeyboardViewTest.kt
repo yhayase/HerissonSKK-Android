@@ -155,26 +155,26 @@ class TenKeyKeyboardViewTest {
         val commands = mutableListOf<TouchKeyboardCommand>()
         val view = TenKeyKeyboardView(context, TouchKeyboardSettings()) { commands += it }
         toggleAuto(view)
-        key(view, "ア").performClick()
+        key(view, "あ ア").performClick()
         assertTrue(key(view, "⇧").isSelected)
         key(view, "カ").performClick()
-        key(view, "ABC").performClick()
+        key(view, "あ A 1").performClick()
         assertFalse(key(view, "⇧").isSelected)
         key(view, "abc").performClick()
-        key(view, "123").performClick()
+        key(view, "あ A 1").performClick()
         toggleAuto(view)
-        key(view, "全１").performClick()
+        key(view, "半 全").performClick()
         assertTrue(key(view, "⇧").isSelected)
         key(view, "1").performClick()
-        key(view, "かな").performClick()
+        key(view, "あ A 1").performClick()
         assertTrue(key(view, "⇧").isSelected)
         val recreated = TenKeyKeyboardView(context, TouchKeyboardSettings(), view.controller) {}
         assertTrue(key(recreated, "⇧").isSelected)
-        key(recreated, "ABC").performClick()
+        key(recreated, "あ A 1").performClick()
         assertFalse(key(recreated, "⇧").isSelected)
-        key(recreated, "全Ａ").performClick()
+        key(recreated, "半 全").performClick()
         assertFalse(key(recreated, "⇧").isSelected)
-        key(recreated, "123").performClick()
+        key(recreated, "あ A 1").performClick()
         assertTrue(key(recreated, "⇧").isSelected)
         val texts = commands.mapNotNull { (it as TouchKeyboardCommand.Skk).action as? BasicSkkAction.TouchText }
         assertEquals(listOf(true, false, true), texts.map { it.autoStartReading })
@@ -198,7 +198,7 @@ class TenKeyKeyboardViewTest {
         }
         val oldShift = key(view, "⇧")
         touch(oldShift, MotionEvent.ACTION_DOWN)
-        key(view, "ABC").performClick()
+        key(view, "あ A 1").performClick()
         touch(oldShift, MotionEvent.ACTION_UP, 30f, -40f)
         assertEquals(TenKeyReadingModes(), TenKeyReadingModeStore.read(RuntimeEnvironment.getApplication()))
         assertTrue(commands.isEmpty())
@@ -244,7 +244,7 @@ class TenKeyKeyboardViewTest {
         Shadows.shadowOf(Looper.getMainLooper()).idleFor(android.view.ViewConfiguration.getLongPressTimeout().toLong(), TimeUnit.MILLISECONDS)
         assertFalse(shift.isSelected)
         touch(shift, MotionEvent.ACTION_DOWN)
-        key(view, "ABC").performClick()
+        key(view, "あ A 1").performClick()
         Shadows.shadowOf(Looper.getMainLooper()).idleFor(android.view.ViewConfiguration.getLongPressTimeout().toLong(), TimeUnit.MILLISECONDS)
         assertTrue(TenKeyReadingModeStore.read(RuntimeEnvironment.getApplication()) == TenKeyReadingModes())
         val current = key(view, "⇧")
@@ -295,7 +295,7 @@ class TenKeyKeyboardViewTest {
             touch(button, MotionEvent.ACTION_UP, 50f, 40f)
         }
         digit("か")
-        key(view, "ABC").performClick()
+        key(view, "あ A 1").performClick()
         digit("abc")
         val texts = commands.mapNotNull { (it as TouchKeyboardCommand.Skk).action as? BasicSkkAction.TouchText }
         assertEquals(listOf("2", "2"), texts.map { it.text })
@@ -352,9 +352,9 @@ class TenKeyKeyboardViewTest {
                 view.setSkkEnabled(!protected)
                 key(view, "か").performClick()
                 key(view, "、").performClick()
-                key(view, "ABC").performClick()
+                key(view, "あ A 1").performClick()
                 key(view, "abc").performClick()
-                key(view, "123").performClick()
+                key(view, "あ A 1").performClick()
                 key(view, "1").performClick()
                 val texts = commands.mapNotNull { (it as TouchKeyboardCommand.Skk).action as? BasicSkkAction.TouchText }
                 assertEquals(listOf("か", "、", "a", "1"), texts.map { it.text })
@@ -372,8 +372,8 @@ class TenKeyKeyboardViewTest {
                     TenKeyReadingModeStore.save(activity, TenKeyReadingModes(kana = enabled && face == TenKeyController.Face.KANA, alpha = enabled && face == TenKeyController.Face.ALPHA, number = enabled && face == TenKeyController.Face.NUMBER))
                     val view = TenKeyKeyboardView(activity, TouchKeyboardSettings()) { commands += it }
                     activity.setContentView(view)
-                    if (face != TenKeyController.Face.KANA) key(view, "ABC").performClick()
-                    if (face == TenKeyController.Face.NUMBER) key(view, "123").performClick()
+                    if (face != TenKeyController.Face.KANA) key(view, "あ A 1").performClick()
+                    if (face == TenKeyController.Face.NUMBER) key(view, "あ A 1").performClick()
                     view.setSkkEnabled(!protected)
                     key(view, "記号").performClick()
                     val paletteField = TenKeyKeyboardView::class.java.getDeclaredField("palette").apply { isAccessible = true }
@@ -403,11 +403,11 @@ class TenKeyKeyboardViewTest {
         val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(), TouchKeyboardSettings()) { commands += it }
 
         key(view, "␣").performClick()
-        key(view, "ABC").performClick()
+        key(view, "あ A 1").performClick()
         key(view, "␣").performClick()
-        key(view, "全Ａ").performClick()
+        key(view, "半 全").performClick()
         key(view, "␣").performClick()
-        key(view, "123").performClick()
+        key(view, "あ A 1").performClick()
         key(view, "␣").performClick()
 
         assertEquals(
@@ -422,7 +422,7 @@ class TenKeyKeyboardViewTest {
         val area = (view.getChildAt(1) as ViewGroup).getChildAt(0) as ViewGroup
         assertEquals(4,area.childCount)
         for(i in 0..3) assertEquals(5,(area.getChildAt(i) as ViewGroup).childCount)
-        key(view,"ア").performClick(); key(view,"ABC").performClick(); key(view,"全Ａ").performClick()
+        key(view,"あ ア").performClick(); key(view,"あ A 1").performClick(); key(view,"半 全").performClick()
         assertTrue(commands.isEmpty())
         key(view,"abc").performClick()
         assertEquals(listOf(TouchKeyboardCommand.Skk(BasicSkkAction.TouchText("ａ",kanaMode=InputMode.KATAKANA))),commands)
@@ -487,7 +487,7 @@ class TenKeyKeyboardViewTest {
         view.updateReadingConversion(true)
         key(view, "2").performClick()
         assertEquals("2", engine.state.reading)
-        key(view, "かな").performClick()
+        key(view, "あ A 1").performClick()
         assertEquals(InputMode.DIRECT, engine.state.mode)
         assertEquals("2", engine.state.reading)
         view.measure(View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
@@ -589,7 +589,7 @@ class TenKeyKeyboardViewTest {
         val commands = mutableListOf<TouchKeyboardCommand>()
         val view = TouchKeyboardView(context) { commands += it }
         view.configure(TouchKeyboardSettings(layout = ScreenKeyboardLayout.TEN_KEY))
-        key(view, "ア").performClick()
+        key(view, "あ ア").performClick()
         val old = key(view, "カ")
         touch(old, MotionEvent.ACTION_DOWN)
         buttons(view).filterIsInstance<LayoutSwitchKey>().single().performAccessibilityAction(se.haya.skk.R.id.layout_switch_geometry, null)
@@ -626,15 +626,15 @@ class TenKeyKeyboardViewTest {
         val commands = mutableListOf<TouchKeyboardCommand>()
         val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(),TouchKeyboardSettings()) { commands += it }
         view.updateReadingConversion(true)
-        val kind = key(view,"ア"); touch(kind,MotionEvent.ACTION_DOWN); touch(kind,MotionEvent.ACTION_MOVE,30f,0f)
+        val kind = key(view,"あ ア"); touch(kind,MotionEvent.ACTION_DOWN); touch(kind,MotionEvent.ACTION_MOVE,30f,0f)
         assertTrue(commands.isEmpty()); touch(kind,MotionEvent.ACTION_UP,30f,0f)
         assertEquals(listOf(TouchKeyboardCommand.Skk(BasicSkkAction.ConvertTouchReading())),commands)
-        assertEquals("ア",kind.text.toString())
+        assertEquals("あ ア",kind.text.toString())
     }
     @Test fun `英字の大文字修飾と境界は独立して保護欄では境界を無効にする`() {
         val commands = mutableListOf<TouchKeyboardCommand>()
         val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(),TouchKeyboardSettings()) { commands += it }
-        key(view,"ABC").performClick()
+        key(view,"あ A 1").performClick()
         val alpha = key(view,"abc")
         touch(alpha,MotionEvent.ACTION_DOWN); touch(alpha,MotionEvent.ACTION_MOVE,60f,30f); touch(alpha,MotionEvent.ACTION_MOVE); touch(alpha,MotionEvent.ACTION_UP)
         assertEquals(TouchKeyboardCommand.Skk(BasicSkkAction.TouchText("A")),commands.single())
@@ -785,7 +785,7 @@ class TenKeyKeyboardViewTest {
         val context = RuntimeEnvironment.getApplication()
         Shadows.shadowOf(context.getSystemService(android.content.Context.VIBRATOR_SERVICE) as android.os.Vibrator).setHasVibrator(true)
         listOf<(TenKeyKeyboardView) -> Unit>(
-            { key(it, "ABC").performClick() }, { it.setSkkEnabled(false) }, { it.dispose() },
+            { key(it, "あ A 1").performClick() }, { it.setSkkEnabled(false) }, { it.dispose() },
         ).forEach { cancel ->
             val view = TenKeyKeyboardView(context, TouchKeyboardSettings()) {}
             Robolectric.buildActivity(Activity::class.java).setup().get().setContentView(view)
@@ -863,7 +863,7 @@ class TenKeyKeyboardViewTest {
         assertEquals(1, commands.size)
         val old = key(view, "⌫")
         touch(old, MotionEvent.ACTION_DOWN)
-        key(view, "ABC").performClick()
+        key(view, "あ A 1").performClick()
         touch(old, MotionEvent.ACTION_UP)
         Shadows.shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
         assertEquals(2, commands.size)
@@ -1004,21 +1004,44 @@ class TenKeyKeyboardViewTest {
         assertEquals(1, commands.size)
     }
 
-    @Test fun `切替先だけを示し全角出力でも英数字キーはASCIIを保つ`() {
+    @Test fun `面と文字種は固定順で現在値を通知する`() {
+        val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(), TouchKeyboardSettings()) {}
+        fun verify(label: String, state: String, selected: Int) {
+            val button = key(view, label)
+            assertEquals(state, androidx.core.view.ViewCompat.getStateDescription(button))
+            val text = button.text as android.text.Spanned
+            val bold = text.getSpans(0, text.length, android.text.style.StyleSpan::class.java).single()
+            assertEquals(selected, text.getSpanStart(bold))
+        }
+        verify("あ A 1", "かな面", 0)
+        verify("あ ア", "ひらがな", 0)
+        key(view, "あ ア").performClick()
+        verify("あ ア", "カタカナ", 2)
+        key(view, "あ A 1").performClick()
+        verify("あ A 1", "英字面", 2)
+        verify("半 全", "半角", 0)
+        key(view, "半 全").performClick()
+        verify("半 全", "全角", 2)
+        key(view, "あ A 1").performClick()
+        verify("あ A 1", "数字面", 4)
+        verify("半 全", "半角", 0)
+    }
+
+    @Test fun `現在の文字種を示し全角出力でも英数字キーはASCIIを保つ`() {
         val commands = mutableListOf<TouchKeyboardCommand>()
         val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(), TouchKeyboardSettings()) { commands += it }
         assertEquals("読み開始・送り境界、長押しで自動読み開始切替", key(view, "⇧").contentDescription)
         assertNotNull(key(view, "⏎"))
         view.updateSpaceAction(true)
-        key(view, "ABC").performClick()
+        key(view, "あ A 1").performClick()
         assertNotNull(key(view, "変換"))
-        key(view, "全Ａ").performClick()
-        assertNotNull(key(view, "A")); assertNotNull(key(view, "abc")); assertNotNull(key(view, "@"))
+        key(view, "半 全").performClick()
+        assertNotNull(key(view, "半 全")); assertNotNull(key(view, "abc")); assertNotNull(key(view, "@"))
         key(view, "abc").performClick()
         assertEquals(TouchKeyboardCommand.Skk(BasicSkkAction.TouchText("ａ")), commands.last())
-        key(view, "123").performClick()
-        key(view, "全１").performClick()
-        assertNotNull(key(view, "かな"))
+        key(view, "あ A 1").performClick()
+        key(view, "半 全").performClick()
+        assertNotNull(key(view, "あ A 1"))
         key(view, "1").performClick()
         assertEquals(TouchKeyboardCommand.Skk(BasicSkkAction.TouchText("１")), commands.last())
         view.updateSpaceAction(false)
@@ -1032,7 +1055,7 @@ class TenKeyKeyboardViewTest {
         view.measure(View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(320, View.MeasureSpec.EXACTLY))
         view.layout(0, 0, 600, 320)
         view.updateReadingConversion(true)
-        for (label in listOf("ア", "わ")) {
+        for (label in listOf("あ ア", "わ")) {
             val source = key(view, label)
             touch(source, MotionEvent.ACTION_DOWN)
             Shadows.shadowOf(Looper.getMainLooper()).idleFor(200, TimeUnit.MILLISECONDS)
@@ -1044,7 +1067,7 @@ class TenKeyKeyboardViewTest {
             val bounds = view.guideBounds!!
             assertEquals(sourcePosition[0] + source.width / 2f, bounds.left + params.leftMargin + params.width / 2f, 0f)
             assertEquals(sourcePosition[1] + source.height / 2f, bounds.top + params.topMargin + params.height / 2f, 0f)
-            val emptyDirections = if (label == "ア") setOf(TenKeyController.Direction.LEFT, TenKeyController.Direction.DOWN) else setOf(TenKeyController.Direction.DOWN)
+            val emptyDirections = if (label == "あ ア") setOf(TenKeyController.Direction.LEFT, TenKeyController.Direction.DOWN) else setOf(TenKeyController.Direction.DOWN)
             (0 until cells.childCount).map(cells::getChildAt).filter { it.tag in emptyDirections }.forEach { assertEquals(View.INVISIBLE, it.visibility) }
             val visible = android.graphics.Rect().also(source::getWindowVisibleDisplayFrame)
             assertTrue(bounds.left >= visible.left); assertTrue(bounds.right <= visible.right)
@@ -1205,32 +1228,32 @@ class TenKeyKeyboardViewTest {
         val commands = mutableListOf<TouchKeyboardCommand>()
         val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(), TouchKeyboardSettings()) { commands += it }
         fun flick() {
-            val kind = key(view, "ア")
+            val kind = key(view, "あ ア")
             touch(kind, MotionEvent.ACTION_DOWN)
             touch(kind, MotionEvent.ACTION_MOVE, 30f, 0f)
         }
         flick()
         assertFalse(view.pendingGuide!!.contains("カナ"))
-        touch(key(view, "ア"), MotionEvent.ACTION_UP, 30f, 0f)
+        touch(key(view, "あ ア"), MotionEvent.ACTION_UP, 30f, 0f)
         assertTrue(commands.isEmpty())
         view.updateReadingConversion(true)
         flick()
         assertTrue(view.pendingGuide!!.contains("カナ"))
         assertTrue(view.pendingGuide!!.contains("ｶﾅ"))
-        touch(key(view, "ア"), MotionEvent.ACTION_UP, 30f, 0f)
+        touch(key(view, "あ ア"), MotionEvent.ACTION_UP, 30f, 0f)
         assertEquals(listOf(TouchKeyboardCommand.Skk(BasicSkkAction.ConvertTouchReading())), commands)
         commands.clear()
         view.setSkkEnabled(false)
         flick()
         assertFalse(view.pendingGuide!!.contains("カナ"))
-        touch(key(view, "ア"), MotionEvent.ACTION_UP, 30f, 0f)
+        touch(key(view, "あ ア"), MotionEvent.ACTION_UP, 30f, 0f)
         assertTrue(commands.isEmpty())
     }
     private fun assertShiftDrawing() {
         val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(), TouchKeyboardSettings()) {}
         val shift = key(view, "⇧") as ReadingModeButton
         shift.layout(0, 0, 100, 100)
-        assertEquals(key(view, "ア").currentTextColor, shift.currentTextColor)
+        assertEquals(key(view, "あ ア").currentTextColor, shift.currentTextColor)
         fun symbolBitmap(): android.graphics.Bitmap = android.graphics.Bitmap.createBitmap(100, 100,
             android.graphics.Bitmap.Config.ARGB_8888).also { shift.draw(android.graphics.Canvas(it)) }
         val center = shift.arrowBounds()
@@ -1288,7 +1311,7 @@ class TenKeyKeyboardViewTest {
         globe.showAlternativeHint = false
         assertEquals(iconBounds, globe.centeredIconBounds())
         assertTrue(globe.compoundDrawables.all { it == null })
-        assertFalse(key(view, "ア") is AlternativeFunctionButton)
+        assertFalse(key(view, "あ ア") is AlternativeFunctionButton)
         assertFalse(key(view, "⌫") is AlternativeFunctionButton)
     }
 
@@ -1296,7 +1319,7 @@ class TenKeyKeyboardViewTest {
     fun `夜間の配列切替アイコンも他のキーと同じ文字色で描画する`() {
         val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(), TouchKeyboardSettings()) {}
         val globe = buttons(view).filterIsInstance<LayoutSwitchKey>().single()
-        assertEquals(key(view, "ア").currentTextColor, globe.currentTextColor)
+        assertEquals(key(view, "あ ア").currentTextColor, globe.currentTextColor)
         val icon = requireNotNull(globe.centeredIcon)
         val bitmap = android.graphics.Bitmap.createBitmap(icon.intrinsicWidth, icon.intrinsicHeight,
             android.graphics.Bitmap.Config.ARGB_8888)
