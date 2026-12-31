@@ -1,0 +1,7 @@
+asset	scenario	queries	final_work_limit	final_result_limit	delegate_work_limits	delegate_result_limits	repository_prefix_reads
+base	no-dictionary	1800	0	0	0	0	1797
+base	dictionary	1800	0	0	0	67	7592
+base	dictionary-history	1800	0	0	0	67	7592
+head	no-dictionary	1800	0	0	0	0	1797
+head	dictionary	1800	0	0	0	67	7592
+head	dictionary-history	1800	0	0	0	67	7592

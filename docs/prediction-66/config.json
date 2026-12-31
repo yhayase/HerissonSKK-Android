@@ -1,0 +1,39 @@
+{
+  "commit": "db568b20353a221096278b413c09cef5e84adc1a",
+  "base": "e7426a70e3bcb1680626de855ef687ab26abc564",
+  "source_archive_sha256": "6022d5dc79cb9fedab843f041513a715d92e50df03595df4eca5429087a167a7",
+  "extended-prediction-measurement.patch": "da6c7e7a797ea1d413ec677310bfc6227a1f1bce4b44b54bd62efa58c0fc68e0",
+  "scenario.patch": "51715c9f6fbaaf6718b477075ea13e5631adcd0fe296dd0e5dcc50ea82baf519",
+  "RealProbe.kt": "c3a7ec5d3ada385a5b9f273c10a515fef63df601bc389896cf16cbb382f40294",
+  "artifacts": {
+    "baseline": {
+      "asset_sha256": "4964571f256601b464e3646a611dc20c8c9c949534d17dc701651c879df7d2d5",
+      "gzip_bytes": 411953,
+      "words": 8000,
+      "apk_sha256": "c9354a75545243e04558744bcf7f3a3efb3d033a516e7b812e953accacd303e7",
+      "apk_bytes": 22880610
+    },
+    "current": {
+      "asset_sha256": "c9b078c19088ec3426831a5983ea070b2932f363ea94039d88fe0f2dff1e14c5",
+      "gzip_bytes": 520192,
+      "words": 13000,
+      "apk_sha256": "890da2e1ebdfb5cd6e09523bfb8e56a69b0cad098e58e78182952eede798083d",
+      "apk_bytes": 22988850
+    }
+  },
+  "dictionaries": {
+    "personal": "01578850939215ea372e049a4e7b4ca93310eb06eb812db2c9de5c899df6c761",
+    "standard": "d3ff9ed7f6b614cda8fff11faedb509fe8ce9892e8412eb04f1e0883743327ff"
+  },
+  "editor_sha256": "b79e199abd03e23d3eae09fbd72491a6f513b9473896388a52466225b17c5213",
+  "gaps": [
+    80,
+    200
+  ],
+  "repetitions": 3,
+  "scripts": {
+    "results.py": "9f17625197714dc78307d9ee561d0b006a4c7da044d226b8c0a27eb5b8ea3ce7",
+    "run.py": "f2af43c669ec5b5ede273615d66c024ec506bdcb6b60d3f4dc8dca0e3289ef08",
+    "benchmark.py": "ec566c92a6dc348b95710551225567cc72c8b1e93f9c89be308e0da6229b3f7a"
+  }
+}

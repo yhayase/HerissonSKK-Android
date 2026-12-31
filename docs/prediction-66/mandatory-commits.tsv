@@ -1,0 +1,13 @@
+asset	scenario	input	target	rank	operation	final_text
+base	no-dictionary	きーぼ	キーボード	0	unavailable_on_first_page	きーぼ
+base	no-dictionary	めっせ	メッセージ	0	unavailable_on_first_page	めっせ
+base	dictionary	きーぼ	キーボード	0	unavailable_on_first_page	きーぼ
+base	dictionary	めっせ	メッセージ	0	unavailable_on_first_page	めっせ
+base	dictionary-history	きーぼ	キーボード	1	committed	キーボード
+base	dictionary-history	めっせ	メッセージ	1	committed	メッセージ
+head	no-dictionary	きーぼ	キーボード	1	committed	キーボード
+head	no-dictionary	めっせ	メッセージ	1	committed	メッセージ
+head	dictionary	きーぼ	キーボード	1	committed	キーボード
+head	dictionary	めっせ	メッセージ	1	committed	メッセージ
+head	dictionary-history	きーぼ	キーボード	1	committed	キーボード
+head	dictionary-history	めっせ	メッセージ	1	committed	メッセージ

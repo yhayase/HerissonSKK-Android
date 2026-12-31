@@ -1,5 +1,7 @@
 # 実機の性能測定
 
+拡張予測の変更を評価するときは、[モデルの再生成と測定](../scripts/prediction/README.md)で、同じ入力に対する候補順位と辞書併用時の候補更新時間を比較できます。[日常カタカナ語の評価](katakana-prediction-validation.md)では、エミュレーターで測った時間と Pixel 7 での使用感を分けて記録しています。
+
 ## 測定用ビルド
 
 `benchmark` は release の設定を継承し、デバッグ不可とした測定用 IME です。開発用の署名鍵を使い、別パッケージ `se.haya.skk.benchmark` と表示名「SKK（性能測定用）」でインストールします。日常の開発版 `se.haya.skk` は置き換えません。入力エンジンは `BasicSkkEngine` と SQLite の辞書管理器を使います。この起動・打鍵シナリオだけでは大辞書の検索性能を分離できないため、[辞書性能測定](dictionary-performance.md) も用います。
