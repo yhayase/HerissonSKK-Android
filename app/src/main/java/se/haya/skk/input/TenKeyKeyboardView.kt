@@ -148,7 +148,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
             row.addView(when (rowIndex) {
                 0 -> key("") { controller.cycleFace(); updateModeForFace(); rebuild() }.apply {
                     val index = controller.face.ordinal
-                    setModeChoices(listOf("あ", "A", "1"), index, "入力面切替", listOf("かな面", "英字面", "数字面")[index])
+                    setModeChoices(listOf("あ", "A", "1"), index, "入力面切替", listOf("かな面", "英字面", "数字面")[index], separator = "", inactiveScale = .9f)
                 }
                 1 -> kindKey()
                 2 -> key("記号") { showSymbols(it) }

@@ -210,7 +210,7 @@ class TouchKeyboardViewTest {
         val oldSwitch = buttons(view).filterIsInstance<LayoutSwitchKey>().single()
         oldSwitch.performClick()
         assertTrue(commands.isEmpty())
-        key(view, "あ A 1").performClick()
+        key(view, "あA1").performClick()
         key(view, "a/A").performClick()
         key(view, "半 全").performClick()
         val oldTenKeyCharacter = key(view, "ABC")
@@ -224,7 +224,7 @@ class TouchKeyboardViewTest {
         key(view, "123").performClick()
         key(view, "記号2").performClick()
         buttons(view).filterIsInstance<LayoutSwitchKey>().single().performClick()
-        assertNotNull(key(view, "あ A 1"))
+        assertNotNull(key(view, "あA1"))
         assertNotNull(key(view, "半 全"))
         assertEquals(settings.copy(layout = ScreenKeyboardLayout.TEN_KEY),
             se.haya.skk.settings.TouchKeyboardSettingsStore.read(context))
@@ -1193,9 +1193,9 @@ class TouchKeyboardViewTest {
         if (view is ViewGroup) (0 until view.childCount).flatMap { descendants(view.getChildAt(it)) } else emptyList()
     @Test fun `狭いキーでは選択中の文字を残し幅を戻すと選択肢を復元する`() {
         val button = Button(RuntimeEnvironment.getApplication())
-        button.setModeChoices(listOf("あ", "A", "1"), 1, "入力面切替", "英字面")
+        button.setModeChoices(listOf("あ", "A", "1"), 1, "入力面切替", "英字面", separator = "", inactiveScale = .9f)
         button.layout(0, 0, 200, 48)
-        assertEquals("あ A 1", button.text.toString())
+        assertEquals("あA1", button.text.toString())
         val text = button.text as android.text.Spanned
         val colors = text.getSpans(0, text.length, android.text.style.ForegroundColorSpan::class.java)
         assertTrue(colors.map { it.foregroundColor }.distinct().size > 1)
@@ -1203,7 +1203,7 @@ class TouchKeyboardViewTest {
         assertEquals("A", button.text.toString())
         assertEquals("英字面", androidx.core.view.ViewCompat.getStateDescription(button))
         button.layout(0, 0, 200, 48)
-        assertEquals("あ A 1", button.text.toString())
+        assertEquals("あA1", button.text.toString())
         button.clearModeChoices()
         button.text = "変換"
         button.layout(0, 0, 4, 48)

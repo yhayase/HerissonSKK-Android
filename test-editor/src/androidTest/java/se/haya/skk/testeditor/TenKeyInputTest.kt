@@ -1122,19 +1122,19 @@ class TenKeyInputTest {
         fun label(name: String, state: String, expected: String) {
             assertEquals(expected, key(name, ready = { it.stateDescription == state }).text.toString())
         }
-        label("入力面切替", "かな面", "あ A 1")
+        label("入力面切替", "かな面", "あA1")
         label("文字種切替", "ひらがな", "あ ア")
         tap("文字種切替")
         label("文字種切替", "カタカナ", "あ ア")
         tap("文字種切替")
         switchFace("ABC")
-        label("入力面切替", "英字面", "あ A 1")
+        label("入力面切替", "英字面", "あA1")
         label("文字種切替", "半角", "半 全")
         tap("文字種切替")
         label("文字種切替", "全角", "半 全")
         tap("文字種切替")
         switchFace("123")
-        label("入力面切替", "数字面", "あ A 1")
+        label("入力面切替", "数字面", "あA1")
         label("文字種切替", "半角", "半 全")
         switchFace("かな")
     }

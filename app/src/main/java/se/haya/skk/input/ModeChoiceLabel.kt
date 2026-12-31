@@ -17,18 +17,18 @@ internal fun Button.clearModeChoices() {
     setTag(R.id.mode_choice_layout_listener, null)
 }
 
-internal fun Button.setModeChoices(choices: List<String>, selected: Int, description: String, state: String) {
+internal fun Button.setModeChoices(choices: List<String>, selected: Int, description: String, state: String, separator: String = " ", inactiveScale: Float = .75f) {
     if (getTag(R.id.mode_choice_layout_listener) != null && contentDescription == description && ViewCompat.getStateDescription(this) == state) return
     val colors = KeyboardColors.resolve(context)
     val inactive = colors.geometryControl
-    val value = SpannableString(choices.joinToString(" "))
+    val value = SpannableString(choices.joinToString(separator))
     var start = 0
     choices.forEachIndexed { index, choice ->
         val end = start + choice.length
         value.setSpan(ForegroundColorSpan(if (index == selected) colors.text else inactive), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        value.setSpan(RelativeSizeSpan(if (index == selected) 1f else .75f), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        value.setSpan(RelativeSizeSpan(if (index == selected) 1f else inactiveScale), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         if (index == selected) value.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        start = end + 1
+        start = end + separator.length
     }
     clearModeChoices()
     fun updateLabel(width: Int) {
@@ -36,7 +36,7 @@ internal fun Button.setModeChoices(choices: List<String>, selected: Int, descrip
         val available = width - paddingLeft - paddingRight
         val required = android.graphics.Paint(paint).apply { textSize = minimumSize }.measureText(value.toString())
         val shown: CharSequence = if (width > 0 && available < required) {
-            val choiceStart = choices.take(selected).sumOf { it.length + 1 }
+            val choiceStart = choices.take(selected).sumOf { it.length + separator.length }
             value.subSequence(choiceStart, choiceStart + choices[selected].length)
         } else value
         if (text.toString() != shown.toString() || text !is Spanned) text = shown
