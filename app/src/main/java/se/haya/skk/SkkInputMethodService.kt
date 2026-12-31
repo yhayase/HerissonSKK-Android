@@ -1536,7 +1536,10 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         touchKeyboardView?.updateMode(current?.engine?.state?.mode,
             current != null && current.active && !current.failed && !current.protectedInput &&
                 current.view.registration?.saving != true && current.view.deletion == null)
-        touchKeyboardView?.updateReadingConversion(touchReadingConversionAvailable(current))
+        touchKeyboardView?.updateReadingConversion(
+            touchReadingConversionAvailable(current),
+            touchReadingConversionTarget(current),
+        )
         touchKeyboardView?.updateShiftPending(current?.engine?.state?.touchShiftPending == true)
         touchKeyboardView?.updateSpaceAction(current != null && !current.protectedInput && (
             current.view.prediction?.phase == se.haya.skk.core.PredictionPhase.READING || current.view.candidate != null ||
@@ -1749,10 +1752,16 @@ internal fun physicalHostAllowedForStartedInput(
 
 /** 登録中も外側の表示ではなく、現在編集中の読みの状態で判定します。 */
 internal fun touchReadingConversionAvailable(current: EditorSession?): Boolean =
-    current != null && current.active && !current.failed && !current.protectedInput &&
-        current.view.registration?.saving != true && current.view.deletion == null &&
+    current != null && current.allowsTouchReadingConversion() &&
         current.engine.state.phase in setOf(se.haya.skk.core.InputPhase.READING,
             se.haya.skk.core.InputPhase.ABBREV, se.haya.skk.core.InputPhase.SELECTING)
+
+/** 現在の読みを画面で文字種変換したときの確定先を返します。 */
+internal fun touchReadingConversionTarget(current: EditorSession?): InputMode? =
+    current?.takeIf { it.allowsTouchReadingConversion() }?.engine?.state?.touchReadingConversionTarget
+
+private fun EditorSession.allowsTouchReadingConversion(): Boolean =
+    active && !failed && !protectedInput && view.registration?.saving != true && view.deletion == null
 
 /** 読みの確定は予測の検索結果に依存しません。保護入力では入力先の Enter を使います。 */
 internal fun touchPrimaryActionAvailable(current: EditorSession?): Boolean =

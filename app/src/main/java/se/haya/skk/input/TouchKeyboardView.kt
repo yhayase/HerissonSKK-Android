@@ -388,6 +388,7 @@ internal class TouchKeyboardView(
     private var primaryLabel = "⏎"
     private var spaceConverts = false
     private var readingConversionEnabled = false
+    private var readingConversionTarget: InputMode? = null
     private var touchShiftPending = false
     private var primaryEnabled = true
     private var bottomInset = 0
@@ -461,6 +462,8 @@ internal class TouchKeyboardView(
     fun resetForEditorSession() {
         cancelTouches()
         controller.reset()
+        readingConversionEnabled = false
+        readingConversionTarget = null
         rebuildKeys()
     }
 
@@ -470,10 +473,7 @@ internal class TouchKeyboardView(
         inputMode = mode
         modeEnabled = enabled
         modeButton?.apply {
-            val label = modeLabel(mode)
-            if (text.toString() != label) text = label
-            val description = "入力モード $label"
-            if (contentDescription != description) contentDescription = description
+            updateModeChoices(mode)
             isEnabled = enabled
         }
         if (!enabled) { modeMenu?.dismiss(); modeMenu = null }
@@ -484,9 +484,10 @@ internal class TouchKeyboardView(
         tenKeyView?.updateShiftPending(pending)
     }
 
-    fun updateReadingConversion(enabled: Boolean) {
+    fun updateReadingConversion(enabled: Boolean, target: InputMode? = null) {
         readingConversionEnabled = enabled
-        tenKeyView?.updateReadingConversion(enabled)
+        readingConversionTarget = target
+        tenKeyView?.updateReadingConversion(enabled, target)
     }
 
     fun updateSpaceAction(convert: Boolean) {
@@ -558,7 +559,7 @@ internal class TouchKeyboardView(
                 it.updateSpaceAction(spaceConverts)
                 it.setSkkEnabled(modeEnabled)
                 it.updateMode(inputMode)
-                it.updateReadingConversion(readingConversionEnabled)
+                it.updateReadingConversion(readingConversionEnabled, readingConversionTarget)
                 it.updateShiftPending(touchShiftPending)
             }
             tenKeyAlignmentControl = Button(context).apply {
@@ -630,7 +631,7 @@ internal class TouchKeyboardView(
         val target = if (inputMode == InputMode.DIRECT || inputMode == InputMode.FULLWIDTH)
             InputMode.HIRAGANA else InputMode.DIRECT
         send(BasicSkkAction.SetInputMode(target))
-    }.apply { setOnLongClickListener { showModeMenu(this); true } }.also { modeButton = it }
+    }.apply { updateModeChoices(inputMode); setOnLongClickListener { showModeMenu(this); true } }.also { modeButton = it }
 
     private fun makeLayoutSwitchKey(): LayoutSwitchKey {
         val currentGeneration = generation
@@ -1122,6 +1123,19 @@ internal class TouchKeyboardView(
         setMargins(dp(1), dp(1), dp(1), dp(1))
     }
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+    private fun Button.updateModeChoices(mode: InputMode?) {
+        val alphabet = mode == InputMode.DIRECT || mode == InputMode.FULLWIDTH
+        val selected = if (alphabet) 1 else 0
+        val label = modeLabel(mode)
+        val state = when (mode) {
+            InputMode.KATAKANA -> "カタカナ"
+            InputMode.HALFWIDTH -> "半角カナ"
+            InputMode.DIRECT -> "直接英数"
+            InputMode.FULLWIDTH -> "全角英数"
+            else -> "ひらがな"
+        }
+        setModeChoices(if (alphabet) listOf("あ", label) else listOf(label, "A"), selected, "入力モード切替", state)
+    }
     private fun modeLabel(mode: InputMode?) = when (mode) {
         InputMode.DIRECT -> "A"
         InputMode.FULLWIDTH -> "Ａ"

@@ -203,7 +203,7 @@ class TouchInputTest {
                         .putExtra(InputTestActivity.EXTRA_SUPPRESS_LEARNING, true)
                         .putExtra(InputTestActivity.EXTRA_CONNECTION_MODE, if (noAnchor) "no_anchor" else "")
                     withCandidateEditor(intent, tenKey) { scenario, editor ->
-                        val firstKey = if (tenKey) "ABC" else "q"
+                        val firstKey = if (tenKey) "入力面切替" else "q"
                         val boundary = awaitEmptyCandidateGeometry(scenario, tenKey)
                         val boundaryKey = checkNotNull(boundary.key)
                         val boundaryRegion = checkNotNull(boundary.keyRow)
@@ -319,7 +319,7 @@ class TouchInputTest {
     )
 
     private fun candidateGeometry(scenario: ActivityScenario<InputTestActivity>, tenKey: Boolean): CandidateGeometry {
-        val key = findNode(if (tenKey) "ABC" else "q", exact = true, visibleOnly = true, actionable = true,
+        val key = findNode(if (tenKey) "入力面切替" else "q", exact = true, visibleOnly = true, actionable = true,
             windowType = AccessibilityWindowInfo.TYPE_INPUT_METHOD)
         val peer = if (tenKey) "か" else "w"
         // ボタンの上余白ではなく、複数の文字キーを持つ最初の行の境界を測ります。
@@ -691,8 +691,10 @@ class TouchInputTest {
             awaitKey("q")
             touchRomaji("Ni")
             awaitText(editor, "日本みとろに")
-            tap("あ")
-            awaitKey("A")
+            tap("入力モード切替")
+            awaitCondition("直接英数モードに切り替わる") {
+                findNode("入力モード切替", exact = true, visibleOnly = true, actionable = true)?.stateDescription == "直接英数"
+            }
             awaitNoComposition(editor)
             tap("q")
             awaitText(editor, "日本みとろにq")
@@ -766,8 +768,10 @@ class TouchInputTest {
             val editor = scenario.editorStartingWith("複数行 A")
             requestKeyboard(editor)
             awaitKey("q")
-            tap("あ")
-            awaitKey("A")
+            tap("入力モード切替")
+            awaitCondition("直接英数モードに切り替わる") {
+                findNode("入力モード切替", exact = true, visibleOnly = true, actionable = true)?.stateDescription == "直接英数"
+            }
             flick("q", up = true)
             flick(",", up = true)
             flick(".", up = true)
@@ -787,8 +791,10 @@ class TouchInputTest {
             val editor = scenario.editorStartingWith("複数行 A")
             requestKeyboard(editor)
             awaitKey("q")
-            tap("あ")
-            awaitKey("A")
+            tap("入力モード切替")
+            awaitCondition("直接英数モードに切り替わる") {
+                findNode("入力モード切替", exact = true, visibleOnly = true, actionable = true)?.stateDescription == "直接英数"
+            }
             val box = Rect().also(awaitKey("q")::getBoundsInScreen)
             val idlePixels = checkNotNull(flickGuidePixels(box))
             val down = SystemClock.uptimeMillis()
