@@ -1,0 +1,9 @@
+gradle.rootProject { root ->
+    root.project(':app').tasks.withType(Test).configureEach {
+        def config = root.providers.gradleProperty('predictionQualityConfig').get()
+        inputs.file(config)
+        systemProperty('prediction.quality.config', config)
+        systemProperty('robolectric.enabledSdks', '30')
+        maxHeapSize = '2g'
+    }
+}
