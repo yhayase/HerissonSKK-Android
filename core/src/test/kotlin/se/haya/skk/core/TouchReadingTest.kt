@@ -355,6 +355,55 @@ class TouchReadingTest {
         assertEquals(0, engine.state.registrationDepth)
     }
 
+    @Test fun `文字種変換の確定先は読みを始めた文字種で決まる`() {
+        for ((start, target, output) in listOf(
+            Triple(InputMode.HIRAGANA, InputMode.KATAKANA, "カナ"),
+            Triple(InputMode.KATAKANA, InputMode.HIRAGANA, "かな"),
+        )) {
+            val engine = BasicSkkEngine(BasicSkkDictionary { listOf(DictionaryCandidate("仮名")) })
+            assertNull(engine.state.touchReadingConversionTarget)
+            engine.dispatch(BasicSkkAction.StartTouchReading(start))
+            assertNull(engine.state.touchReadingConversionTarget)
+            engine.dispatch(BasicSkkAction.TouchText("かな"))
+            assertEquals(target, engine.state.touchReadingConversionTarget)
+            engine.dispatch(BasicSkkAction.ConvertNext)
+            assertEquals(InputPhase.SELECTING, engine.state.phase)
+            assertEquals(target, engine.state.touchReadingConversionTarget)
+            assertEquals(output, engine.dispatch(BasicSkkAction.ConvertTouchReading()).commit)
+            assertNull(engine.state.touchReadingConversionTarget)
+        }
+    }
+
+    @Test fun `略語も確定できる内容があるときは文字種変換できる`() {
+        val engine = BasicSkkEngine(BasicSkkDictionary { listOf(DictionaryCandidate("仮名")) })
+        engine.dispatch(BasicSkkAction.Text("/"))
+        assertNull(engine.state.touchReadingConversionTarget)
+        engine.dispatch(BasicSkkAction.Text("kana "))
+        assertEquals(InputPhase.SELECTING, engine.state.phase)
+        assertEquals(InputMode.KATAKANA, engine.state.touchReadingConversionTarget)
+        assertEquals("kana", engine.dispatch(BasicSkkAction.ConvertTouchReading()).commit)
+    }
+
+    @Test fun `保留ローマ字だけの読みは終端出力がある場合に文字種変換できる`() {
+        val engine = BasicSkkEngine(BasicSkkDictionary { listOf(DictionaryCandidate("候補")) })
+        engine.dispatch(BasicSkkAction.Text("n"))
+        assertNull(engine.state.touchReadingConversionTarget)
+        engine.dispatch(BasicSkkAction.Cancel)
+        engine.dispatch(BasicSkkAction.Text("K"))
+        assertEquals(InputPhase.READING, engine.state.phase)
+        assertEquals("k", engine.state.pendingRomaji)
+        assertNull(engine.state.touchReadingConversionTarget)
+        engine.dispatch(BasicSkkAction.Cancel)
+        engine.dispatch(BasicSkkAction.Text("N"))
+        assertEquals("", engine.state.reading)
+        assertEquals(InputMode.KATAKANA, engine.state.touchReadingConversionTarget)
+        assertEquals("n", engine.state.pendingRomaji)
+        engine.dispatch(BasicSkkAction.ConvertNext)
+        assertEquals(InputPhase.SELECTING, engine.state.phase)
+        assertEquals(InputMode.KATAKANA, engine.state.touchReadingConversionTarget)
+        assertEquals("ン", engine.dispatch(BasicSkkAction.ConvertTouchReading()).commit)
+    }
+
     @Test fun `混在読みの文字種確定は非かなを保持し送りを一度だけ出力する`() {
         val engine = BasicSkkEngine(BasicSkkDictionary { listOf(DictionaryCandidate("学")) })
         engine.dispatch(BasicSkkAction.TouchText("APIが", boundary = true))
