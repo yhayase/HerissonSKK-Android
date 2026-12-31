@@ -442,8 +442,11 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
         val options = group?.let { controller.modifiedRow(it, gesture?.modifier) }
             ?: listOf(conversion ?: kindChoices[if (kindSelected) 0 else 1], "", if (conversion != null) "ｶﾅ" else "", "", "")
         val extraUp = group?.let(controller::extraUp).orEmpty()
-        val chosen = if (direction == null || gesture?.cancelled == true) "×"
-            else gesture?.selectedOutput() ?: options.getOrNull(direction.ordinal).orEmpty()
+        val chosen = when {
+            direction == null || gesture?.cancelled == true -> "×"
+            group == null -> options.first()
+            else -> gesture?.selectedOutput() ?: options.getOrNull(direction.ordinal).orEmpty()
+        }
         fun modifierSymbol(candidate: TenKeyController.Direction?): String? {
             if (group == null || controller.modifierLabel(group, candidate) == null) return null
             return when (candidate) {
@@ -463,7 +466,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
             if (candidate == TenKeyController.Direction.CENTER) modifierSymbol(gesture?.modifier) else returnHint(candidate)
         }
         val labels = TenKeyController.Direction.entries.map { candidate ->
-            if (candidate == TenKeyController.Direction.CENTER && group != null) chosen else options.getOrNull(candidate.ordinal).orEmpty()
+            if (candidate == TenKeyController.Direction.CENTER) chosen else options.getOrNull(candidate.ordinal).orEmpty()
         }
         pendingGuide = (if ((gesture?.boundary == true)) "境界 " else "") + labels.mapIndexed { index, value ->
             value + hints[index]?.let { "\n$it" }.orEmpty()

@@ -1460,6 +1460,34 @@ class TenKeyKeyboardViewTest {
             assertTrue(commands.isEmpty())
         }
     }
+    @Test fun `文字種切替と読み確定の取消表示は元の位置に戻っても残る`() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val commands = mutableListOf<TouchKeyboardCommand>()
+        val view = TenKeyKeyboardView(activity, TouchKeyboardSettings()) { commands += it }
+        attachView(activity, view)
+        for (target in listOf(null, InputMode.KATAKANA)) {
+            view.updateReadingConversion(target != null, target)
+            val source = key(view, if (target == null) "あ ア" else "カナ")
+            val metrics = FlickMetrics.fromContext(source.context)
+            fun center(): FlickGuideCell = view.guide!!.contentView.findViewWithTag(TenKeyController.Direction.CENTER)
+            fun assertCancelled() {
+                assertEquals("×", center().text.toString())
+                assertEquals("×", center().contentDescription)
+            }
+            touch(source, MotionEvent.ACTION_DOWN)
+            touch(source, MotionEvent.ACTION_MOVE, 30f, 29f - metrics.activationPx)
+            assertEquals(if (target == null) "ア" else "カナ", center().text.toString())
+            touch(source, MotionEvent.ACTION_MOVE, 30f + metrics.cancelPx + 1f, 30f)
+            assertCancelled()
+            touch(source, MotionEvent.ACTION_MOVE)
+            assertCancelled()
+            touch(source, MotionEvent.ACTION_UP)
+            assertNull(view.guide)
+            assertTrue(commands.isEmpty())
+            assertEquals(InputMode.HIRAGANA, view.controller.kanaMode)
+        }
+    }
+
     @Test fun `静止で境界を解除した後は設定時間を待って再有効化する`() {
         val view = TenKeyKeyboardView(RuntimeEnvironment.getApplication(), TouchKeyboardSettings()) {}
         attachView(Robolectric.buildActivity(Activity::class.java).setup().get(), view)
