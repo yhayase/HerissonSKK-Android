@@ -3,6 +3,8 @@ import gzip
 import hashlib
 import lzma
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -156,6 +158,35 @@ class ScreenPredictionAssetTest(unittest.TestCase):
             source.write_bytes(b"changed fixture")
             with self.assertRaises(ValueError):
                 extension.check_hash(source, digest)
+
+    def test_rebuild_rejects_a_modified_base_before_generating_an_asset(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            base = directory / "base.tsv.gz"
+            base.write_bytes(gzip.compress(b"modified base"))
+            output = directory / "rebuilt"
+            result = subprocess.run(
+                [sys.executable, builder.SOURCE_DIR / "rebuild_screen_asset.py",
+                 "--base", base, "--inputs", directory, "--ipadic", directory, "--output-dir", output],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn(f"固定版と SHA-256 が一致しません [{base}]", result.stderr)
+            self.assertFalse((output / builder.ASSET.name).exists())
+
+    def test_rebuild_preserves_an_existing_output_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            original = output / builder.ASSET.name
+            original.write_bytes(b"existing asset")
+            result = subprocess.run(
+                [sys.executable, builder.SOURCE_DIR / "rebuild_screen_asset.py",
+                 "--inputs", output, "--ipadic", output, "--output-dir", output],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("新規ディレクトリーを指定してください", result.stderr)
+            self.assertEqual(b"existing asset", original.read_bytes())
 
     def test_notice_covers_fixed_source_cards(self):
         notice = (builder.ROOT / "core/src/main/resources/META-INF/Screen-Prediction.txt").read_text(encoding="utf-8")

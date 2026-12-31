@@ -62,9 +62,53 @@ UTF-8 のタブ区切りで、改行は LF、先頭行は `screen-prediction<TAB
 
 ## 再生成と確認
 
-基礎資産は、以下の青空文庫の集計で生成できます。改めて集計せず再生成する場合は、下のコマンドで Git の固定版から取り出せます。基礎資産の SHA-256 は `4964571f256601b464e3646a611dc20c8c9c949534d17dc701651c879df7d2d5` です。
+リポジトリーのルートで以下のコマンドを実行します。NWC2010 と IPADIC は事前に用意します。生成中はネットワークを使いません。
 
-固定版一覧の `lexicon` 行にある XHTML を青空文庫から取得します。生成スクリプトは各ファイルの SHA-256 を照合してから本文を読みます。生成開始後にネットワークは使いません。確認に用いた環境は Python 3.14.4、zlib 1.3.1、MeCab Ubuntu パッケージ `0.996-15.1build4`、UTF-8 版 IPADIC `2.7.0-20070801+main-3build1` です。解析辞書の場所が異なる環境では `MECAB_IPADIC` を設定します。
+NWC2010 の3ファイルを以下の名前で同じディレクトリーに保存します。
+
+| 保存名 | 配布元のファイル | SHA-256 |
+| --- | --- | --- |
+| `1.xz` | [1gms/1gm-0000.xz](https://s3-ap-northeast-1.amazonaws.com/nwc2010-ngrams/word/over999/1gms/1gm-0000.xz) | `64ceb4c2494fb3bb292bcf1270c5ae0c407bae47ab758a49f4c102f02719ce5c` |
+| `2.xz` | [2gms/2gm-0000.xz](https://s3-ap-northeast-1.amazonaws.com/nwc2010-ngrams/word/over999/2gms/2gm-0000.xz) | `3f7899c3d7c28385423a5284f41c9a562be025015ce845df38caf9f9734e1187` |
+| `3.xz` | [3gms/3gm-0000.xz](https://s3-ap-northeast-1.amazonaws.com/nwc2010-ngrams/word/over999/3gms/3gm-0000.xz) | `8dec643d02d5925567426c2468625c7b572cc3e45975c77b025660934ea682f6` |
+
+EUC-JP 版 IPADIC 2.7.0-20070801 の次の CSV を用意します。Ubuntu 26.04.1 LTS では `mecab-ipadic` パッケージの `/usr/share/mecab/dic/ipadic` にあります。
+
+| IPADIC のファイル | SHA-256 |
+| --- | --- |
+| `Noun.csv` | `2b3079bc7e30bbd0072d30b0ca859477cc9ca63ab2306f153491ffb97ea13c6e` |
+| `Noun.adjv.csv` | `e1be88858408754f45f4f322b15c20c4030e8f60e76af4ad98567bd374a70b4b` |
+| `Noun.verbal.csv` | `8cef570bf12a83b8adf569d55921cfd3fa27c769b4e3ed7a3c52d60af28cc2d0` |
+
+再現を確認した環境は Ubuntu 26.04.1 LTS の Python 3.14.4（`python3.14` パッケージ `3.14.4-1ubuntu0.2`）、zlib 1.3.1（`zlib1g` パッケージ `1:1.3.dfsg+really1.3.1-1ubuntu3.2`）、`mecab-ipadic` パッケージ `2.7.0-20070801+main-3build1` です。Git と Python の標準ライブラリーを使います。Ubuntu 26.04 では以下のパッケージをインストールして環境を用意できます。
+
+```sh
+sudo apt-get install git python3.14 zlib1g mecab-ipadic=2.7.0-20070801+main-3build1
+python3.14 -c 'import platform, zlib; print(platform.python_version(), zlib.ZLIB_RUNTIME_VERSION)'
+```
+
+```sh
+python3.14 scripts/prediction/rebuild_screen_asset.py \
+  --inputs /path/to/nwc-inputs --ipadic /usr/share/mecab/dic/ipadic \
+  --output-dir build/screen-prediction-rebuilt
+```
+
+基礎資産は Git の固定コミット `e7426a70e3bcb1680626de855ef687ab26abc564` から取り出します。基礎資産、圧縮状態の NWC2010、IPADIC の CSV の SHA-256 を検証してから生成します。新規ディレクトリーに結果を保存し、生成した `screen-v1.tsv.gz` を `HEAD` の配布データとバイト単位で照合します。標準出力には Python と zlib の版、生成結果の件数と SHA-256、照合結果が表示されます。再実行時は別の新規ディレクトリーを指定します。
+
+浅いクローンなどで基礎資産のコミットが手元にない場合は、固定コミットの履歴を含むクローンから基礎資産を取り出せます。`/path/to/full-clone` をそのクローンのパスに置き換えます。
+
+```sh
+base_dir=$(mktemp -d) &&
+  git -C /path/to/full-clone show \
+    'e7426a70e3bcb1680626de855ef687ab26abc564:core/src/main/resources/se/haya/skk/core/prediction/screen-v1.tsv.gz' \
+    > "$base_dir/base.tsv.gz"
+```
+
+取り出したファイルを、同じシェルで再生成コマンドの `--base "$base_dir/base.tsv.gz"` に指定します。基礎資産の SHA-256 は `4964571f256601b464e3646a611dc20c8c9c949534d17dc701651c879df7d2d5` です。青空文庫から集計し直す手順もあります。
+
+### 青空文庫から基礎資産を作る
+
+固定版一覧の `lexicon` 行にある XHTML を青空文庫から取得します。生成スクリプトは各ファイルの SHA-256 を照合してから本文を読みます。確認に用いた解析環境は MeCab Ubuntu パッケージ `0.996-15.1build4` と UTF-8 版 IPADIC `2.7.0-20070801+main-3build1` です。解析辞書の場所が異なる環境では `MECAB_IPADIC` を設定します。
 
 ```sh
 books_dir=$(mktemp -d)
@@ -73,35 +117,15 @@ tail -n +2 scripts/prediction/aozora-sources.tsv |
     if [ "$split" = lexicon ]; then
       curl --fail --location --output "$books_dir/$id.html" "$url" || exit 1
     fi
-  done
-python3 scripts/prediction/build_screen_asset.py \
-  --books "$books_dir" --output "$books_dir/screen-v1.tsv.gz"
+  done &&
+  python3.14 scripts/prediction/build_screen_asset.py \
+    --books "$books_dir" --output "$books_dir/base.tsv.gz"
 ```
 
-NWC2010 の3ファイルを以下の名前で同じディレクトリーに保存し、EUC-JP 版 IPADIC 2.7.0-20070801 を用意します。生成スクリプトは基礎資産と、圧縮状態の NWC2010 ファイル、IPADIC の CSV の SHA-256 を検証してから読み込みます。
-
-| 保存名 | 配布元のファイル | SHA-256 |
-| --- | --- | --- |
-| `1.xz` | [1gms/1gm-0000.xz](https://s3-ap-northeast-1.amazonaws.com/nwc2010-ngrams/word/over999/1gms/1gm-0000.xz) | `64ceb4c2494fb3bb292bcf1270c5ae0c407bae47ab758a49f4c102f02719ce5c` |
-| `2.xz` | [2gms/2gm-0000.xz](https://s3-ap-northeast-1.amazonaws.com/nwc2010-ngrams/word/over999/2gms/2gm-0000.xz) | `3f7899c3d7c28385423a5284f41c9a562be025015ce845df38caf9f9734e1187` |
-| `3.xz` | [3gms/3gm-0000.xz](https://s3-ap-northeast-1.amazonaws.com/nwc2010-ngrams/word/over999/3gms/3gm-0000.xz) | `8dec643d02d5925567426c2468625c7b572cc3e45975c77b025660934ea682f6` |
-
-| IPADIC のファイル | SHA-256 |
-| --- | --- |
-| `Noun.csv` | `2b3079bc7e30bbd0072d30b0ca859477cc9ca63ab2306f153491ffb97ea13c6e` |
-| `Noun.adjv.csv` | `e1be88858408754f45f4f322b15c20c4030e8f60e76af4ad98567bd374a70b4b` |
-| `Noun.verbal.csv` | `8cef570bf12a83b8adf569d55921cfd3fa27c769b4e3ed7a3c52d60af28cc2d0` |
+生成した `$books_dir/base.tsv.gz` を再生成コマンドの `--base` に指定します。gzip の時刻と内部ファイル名は固定しています。圧縮ライブラリーの版が異なると、圧縮結果や上限内に収録できる件数が変わることがあります。
 
 ```sh
-asset=core/src/main/resources/se/haya/skk/core/prediction/screen-v1.tsv.gz
-work_dir=$(mktemp -d)
-git show "e05df63964145fd1a8fb7b34890b5040fd62c6e6:$asset" > "$work_dir/base.tsv.gz"
-python3 scripts/prediction/extend_screen_asset.py \
-  --base "$work_dir/base.tsv.gz" \
-  --inputs /path/to/nwc-inputs --ipadic /usr/share/mecab/dic/ipadic \
-  --output "$work_dir/screen-v1.tsv.gz"
-cmp "$work_dir/screen-v1.tsv.gz" "$asset"
-python3 -m unittest discover -s scripts -p test_screen_prediction_asset_test.py
+python3.14 -m unittest discover -s scripts -p test_screen_prediction_asset_test.py
 ```
 
-gzip の時刻と内部ファイル名を固定しています。バイト単位の再現は Python 3.14.4、zlib 1.3.1 で確認しました。圧縮ライブラリーの版が異なると、圧縮結果や上限内に収録できる件数が変わることがあります。配布物の検査では、予測データと出典・許諾通知を APK・AAB から読み出し、リポジトリーのファイルと照合します。
+配布物の検査では、予測データと出典・許諾通知を APK・AAB から読み出し、リポジトリーのファイルと照合します。
