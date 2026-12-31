@@ -37,6 +37,7 @@ import se.haya.skk.core.PredictionPhase
 import se.haya.skk.core.ScreenPredictionContext
 import se.haya.skk.core.ScreenPredictionQuery
 import se.haya.skk.core.isPredictionPunctuation
+import se.haya.skk.core.supportsDirectContinuation
 import se.haya.skk.core.dictionary.DeferredDictionaryReadException
 import se.haya.skk.dictionary.BuiltinDictionary
 
@@ -1187,6 +1188,16 @@ class EditorSession(
         return suffix.end - length
     }
 
+    private fun canAppendDirectPrediction(): Boolean {
+        val tail = directKana ?: return false
+        val context = screenContext
+        if (!directPredictionEnabled() || !activePredictionOptions.supportsDirectContinuation) return false
+        // 接続候補の根拠には、直入力の手前で確定した本文も含まれます。
+        val suffix = tail.suffix.copy(text = context.verificationTail(0))
+        return suffix.text.endsWith(tail.suffix.text) && verifiedCommittedSuffix(suffix) &&
+            directKana === tail && screenContext === context && isPredictionPublicationCurrent()
+    }
+
     private fun idlePendingRomaji(): String? = engine.state.run {
         pendingRomaji.takeIf { phase == InputPhase.IDLE && registrationDepth == 0 && it.isNotEmpty() }
     }
@@ -1615,7 +1626,12 @@ class EditorSession(
                     return false
                 }
             }
-            if (directReplacementLength != null) {
+            if (directReplacementLength == 0 && pendingBefore == null) {
+                if (!canAppendDirectPrediction()) {
+                    clearScreenPrediction()
+                    return false
+                }
+            } else if (directReplacementLength != null) {
                 val start = if (pendingBefore == null) directReplacementStart(directReplacementLength)
                     else pendingReplacementStart(directReplacementLength, pendingBefore)
                 if (start == null || !runCatching { connection.setComposingRegion(start, selectionStart) }.getOrDefault(false)) {
