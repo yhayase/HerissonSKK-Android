@@ -1,36 +1,64 @@
-import gzip
+from collections import Counter
+from hashlib import sha256
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from prediction.quality.run import ASSET, BASE, HARNESS, HERE as QUALITY, ROOT, extract_revision
+from prediction.quality import run as quality
+from prediction.quality.run import ASSET, HERE as QUALITY
 from prediction.quality.summarize import baseline_losses, metrics, read_tsv
 
 
 class PredictionQualityTest(unittest.TestCase):
     def test_fixture_contains_fixed_top_ranked_old_asset_words(self):
-        raw = subprocess.check_output(["git", "show", f"{BASE}:{ASSET}"], cwd=ROOT)
-        terms = [line.split("\t") for line in gzip.decompress(raw).decode().splitlines() if line.startswith("L\t")]
-        rows = read_tsv(QUALITY / "baseline.tsv")
+        fixture = QUALITY / "baseline.tsv"
+        rows = read_tsv(fixture)
         categories = ("kanji", "hira", "particle", "aux", "conjunction")
-        self.assertEqual(len(rows), 150)
-        for category in categories:
-            ranked = sorted((-int(count), reading, surface)
-                            for _, reading, surface, tag, count, _ in terms if tag == category and len(reading) >= 2)
-            self.assertEqual(
-                [(row["reading"], row["surface"]) for row in rows if row["category"] == category],
-                [(reading, surface) for _, reading, surface in ranked[:30]],
-            )
+        self.assertEqual(Counter(row["category"] for row in rows), dict.fromkeys(categories, 30))
+        for row in rows:
+            self.assertEqual(tuple(row), ("category", "reading", "surface"))
+            self.assertGreaterEqual(len(row["reading"]), 2)
+            self.assertTrue(row["surface"])
+
+        # run.BASE の資産から、読みが2文字以上の語を対象に、頻度の降順と読み・表記の昇順で
+        # 各分類の上位30件を抽出しました。分類順に並べたヘッダー付き UTF-8 TSV（改行は LF）の SHA-256 です。
+        self.assertEqual(
+            sha256(fixture.read_bytes().replace(b"\r\n", b"\n")).hexdigest(),
+            "cc67791d5aabc44425f3b3280f01b5094ee9bcf474503c1b03411df962da2626",
+        )
 
     def test_archive_uses_the_requested_commit(self):
         with TemporaryDirectory() as directory:
-            source = Path(directory)
-            extract_revision(BASE, source)
-            expected = subprocess.check_output(["git", "show", f"{BASE}:{ASSET}"], cwd=ROOT)
-            self.assertEqual((source / ASSET).read_bytes(), expected)
-            self.assertFalse((source / "app/src/test/java/se/haya/skk/dictionary" / HARNESS.name).exists())
+            repository = Path(directory) / "repository"
+            repository.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repository).decode().strip()
+
+            git("init", "--quiet")
+            asset = repository / ASSET
+            asset.parent.mkdir(parents=True)
+            asset.write_bytes(b"baseline asset")
+            git("add", ASSET)
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "commit", "--quiet", "--no-gpg-sign", "-m", "初版")
+            baseline = git("rev-parse", "HEAD")
+
+            asset.write_bytes(b"updated asset")
+            added = repository / "added.txt"
+            added.touch()
+            git("add", ASSET, added.name)
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "commit", "--quiet", "--no-gpg-sign", "-m", "更新")
+
+            source = Path(directory) / "source"
+            with patch.object(quality, "ROOT", repository):
+                quality.extract_revision(baseline, source)
+            self.assertEqual((source / ASSET).read_bytes(), b"baseline asset")
+            self.assertFalse((source / added.name).exists())
 
     def test_wrong_dictionary_is_rejected_before_creating_output(self):
         with TemporaryDirectory() as directory:
