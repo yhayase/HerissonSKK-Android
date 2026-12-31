@@ -12,7 +12,7 @@ class ScreenPredictionRanker private constructor(
     private val ids: Map<HistoryTerm, Int>,
     private val transitions: Map<String, IntArray>,
 ) {
-    private data class Word(val term: HistoryTerm, val frequency: Int, val openings: Int)
+    private data class Word(val term: HistoryTerm, val frequency: Int, val openings: Int, val chunk: Boolean)
     private class UserCounts : HistoryCounts {
         val entries = HashMap<HistoryTerm, PredictionHistoryEntry>()
         override var total = 0L
@@ -254,10 +254,10 @@ class ScreenPredictionRanker private constructor(
     companion object {
         private const val ASSET = "/se/haya/skk/core/prediction/screen-v1.tsv.gz"
         private const val FIRST_PAGE_SIZE = 4
-        private const val MAX_WORDS = 13_000
+        private const val MAX_WORDS = 13_032
         private const val MAX_CONTEXTS = 20_000
         private const val MAX_TRANSITIONS = 12
-        private val kinds = setOf("kanji", "hira", "kata", "particle", "aux", "conjunction", "punct")
+        private val kinds = setOf("kanji", "hira", "kata", "particle", "aux", "conjunction", "punct", "chunk")
         private val termOrder = compareBy<HistoryTerm, String>(CODE_POINT_ORDER) { it.reading }
             .thenBy(CODE_POINT_ORDER) { it.surface }
 
@@ -295,8 +295,11 @@ class ScreenPredictionRanker private constructor(
                             val term = HistoryTerm(fields[1], fields[2])
                             checkAsset(fields[3] in kinds &&
                                 (words.isEmpty() || termOrder.compare(words.last().term, term) < 0))
+                            val chunk = fields[3] == "chunk"
+                            if (chunk) checkAsset(term.reading == term.surface && term.reading.length in 2..6 &&
+                                term.reading.all { it in 'ぁ'..'ゖ' })
                             ids[term] = words.size
-                            words += Word(term, count(fields[4]), count(fields[5]))
+                            words += Word(term, count(fields[4]), count(fields[5]), chunk)
                         }
                         "T" -> {
                             checkAsset(fields.size == 5)

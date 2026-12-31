@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""固定した入力から画面予測データを再生成し、HEAD の配布データと照合します。"""
+"""固定した入力から画面予測データを再生成し、HEAD の同梱データと照合します。"""
 
 import argparse
 import hashlib
@@ -45,17 +45,22 @@ def main():
         if base is None:
             base = args.output_dir / "base.tsv.gz"
             base.write_bytes(git_asset(BASE_COMMIT))
+        katakana = args.output_dir / "katakana.tsv.gz"
         output = args.output_dir / ASSET.name
-        subprocess.run(
-            [sys.executable, SOURCE_DIR / "extend_screen_asset.py",
-             "--base", base, "--inputs", args.inputs, "--ipadic", args.ipadic, "--output", output],
-            check=True,
-        )
+        for script, source, destination in (
+            ("extend_screen_asset.py", base, katakana),
+            ("extend_phrase_asset.py", katakana, output),
+        ):
+            subprocess.run(
+                [sys.executable, SOURCE_DIR / script, "--base", source, "--inputs", args.inputs,
+                 "--ipadic", args.ipadic, "--output", destination],
+                check=True,
+            )
         print(f"IPADIC 2.7.0-20070801 (EUC-JP) / 基礎資産 {base}")
         print(f"HEAD SHA-256 {hashlib.sha256(expected).hexdigest()}")
         if output.read_bytes() != expected:
-            raise ValueError(f"HEAD の配布データとバイト単位で一致しません [{output}]")
-        print(f"HEAD の配布データとバイト単位で一致しました [{output}]")
+            raise ValueError(f"HEAD の同梱データとバイト単位で一致しません [{output}]")
+        print(f"HEAD の同梱データとバイト単位で一致しました [{output}]")
     except FileExistsError:
         parser.exit(1, f"新規ディレクトリーを指定してください [{args.output_dir}]\n")
     except (OSError, ValueError) as error:
