@@ -1,0 +1,354 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -38,5 +38,6 @@
+         <activity android:name=".SyncSettingsActivity" android:exported="false" android:label="端末間同期" />
+         <activity android:name=".DictionarySettingsActivity" android:exported="false"
+             android:label="@string/dictionary_settings_title" />
++        <activity android:name=".RealProbe" android:exported="true" android:permission="android.permission.DUMP" />
+     </application>
+ </manifest>
+diff --git a/app/src/main/java/se/haya/skk/PredictionMeasurement.kt b/app/src/main/java/se/haya/skk/PredictionMeasurement.kt
+--- a/app/src/main/java/se/haya/skk/PredictionMeasurement.kt
++++ b/app/src/main/java/se/haya/skk/PredictionMeasurement.kt
+@@ -17,6 +17,8 @@
+         private set
+     @Volatile var vocabularyReady = false
+         private set
++    val renderingRequest = ThreadLocal<Long>()
++    @Volatile var phase = "setup"
+     val activeWorkers = AtomicInteger(0)
+     private val outstandingTasks = AtomicInteger(0)
+     val outstanding: Int get() = outstandingTasks.get()
+@@ -63,7 +65,7 @@
+
+     fun event(kind: String, fields: String = "") {
+         val current = trial ?: return
+-        Log.i("SKKP", "$kind trial=${current.name} pid=${Process.myPid()} time_ms=${SystemClock.uptimeMillis()} $fields")
++        Log.i("SKKP", "$kind trial=${current.name} pid=${Process.myPid()} time_ms=${SystemClock.uptimeMillis()} phase=$phase $fields")
+     }
+
+     // 語彙の初期化は検索の内数です。キャンセルも finally で記録します。
+diff --git a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt b/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt
+--- a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt
++++ b/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt
+@@ -78,6 +78,7 @@
+
+     private data class CacheKey(val dictionaryRevision: Long, val publication: Publication, val query: PredictionQuery)
+     private data class Demand(val revision: AsyncPredictionRevision, val publication: Publication, val query: PredictionQuery) {
++        val requestedAt = android.os.SystemClock.uptimeMillis()
+         val key = CacheKey(revision.dictionary, publication, query)
+     }
+     private data class Cached(val result: PredictionSearchResult, val chars: Long)
+@@ -410,7 +411,15 @@
+                     active && latestDemand == demand && isCurrent(demand) &&
+                         cache.containsKey(demand.key)
+                 }
+-                if (valid) onReady(demand.revision, demand.query)
++                if (valid) {
++                    val probe = se.haya.skk.PredictionMeasurement
++                    if (demand.query.screen?.direct == true) probe.renderingRequest.set(demand.requestedAt)
++                    try {
++                        onReady(demand.revision, demand.query)
++                    } finally {
++                        probe.renderingRequest.remove()
++                    }
++                }
+             }
+         } catch (_: RejectedExecutionException) {
+             // 終了中の配送拒否は、次の入力または辞書更新による再照会へ委ねます。
+diff --git a/app/src/main/java/se/haya/skk/input/EditorSession.kt b/app/src/main/java/se/haya/skk/input/EditorSession.kt
+--- a/app/src/main/java/se/haya/skk/input/EditorSession.kt
++++ b/app/src/main/java/se/haya/skk/input/EditorSession.kt
+@@ -1893,6 +1893,23 @@
+             extracted.startOffset + extracted.selectionStart == checkpoint.selectionStart &&
+             extracted.startOffset + extracted.selectionEnd == checkpoint.selectionEnd
+
++    // 測定の各メッセージに空欄の文脈を再現し、同じ辞書インスタンスを使います。
++    fun resetMeasurementPredictionContext(): Boolean {
++        val snapshot = readEditorSnapshot(maxChars = 1) ?: return false
++        if (snapshot.startOffset != 0 || snapshot.text.isNotEmpty() ||
++            snapshot.selectionStart != 0 || snapshot.selectionEnd != 0 ||
++            !active || failed || hasComposition) return false
++        selectionStart = 0
++        selectionEnd = 0
++        expectedSelections.clear()
++        clearScreenPrediction()
++        checkInitialOpening = true
++        publishEditState(invalidate = true)
++        return true
++    }
++
++    fun measurementCacheIdentity(): Int = System.identityHashCode(predictionDictionary)
++
+     fun breakKillChain() = editPort.breakKillChain()
+
+     fun preserveText() {
+diff --git a/app/src/main/java/se/haya/skk/SkkInputMethodService.kt b/app/src/main/java/se/haya/skk/SkkInputMethodService.kt
+--- a/app/src/main/java/se/haya/skk/SkkInputMethodService.kt
++++ b/app/src/main/java/se/haya/skk/SkkInputMethodService.kt
+@@ -1236,7 +1236,9 @@
+         val probe = PredictionMeasurement
+         val keyboard = touchKeyboardView
+         val connection = currentInputConnection
+-        if (keyboard == null || connection == null || currentInputEditorInfo?.packageName != "se.haya.skk.testeditor") {
++        val editor = session
++        if (keyboard == null || connection == null || editor == null ||
++            currentInputEditorInfo?.packageName != "se.haya.skk.testeditor") {
+             probe.event("ERROR", "reason=editor_not_ready")
+             return
+         }
+@@ -1246,18 +1248,85 @@
+             probe.event("ERROR", "reason=layout")
+             return
+         }
+-        val expected = "かなにほんごさくらたなかやまかわはなまつりことばあしたのてんきくもりからはれ"
+-        val keys = if (trial.ten) expected else "kananihongosakuratanakayamakawahanamatsurikotobaasitanotennkikumorikarahare"
++
+         val handler = Handler(mainLooper)
+         fun now() = android.os.SystemClock.uptimeMillis()
+         fun mainCpu() = android.os.Debug.threadCpuTimeNanos()
+         fun processCpu() = android.os.Process.getElapsedCpuTime()
+         fun validEditor() = currentInputEditorInfo?.packageName == "se.haya.skk.testeditor" &&
+-            currentInputConnection === connection
++            currentInputConnection === connection && session === editor && editor.active && !editor.failed
+         fun text() = connection.getTextBeforeCursor(100, 0)?.toString()
+-        fun command(action: BasicSkkAction) = onTouchCommand(TouchKeyboardCommand.Skk(action))
+-        fun type(c: Char) = command(if (trial.ten) BasicSkkAction.TouchText(c.toString())
+-            else BasicSkkAction.Text(c.toString()))
++
++        data class Key(
++            val command: TouchKeyboardCommand? = null,
++            val candidate: String? = null,
++        )
++        data class Phase(val name: String, val expected: String, val keys: List<Key>)
++
++        fun key(action: BasicSkkAction) = Key(TouchKeyboardCommand.Skk(action))
++
++        fun type(romaji: String, kana: String, mode: InputMode = InputMode.HIRAGANA) =
++            if (trial.ten) kana.map { key(BasicSkkAction.TouchText(it.toString(), kanaMode = mode)) }
++            else romaji.map { key(BasicSkkAction.Text(it.toString())) }
++
++        fun reading(romaji: String, kana: String) =
++            if (trial.ten) listOf(key(BasicSkkAction.StartTouchReading())) + type(romaji, kana)
++            else type(romaji.replaceFirstChar { it.uppercaseChar() }, kana)
++
++        fun convert(romaji: String, kana: String, surface: String) =
++            reading(romaji, kana) + listOf(Key(TouchKeyboardCommand.SpaceOrConvert()), Key(candidate = surface))
++
++        val coffee = if (trial.ten) type("ko-hi-", "コーヒー", InputMode.KATAKANA)
++            else listOf(key(BasicSkkAction.Text("q"))) + type("ko-hi-", "コーヒー") +
++                key(BasicSkkAction.Text("q"))
++        val first = Phase("first", "コーヒー、のもっか。", coffee + type(",nomokka.", "、のもっか。"))
++        val personal = convert("rennraku", "れんらく", "連絡メモ")
++        val phases = buildList {
++            add(first)
++            add(first.copy(name = "immediate_repeat"))
++            add(Phase("different", "ちょっと、まって。", type("chotto,matte.", "ちょっと、まって。")))
++            add(first.copy(name = "later_repeat"))
++            val short = Phase("short_first", "またね。", type("matane.", "またね。"))
++            add(short)
++            add(short.copy(name = "short_repeat"))
++            add(Phase("personal", "連絡メモ、あとでみて。", personal + type(",atodemite.", "、あとでみて。")))
++            add(Phase("kana_commit", "カフェ、いこう。", reading("kafe", "かふぇ") +
++                key(if (trial.ten) BasicSkkAction.ConvertTouchReading() else BasicSkkAction.Text("q")) +
++                type(",ikou.", "、いこう。")))
++            add(Phase("skk", "連絡メモを確認。", personal + type("wo", "を") +
++                convert("kakuninn", "かくにん", "確認") + type(".", "。")))
++        }
++        val total = phases.sumOf { it.keys.size }
++
++        fun waitFor(reason: String, ready: () -> Boolean, done: () -> Unit) {
++            val deadline = now() + 15000
++            fun poll() {
++                if (!validEditor()) probe.event("ERROR", "reason=editor_changed")
++                else if (ready()) done()
++                else if (now() < deadline) handler.postDelayed({ poll() }, 25)
++                else probe.event("ERROR", "reason=$reason")
++            }
++            poll()
++        }
++
++        fun reset(done: () -> Unit) {
++            val committed = text()
++            if (committed == null || committed.isNotEmpty() && !connection.deleteSurroundingText(committed.length, 0)) {
++                probe.event("ERROR", "reason=erase_failed")
++                return
++            }
++            // エディターの選択通知を処理してから、開き文脈を復元します。
++            handler.postDelayed({
++                waitFor("empty_context_timeout", { probe.outstanding == 0 && text() == "" }) {
++                    if (!editor.resetMeasurementPredictionContext()) {
++                        probe.event("ERROR", "reason=context_reset")
++                    } else {
++                        render()
++                        waitFor("reset_drain_timeout", { probe.outstanding == 0 }, done)
++                    }
++                }
++            }, 100)
++        }
+
+         fun begin() {
+             if (!validEditor() || text() != "" || probe.outstanding != 0 ||
+@@ -1269,66 +1338,84 @@
+             val start = now()
+             val mainStart = mainCpu()
+             val processStart = processCpu()
+-            probe.event("BEGIN", "start_ms=$start keys=${keys.length} outstanding_tasks=${probe.outstanding} vocabulary_ready=${probe.vocabularyReady}")
+-            fun step() {
+-                if (!validEditor()) {
+-                    probe.event("ERROR", "reason=editor_changed")
+-                    return
+-                }
++            val cacheIdentity = editor.measurementCacheIdentity()
++            probe.event("BEGIN", "start_ms=$start keys=$total outstanding_tasks=${probe.outstanding} vocabulary_ready=${probe.vocabularyReady} cache_id=$cacheIdentity")
++
++            fun finish() {
++                val main = mainCpu() - mainStart
++                val process = processCpu() - processStart
++                probe.event("END", "end_ms=${now()} keys=$index main_cpu_ns=$main process_cpu_ms=$process active_workers=${probe.activeWorkers.get()} outstanding_tasks=${probe.outstanding} text_ok=true")
++                handler.postDelayed({
++                    waitFor("drain_timeout", { probe.outstanding == 0 }) {
++                        probe.event("DRAIN", "outstanding_tasks=${probe.outstanding} main_cpu_ns=${mainCpu() - mainStart - main} process_cpu_ms=${processCpu() - processStart - process}")
++                    }
++                }, 100)
++            }
++
++            fun runPhase(phaseIndex: Int) {
++                val phase = phases[phaseIndex]
++                probe.phase = phase.name
+                 val at = now()
+-                if (index == keys.length) {
+-                    val main = mainCpu() - mainStart
+-                    val process = processCpu() - processStart
+-                    if (text() != expected) {
+-                        probe.event("ERROR", "reason=unexpected_text")
++                val main = mainCpu()
++                val cpu = processCpu()
++                probe.event("PHASE", "state=begin start_ms=$at first_key=${index + 1} keys=${phase.keys.size} cache_id=${editor.measurementCacheIdentity()}")
++                var phaseKey = 0
++                fun step() {
++                    if (!validEditor()) {
++                        probe.event("ERROR", "reason=editor_changed")
+                         return
+                     }
+-                    probe.event("END", "end_ms=$at keys=$index main_cpu_ns=$main process_cpu_ms=$process active_workers=${probe.activeWorkers.get()} outstanding_tasks=${probe.outstanding} text_ok=true")
+-                    // 最終打鍵後に残る検索は別区間として記録します。
+-                    val deadline = at + 15000
+-                    fun drained() {
+-                        if (probe.outstanding == 0) {
+-                            probe.event("DRAIN", "outstanding_tasks=${probe.outstanding} main_cpu_ns=${mainCpu() - mainStart - main} process_cpu_ms=${processCpu() - processStart - process}")
+-                        } else if (now() < deadline) {
+-                            handler.postDelayed({ drained() }, 50)
+-                        } else probe.event("ERROR", "reason=drain_timeout")
++                    if (phaseKey == phase.keys.size) {
++                        val lastKeyAt = now()
++                        waitFor("phase_drain_timeout", { probe.outstanding == 0 }) {
++                            if (text() != phase.expected || editor.hasComposition) {
++                                probe.event("ERROR", "reason=unexpected_text length=${text()?.length ?: -1} expected_length=${phase.expected.length}")
++                            } else {
++                                probe.event("PHASE", "state=end end_ms=${now()} last_key=$index keys=${phase.keys.size} after_keys_ms=$lastKeyAt main_cpu_ns=${mainCpu() - main} process_cpu_ms=${processCpu() - cpu} text_ok=true cache_id=${editor.measurementCacheIdentity()}")
++                                probe.phase = "between"
++                                if (phaseIndex + 1 < phases.size) reset { runPhase(phaseIndex + 1) }
++                                else finish()
++                            }
++                        }
++                        return
+                     }
+-                    handler.postDelayed({ drained() }, 100)
+-                    return
+-                }
+-                val cpu = mainCpu()
+-                type(keys[index++])
+-                probe.event("KEY", "index=$index start_ms=$at main_cpu_ns=${mainCpu() - cpu} duration_ms=${now() - at}")
+-                handler.postAtTime({ step() }, at + trial.gap)
+-            }
+-            step()
+-        }
+-
+-        // 初回は語彙への最初のアクセスを測定区間に含めます。
+-        // 初期化済みの試行は合成かな1文字を入力し、語彙の初期化を確認してから消去します。
+-        if (trial.warm) {
+-            type(if (trial.ten) 'あ' else 'a')
+-            val deadline = now() + 15000
+-            fun warmed() {
+-                if (!validEditor()) {
+-                    probe.event("ERROR", "reason=editor_changed")
+-                } else if (probe.outstanding == 0 && (!trial.extended || probe.vocabularyReady) && text() == "あ") {
+-                    command(BasicSkkAction.Backspace)
+-                    fun erased() {
+-                        if (!validEditor()) probe.event("ERROR", "reason=editor_changed")
+-                        else if (probe.outstanding == 0 && text() == "") begin()
+-                        else if (now() < deadline) handler.postDelayed({ erased() }, 50)
+-                        else probe.event("ERROR", "reason=warmup_erase_timeout")
++
++                    val next = phase.keys[phaseKey]
++                    fun send() {
++                        val started = now()
++                        val keyCpu = mainCpu()
++                        if (next.candidate != null) {
++                            val target = renderedPresentation.menuItems.firstOrNull { it.text == next.candidate }?.target
++                            if (target == null || editor.view.candidate == null) {
++                                probe.event("ERROR", "reason=expected_candidate_missing")
++                                return
++                            }
++                            onCandidateTapped(target)
++                        } else {
++                            onTouchCommand(checkNotNull(next.command))
++                        }
++                        index++
++                        phaseKey++
++                        probe.event("KEY", "index=$index start_ms=$started main_cpu_ns=${mainCpu() - keyCpu} duration_ms=${now() - started}")
++                        handler.postAtTime({ step() }, started + trial.gap)
+                     }
+-                    handler.postDelayed({ erased() }, 100)
+-                } else if (now() < deadline) {
+-                    handler.postDelayed({ warmed() }, 50)
+-                } else probe.event("ERROR", "reason=warmup_timeout")
+-            }
+-            handler.postDelayed({ warmed() }, 100)
+-        } else {
+-            handler.postDelayed({ begin() }, 800)
+-        }
++
++                    if (next.candidate != null) {
++                        waitFor("conversion_timeout", { probe.outstanding == 0 }, ::send)
++                    } else send()
++                }
++                step()
++            }
++
++            runPhase(0)
++        }
++
++        onTouchCommand(checkNotNull(type("a", "あ").single().command))
++        handler.postDelayed({
++            waitFor("warmup_timeout", {
++                probe.outstanding == 0 && probe.vocabularyReady && text() == "あ"
++            }) { reset(::begin) }
++        }, 100)
+     }
+
+     private fun render() = render(shouldShowTouchCharacters())
+@@ -1623,9 +1710,6 @@
+         }
+         val previousItems = renderedPresentation.menuItems.map { Triple(it.label, it.text, it.annotation) }
+         val nextItems = presentation.menuItems.map { Triple(it.label, it.text, it.annotation) }
+-        if (previousItems != nextItems) {
+-            PredictionMeasurement.event("CANDIDATES", "count=${nextItems.size}")
+-        }
+         renderedPresentation = presentation
+         renderedRegistration = current?.view?.registration
+         renderedMode = current?.engine?.state?.mode?.let { mode -> when (mode) {
+@@ -1645,6 +1729,11 @@
+         } ?: run { statusView?.text = presentation.text }
+         renderPhysicalPopup()
+         renderTouchCandidates()
++        val requestedAt = PredictionMeasurement.renderingRequest.get()
++        if (requestedAt != null && current?.view?.candidate == null &&
++            previousItems != nextItems && nextItems.isNotEmpty()) {
++            PredictionMeasurement.event("CANDIDATES", "count=${nextItems.size} request_ms=$requestedAt origin=worker")
++        }
+         renderTouchRegistrationModal()
+         val statusEnabled = getSharedPreferences("settings", Context.MODE_PRIVATE)
+             .getBoolean("show_status", true)
