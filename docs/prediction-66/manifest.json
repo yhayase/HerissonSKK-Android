@@ -1,0 +1,20 @@
+{
+  "revision": "db568b20353a221096278b413c09cef5e84adc1a",
+  "base_asset_revision": "e7426a70e3bcb1680626de855ef687ab26abc564",
+  "api_level": 30,
+  "sha256": {
+    "scripts/prediction/katakana-evaluation.tsv": "df3f118d1910ef282b5cf2dcc319cc31d86c6cfffba23c44c549d2c452817440",
+    "scripts/prediction/quality/mandatory.tsv": "cf512e0c25d43c0202d8713cc1a1e2564d0dc37cdd5861c6ddab4a2d939a4aea",
+    "scripts/prediction/quality/baseline.tsv": "cc67791d5aabc44425f3b3280f01b5094ee9bcf474503c1b03411df962da2626",
+    "scripts/prediction/fixtures/personal.skk": "01578850939215ea372e049a4e7b4ca93310eb06eb812db2c9de5c899df6c761",
+    "scripts/prediction/quality/PredictionQualityReplayTest.kt": "c70b642912a0c29f2ca9544b8dcf8b6f89d706370137db5203d0cc75721b0309",
+    "scripts/prediction/quality/replay.init.gradle": "49af0cb4a0efec800c4af236611174bf2c300c0ac2f1c5f6c7c6f75fd1aa5f6c",
+    "scripts/prediction/quality/run.py": "9f2bc7409dd2d1b8f908dca2c13bd2a803f5e7b7b7d3f89746f388b9f9d7acd6",
+    "scripts/prediction/quality/summarize.py": "093a6a836c3644cb8aeb21f6fef9d1173165488c29f488e42181480cc471dc97"
+  },
+  "dictionary_sha256": "d3ff9ed7f6b614cda8fff11faedb509fe8ce9892e8412eb04f1e0883743327ff",
+  "assets_sha256": {
+    "head": "c9b078c19088ec3426831a5983ea070b2932f363ea94039d88fe0f2dff1e14c5",
+    "base": "4964571f256601b464e3646a611dc20c8c9c949534d17dc701651c879df7d2d5"
+  }
+}

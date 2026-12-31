@@ -6,6 +6,8 @@ import java.io.ByteArrayOutputStream
 import java.util.UUID
 import se.haya.skk.core.DictionaryQuery
 import se.haya.skk.core.PredictionHistoryTarget
+import se.haya.skk.core.PredictionQuery
+import se.haya.skk.core.PredictionSearchResult
 import se.haya.skk.core.dictionary.*
 import org.junit.After
 import org.junit.Assert.*
@@ -30,6 +32,30 @@ class CompleteDictionaryRepositoryTest {
         CompleteDictionaryBackupCodec().validate(bytes.inputStream()) { add(it) }
     }
     @After fun cleanup() { names.forEach(context::deleteDatabase) }
+
+    @Test fun `拡張予測専用辞書の用途と内容を完全バックアップから復元する`() {
+        val bytes = SQLiteDictionaryRepository(context, name()).use { source ->
+            source.importSystem("system", "追加", document("かな /仮名/"))
+            val draft = DictionarySettingsDraft(source.listSources())
+            draft.stagePredictionOnly("system", true)
+            source.applySettingsEdits(draft.snapshot(), draft.baselineSystems)
+            export(source)
+        }
+        ValidatedDictionaryBackup.prepare(context, bytes.inputStream()).use { validated ->
+            assertTrue(validated.sources.single { it.id == "system" }.predictionOnly)
+            val target = name()
+            SQLiteDictionaryRepository(context, target).use { repository ->
+                repository.restoreComplete(validated, repository.dictionaryRevision())
+            }
+            SQLiteDictionaryRepository(context, target).use { reopened ->
+                assertTrue(reopened.listSources().single { it.id == "system" }.predictionOnly)
+                assertTrue(reopened.lookup("かな").asComposite().lookup(DictionaryQuery("かな")).isEmpty())
+                val query = PredictionQuery("か", includePredictionOnlySources = true)
+                val prediction = reopened.predict(query, reopened.dictionaryRevision()) as PredictionSearchResult.Ready
+                assertEquals("仮名", prediction.items.single().committedText)
+            }
+        }
+    }
 
     @Test fun `全件復元は無効辞書と台帳を保持し世代を進め組み込み補完を止める`() {
         val bytes = SQLiteDictionaryRepository(context, name()).use { source ->

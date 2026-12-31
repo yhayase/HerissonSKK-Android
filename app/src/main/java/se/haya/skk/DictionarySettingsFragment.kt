@@ -9,6 +9,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageButton
+import android.widget.RelativeLayout
+import androidx.appcompat.widget.AppCompatCheckBox
 import androidx.preference.ListPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceCategory
@@ -154,7 +156,8 @@ class DictionarySettingsFragment : PreferenceFragmentCompat() {
                 }
             }
             sourcesCategory.addPreference(info(
-                "上ほど変換候補の優先順位が高くなります。ハンドルをドラッグして並べ替えます。",
+                "通常の変換では、拡張予測専用でない辞書のうち、上にある辞書を優先します。ハンドルをドラッグして並べ替えます。\n" +
+                    "拡張予測専用の辞書は読みの途中で候補を表示します。通常の変換や見出し語の補完には使いません。「カスタム」では「予測語彙を使う」が必要です。",
             ).apply { order = sources.size })
         }
 
@@ -366,6 +369,30 @@ class DictionarySettingsFragment : PreferenceFragmentCompat() {
             super.onBindViewHolder(holder)
             holder.itemView.setTag(R.id.dictionary_source_actions, this)
 
+            val textContainer = holder.findViewById(android.R.id.title)?.parent as? RelativeLayout
+            textContainer?.let { container ->
+                val check = container.findViewWithTag<AppCompatCheckBox>(PREDICTION_CHECK_TAG)
+                    ?: AppCompatCheckBox(context).apply {
+                        tag = PREDICTION_CHECK_TAG
+                        text = "拡張予測専用"
+                        minHeight = dp(48)
+                        container.addView(this, RelativeLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply {
+                            addRule(RelativeLayout.BELOW, android.R.id.summary)
+                            addRule(RelativeLayout.ALIGN_START, android.R.id.title)
+                        })
+                    }
+                check.setOnCheckedChangeListener(null)
+                check.isChecked = host.visibleSources().firstOrNull { it.id == source.id }?.predictionOnly
+                    ?: source.predictionOnly
+                check.isEnabled = !host.isPageBusy()
+                check.contentDescription = "${title}を拡張予測専用にする"
+                check.setOnCheckedChangeListener { _, checked ->
+                    host.setSourcePredictionOnly(source.id, checked)
+                }
+            }
+
             (holder.findViewById(android.R.id.icon)?.parent as? View)?.apply {
                 contentDescription = "${title}の優先順位を変更"
                 isClickable = true
@@ -406,6 +433,7 @@ class DictionarySettingsFragment : PreferenceFragmentCompat() {
 
     companion object {
         private const val KEY_ENCODING = "dictionary_encoding"
+        private const val PREDICTION_CHECK_TAG = "dictionary_prediction_only"
     }
 }
 

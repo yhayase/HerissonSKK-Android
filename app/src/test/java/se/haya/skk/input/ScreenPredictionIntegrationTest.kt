@@ -16,6 +16,7 @@ import org.robolectric.annotation.Config
 import se.haya.skk.core.BasicSkkAction
 import se.haya.skk.core.BasicSkkDictionary
 import se.haya.skk.core.CandidateCommitRequest
+import se.haya.skk.core.CandidateDisplayConfig
 import se.haya.skk.core.CompletionConfig
 import se.haya.skk.core.CompletionQuery
 import se.haya.skk.core.DictionaryCandidate
@@ -32,6 +33,10 @@ import se.haya.skk.core.PredictionSearchFailure
 import se.haya.skk.core.PredictionSearchResult
 import se.haya.skk.core.RegistrationSaveOutcome
 import se.haya.skk.core.editing.EditCommand
+import se.haya.skk.core.dictionary.CompositeSkkDictionary
+import se.haya.skk.core.dictionary.DeferredDictionaryReadException
+import se.haya.skk.core.dictionary.SkkDictionaryCodec
+import se.haya.skk.core.dictionary.SkkDictionarySource
 import se.haya.skk.core.romaji.RomajiRule
 import se.haya.skk.core.romaji.RomanRuleSet
 import se.haya.skk.dictionary.BuiltinDictionary
@@ -108,10 +113,13 @@ class ScreenPredictionIntegrationTest {
 
     private class Fixture(protected: Boolean = false, learningAllowed: Boolean = true, initial: String = "",
         pageSize: Int = 64, builtIn: Boolean = false, extraTerms: Map<String, String> = emptyMap(),
+        systems: (Boolean) -> List<SkkDictionarySource> = { emptyList() },
         romanRules: RomanRuleSet = RomanRuleSet.standard, dynamicCompletion: Boolean = false,
         registration: Boolean = false, physicalOptions: PredictionOptions = PredictionOptions.TRADITIONAL,
         touchOptions: PredictionOptions = PredictionOptions.EXTENDED,
-        editorAction: Int = android.view.inputmethod.EditorInfo.IME_ACTION_NONE, confirmOnlyEnter: Boolean = false) {
+        candidateDisplayConfig: CandidateDisplayConfig = CandidateDisplayConfig(),
+        editorAction: Int = android.view.inputmethod.EditorInfo.IME_ACTION_NONE, confirmOnlyEnter: Boolean = false,
+        emacsEnabled: Boolean = false) {
         val connection = Connection().also {
             it.editable.append(initial)
             Selection.setSelection(it.editable, initial.length)
@@ -125,14 +133,21 @@ class ScreenPredictionIntegrationTest {
         val completed = arrayListOf<String>()
         var predictionFailure: PredictionSearchFailure? = null
         var publication = Any()
+        var conversionScope = Any()
+        private var deferLookup = false
         val historyReads = arrayListOf<Triple<String, String?, Boolean>>()
         private val background = Queue()
         private val callbacks = Queue()
         private val terms = mapOf("かれ" to "試験候補", "れぷら" to "試験正規", "かき" to "試験別候補") + extraTerms
+        private var composite = CompositeSkkDictionary(systems = systems(true))
         private val dictionary = object : BasicSkkDictionary {
             override val predictionPublication: Any get() = publication
-            override fun lookup(query: DictionaryQuery) = if (builtIn) BuiltinDictionary.dictionary.lookup(query)
-                else listOfNotNull(terms[query.readingKey]?.let(::DictionaryCandidate))
+            override val conversionScopePublication: Any get() = conversionScope
+            override fun lookup(query: DictionaryQuery): List<DictionaryCandidate> {
+                if (deferLookup) throw DeferredDictionaryReadException { deferLookup = false }
+                return if (builtIn) BuiltinDictionary.dictionary.lookup(query)
+                    else listOfNotNull(terms[query.readingKey]?.let(::DictionaryCandidate)) + composite.lookup(query)
+            }
             override fun complete(query: CompletionQuery): List<String> {
                 completed += query.prefix
                 return listOf("にほん")
@@ -141,6 +156,8 @@ class ScreenPredictionIntegrationTest {
                 searched += query.prefix
                 predictionFailure?.let { return PredictionSearchResult.Indeterminate(it) }
                 if (builtIn) return BuiltinDictionary.dictionary.predict(query)
+                val scoped = composite.predict(query)
+                if (scoped != PredictionSearchResult.ConfirmedEmpty) return scoped
                 val items = terms.entries.filter { it.key.startsWith(query.prefix) }.map { (reading, surface) ->
                     PredictionCandidate(DictionaryCandidate(surface), surface,
                         PredictionHistoryTarget(reading, surface, null, surface), lastUsedSequence = 1)
@@ -170,14 +187,25 @@ class ScreenPredictionIntegrationTest {
                 openings += opening
             },
             candidatePageSizeProvider = { pageSize }, dictionaryExecutor = background, callbackExecutor = callbacks,
+            candidateDisplayConfig = candidateDisplayConfig,
             touchPredictionOptions = touchOptions, physicalPredictionOptions = physicalOptions,
             touchEditorAction = editorAction, confirmOnlyEnter = confirmOnlyEnter,
+            emacsEnabled = emacsEnabled,
         ).also { it.setTouchCandidatePresentation(true) }
 
         val text: String get() = connection.editable.toString()
 
         fun drain() {
             repeat(5) { background.drain(); callbacks.drain() }
+        }
+
+        fun changeScope(exclusive: Boolean, sources: (Boolean) -> List<SkkDictionarySource>,
+            notify: Boolean = true, defer: Boolean = false) {
+            composite = CompositeSkkDictionary(systems = sources(exclusive))
+            conversionScope = Any()
+            publication = Any()
+            deferLookup = defer
+            if (notify) session.refreshPredictionDictionary()
         }
 
         fun touch(text: String, boundary: Boolean = false) = session.handleTouch(BasicSkkAction.TouchText(text, boundary))
@@ -195,6 +223,285 @@ class ScreenPredictionIntegrationTest {
             session.handleTouch(tap("花"))
         }
     }
+
+    @Test fun `追加語と既存の日常語を履歴なしの最初のページから確定できる`() {
+        for ((prefix, surface) in listOf("きーぼ" to "キーボード", "めっせ" to "メッセージ",
+            "あぷ" to "アプリ", "すまー" to "スマートフォン")) {
+            for (katakana in listOf(false, true)) {
+                val f = Fixture(pageSize = 4, builtIn = true,
+                    touchOptions = PredictionOptions.EXTENDED.copy(katakana = katakana))
+                f.touch(prefix, boundary = true)
+                f.drain()
+                f.session.handleTouch(f.tap(surface))
+                assertEquals(surface, f.text)
+                assertFalse(f.history.single().first.katakana)
+            }
+        }
+    }
+
+    @Test fun `専用辞書の漢字を選んでも学習せず通常辞書と重複する語は学習する`() {
+        val f = Fixture(systems = { exclusive -> listOf(
+            source("scoped", "てすと /試験専用/共通;専用/", exclusive),
+            source("ordinary", "てすと /共通;通常/"),
+        ) })
+        f.touch("てす", boundary = true)
+        f.drain()
+        f.session.handleTouch(f.tap("試験専用"))
+        assertEquals("試験専用", f.text)
+        assertTrue(f.history.isEmpty())
+        assertTrue(f.learned.isEmpty())
+
+        f.touch("てす", boundary = true)
+        f.drain()
+        val mixed = f.tap("共通")
+        assertEquals("通常", mixed.expectedCandidate!!.candidate.annotation)
+        f.session.handleTouch(mixed)
+        assertEquals("試験専用共通", f.text)
+        assertEquals("共通", f.history.single().first.surface)
+        assertEquals(null, f.history.single().second)
+        assertEquals(null, f.suffixes.single())
+        assertEquals("共通", f.learned.single().committedText)
+    }
+
+    @Test fun `専用辞書の直接予測は予測語彙が有効な入力方式だけで置き換える`() {
+        val f = Fixture(systems = { exclusive -> listOf(source("scoped", "せんよう /専用語/", exclusive)) },
+            physicalOptions = PredictionOptions(direct = true, learning = true))
+        f.session.handle(BasicSkkAction.Text("Sen"))
+        f.drain()
+        assertTrue(f.session.view.prediction?.items.orEmpty().none { it.committedText == "専用語" })
+        f.session.handle(BasicSkkAction.Cancel)
+        f.touch("せん")
+        f.drain()
+        val direct = f.tap("専用語")
+        assertEquals(2, direct.expectedCandidate!!.replaceLength)
+        f.session.handleTouch(direct)
+        assertEquals("専用語", f.text)
+        assertTrue(f.learned.isEmpty())
+        assertTrue(f.history.isEmpty())
+    }
+
+    @Test fun `専用辞書と重複しても独立した q 履歴は設定に従う`() {
+        for (katakana in listOf(true, false)) {
+            val f = Fixture(systems = { exclusive -> listOf(source("scoped", "れぷら /レプラ/", exclusive)) },
+                touchOptions = PredictionOptions.EXTENDED.copy(katakana = katakana))
+            f.touch("れぷら", boundary = true)
+            f.session.handleTouch(BasicSkkAction.ConvertTouchReading(halfwidth = false))
+            assertEquals(katakana, f.history.any { it.first.katakana && it.first.surface == "レプラ" })
+            f.touch("れぷ", boundary = true)
+            f.drain()
+            val replay = f.tap("レプラ")
+            assertEquals(!katakana, replay.expectedCandidate!!.candidate.predictionOnlySource)
+            f.session.handleTouch(replay)
+            assertEquals("レプラレプラ", f.text)
+            assertEquals(katakana, f.history.any { !it.first.katakana && it.first.surface == "レプラ" })
+        }
+    }
+
+    @Test fun `通常変換中の辞書が専用になったら読みを保ち古い候補を確定しない`() {
+        val sources = { exclusive: Boolean -> listOf(source("scoped", "せんよう /専用語/", exclusive)) }
+        val f = Fixture(systems = { sources(false) })
+        f.touch("せんよう", boundary = true)
+        f.session.handleTouchSpaceOrConvert()
+        val stale = checkNotNull(f.session.view.candidate).pageItems.single()
+        f.changeScope(true, sources)
+        f.session.handleTouch(BasicSkkAction.SelectCandidate(stale.index, stale.candidate))
+        f.drain()
+        assertEquals(InputPhase.READING, f.session.engine.state.phase)
+        assertEquals("せんよう", f.session.view.composing)
+        assertTrue(f.learned.isEmpty())
+        assertEquals("専用語", f.tap("専用語").expectedCandidate!!.committedText)
+    }
+
+    @Test fun `登録中に辞書の用途が変わっても取消や空の確定で元の読みへ戻る`() {
+        val sources = { exclusive: Boolean -> listOf(source("scoped", "せんよう /専用語/", exclusive)) }
+        for (action in listOf(BasicSkkAction.Cancel, BasicSkkAction.Enter)) {
+            val f = Fixture(systems = { sources(false) }, registration = true)
+            f.touch("せんよう", boundary = true)
+            f.session.handleTouch(BasicSkkAction.ConvertNext)
+            assertEquals("専用語", f.session.view.candidate!!.pageItems.single().committedText)
+            f.session.handleTouch(BasicSkkAction.ConvertNext)
+            assertEquals(1, f.session.view.registration?.depth)
+
+            f.changeScope(true, sources)
+            f.session.handleTouch(action)
+            f.drain()
+            assertEquals(InputPhase.READING, f.session.engine.state.phase)
+            assertEquals("せんよう", f.text)
+            assertNull(f.session.view.candidate)
+            assertNull(f.session.view.registration)
+            assertTrue(f.learned.isEmpty())
+            assertTrue(f.history.isEmpty())
+        }
+    }
+
+    @Test fun `辞書更新の通知前に物理候補から画面候補へ切り替えても予測を表示する`() {
+        val sources = { exclusive: Boolean -> listOf(source("scoped", "かな /仮名/\nかなもの /金物/", exclusive)) }
+        val f = Fixture(systems = { sources(false) })
+        f.session.setTouchCandidatePresentation(false)
+        f.session.handle(BasicSkkAction.Text("Kana"))
+        f.session.handle(BasicSkkAction.ConvertNext)
+        assertEquals(InputPhase.SELECTING, f.session.engine.state.phase)
+
+        f.changeScope(true, sources, notify = false)
+        f.session.setTouchCandidatePresentation(true)
+        assertEquals(InputPhase.READING, f.session.engine.state.phase)
+        f.touch("も")
+        f.drain()
+        assertEquals("かなも", f.text)
+        assertFalse(f.session.view.prediction!!.physical)
+        assertEquals("金物", f.tap("金物").expectedCandidate!!.committedText)
+        assertTrue(f.learned.isEmpty())
+    }
+
+    @Test fun `辞書更新の通知前に入力した文字は候補を閉じた後に一度だけ読みへ入る`() {
+        val sources = { exclusive: Boolean -> listOf(source("scoped", "せんよう /専用語/", exclusive)) }
+        for (defer in listOf(false, true)) {
+            val f = Fixture(systems = { sources(false) })
+            f.touch("せんよう", boundary = true)
+            f.session.handleTouch(BasicSkkAction.ConvertNext)
+            assertEquals("専用語", f.session.view.candidate!!.pageItems.single().committedText)
+            f.changeScope(true, sources, notify = false, defer = defer)
+            f.session.handle(BasicSkkAction.Text("a"))
+            assertFalse(f.session.dictionaryReadPending)
+            f.drain()
+            assertEquals("せんようあ", f.text)
+            assertNull(f.session.view.candidate)
+            assertTrue(f.learned.isEmpty())
+        }
+    }
+
+    @Test fun `辞書更新の通知が旧候補の通常検索を待たずに元の読みへ戻す`() {
+        val sources = { exclusive: Boolean -> listOf(source("scoped", "せんよう /専用語/", exclusive)) }
+        val f = Fixture(systems = { sources(false) },
+            candidateDisplayConfig = CandidateDisplayConfig(inlineCandidateCount = 0))
+        f.touch("せんよう", boundary = true)
+        f.session.handle(BasicSkkAction.ConvertNext)
+        assertEquals('a', f.session.view.candidate!!.menu.single().label)
+        f.changeScope(true, sources, defer = true)
+        assertFalse(f.session.dictionaryReadPending)
+        assertNull(f.session.view.candidate)
+        f.session.handle(BasicSkkAction.Text("a"))
+        assertEquals("せんようあ", f.text)
+        assertTrue(f.learned.isEmpty())
+    }
+
+    @Test fun `消えた最終ページの未割当キーを最初のページの候補ラベルとして使わない`() {
+        val sources = { exclusive: Boolean -> listOf(
+            source("ordinary", "せんよう /第一/第二/"),
+            source("scoped", "せんよう /第三/", exclusive),
+        ) }
+        val f = Fixture(pageSize = 2, systems = { sources(false) },
+            candidateDisplayConfig = CandidateDisplayConfig(fixedPageSize = 2, inlineCandidateCount = 0))
+        f.touch("せんよう", boundary = true)
+        repeat(2) { f.session.handle(BasicSkkAction.ConvertNext) }
+        val last = f.session.view.candidate!!.menu.single()
+        assertEquals('a', last.label)
+        assertEquals("第三", last.committedText)
+        f.changeScope(true, sources, notify = false)
+        f.session.handle(BasicSkkAction.Text("s"))
+        assertEquals("せんようs", f.text)
+        assertNull(f.session.view.candidate)
+        assertTrue(f.learned.isEmpty())
+    }
+
+    @Test fun `辞書更新の通知前に押した旧候補のラベルは読みへ入れない`() {
+        val sources = { exclusive: Boolean -> listOf(source("scoped", "せんよう /専用語/", exclusive)) }
+        val f = Fixture(systems = { sources(false) },
+            candidateDisplayConfig = CandidateDisplayConfig(labels = "u", fixedPageSize = 1, inlineCandidateCount = 0))
+        f.touch("せんよう", boundary = true)
+        f.session.handleTouch(BasicSkkAction.ConvertNext)
+        assertEquals('u', f.session.view.candidate!!.menu.single().label)
+        f.changeScope(true, sources, notify = false, defer = true)
+        f.session.handle(BasicSkkAction.Text("u"))
+        f.drain()
+        assertEquals("せんよう", f.text)
+        assertNull(f.session.view.candidate)
+        assertTrue(f.learned.isEmpty())
+    }
+
+    @Test fun `辞書更新の通知前も通常の読みと待機ローマ字の確定後に Enter を入力先へ送る`() {
+        val send = android.view.inputmethod.EditorInfo.IME_ACTION_SEND
+        val reading = Fixture(editorAction = send)
+        reading.session.handle(BasicSkkAction.Text("Kana"))
+        assertEquals(InputPhase.READING, reading.session.engine.state.phase)
+        reading.changeScope(true, { emptyList() }, notify = false)
+        assertTrue(reading.session.handleHardwareEnter())
+        assertEquals("かな", reading.text)
+        assertEquals(listOf(send), reading.connection.editorActions)
+
+        for (touch in listOf(false, true)) {
+            val pending = Fixture(editorAction = send, touchOptions = PredictionOptions.TRADITIONAL)
+            if (touch) pending.session.handleTouchText("n") else pending.session.handle(BasicSkkAction.Text("n"))
+            assertEquals(InputPhase.IDLE, pending.session.engine.state.phase)
+            assertEquals("n", pending.session.engine.state.pendingRomaji)
+            pending.changeScope(true, { emptyList() }, notify = false)
+            assertTrue(if (touch) pending.session.handleTouchPrimary() else pending.session.handleHardwareEnter())
+            assertEquals("ん", pending.text)
+            assertEquals(listOf(send), pending.connection.editorActions)
+        }
+    }
+
+    @Test fun `辞書更新の通知前に旧候補で押した Enter は入力先へ送らない`() {
+        val sources = { exclusive: Boolean -> listOf(source("scoped", "せんよう /専用語/", exclusive)) }
+        val f = Fixture(systems = { sources(false) }, editorAction = android.view.inputmethod.EditorInfo.IME_ACTION_SEND)
+        f.touch("せんよう", boundary = true)
+        f.session.handle(BasicSkkAction.ConvertNext)
+        assertEquals(InputPhase.SELECTING, f.session.engine.state.phase)
+        f.changeScope(true, sources, notify = false)
+        assertTrue(f.session.handleHardwareEnter())
+        assertEquals("せんよう", f.text)
+        assertEquals(InputPhase.READING, f.session.engine.state.phase)
+        assertTrue(f.connection.editorActions.isEmpty())
+        assertTrue(f.learned.isEmpty())
+    }
+
+    @Test fun `辞書更新の通知前に旧候補で押した編集キーは復元した読みとカーソルを変えない`() {
+        val sources = { exclusive: Boolean -> listOf(source("scoped", "せんよう /専用語/", exclusive)) }
+        val actions = listOf(BasicSkkAction.Backspace, BasicSkkAction.Delete, BasicSkkAction.Left,
+            BasicSkkAction.Right, BasicSkkAction.Home, BasicSkkAction.End) +
+            EditCommand.entries.map { BasicSkkAction.Edit(it) }
+        for (action in actions) {
+            val f = Fixture(systems = { sources(false) }, emacsEnabled = true)
+            f.touch("せんよう", boundary = true)
+            f.session.handle(BasicSkkAction.Left)
+            assertEquals(3, f.session.engine.state.cursor)
+            f.session.handle(BasicSkkAction.ConvertNext)
+            assertEquals(InputPhase.SELECTING, f.session.engine.state.phase)
+            f.changeScope(true, sources, notify = false)
+            assertTrue(action.toString(), f.session.handle(action))
+            f.drain()
+            assertEquals(InputPhase.READING, f.session.engine.state.phase)
+            assertEquals(action.toString(), "せんよう", f.text)
+            assertEquals(action.toString(), 3, f.session.engine.state.cursor)
+            assertNull(f.session.notice)
+            assertEquals(0, f.connection.commits)
+            assertEquals(0, f.connection.deletions)
+            assertTrue(f.connection.editorActions.isEmpty())
+            assertTrue(f.learned.isEmpty())
+            assertTrue(f.history.isEmpty())
+        }
+    }
+
+    @Test fun `入れ子の登録を戻るときは各階層の古い通常候補を読みへ戻す`() {
+        val sources = { exclusive: Boolean -> listOf(source("scoped", "せんよう /専用語/\nりょう /利用語/", exclusive)) }
+        val f = Fixture(systems = { sources(false) }, registration = true)
+        for (reading in listOf("せんよう", "りょう")) {
+            f.touch(reading, boundary = true)
+            repeat(2) { f.session.handleTouch(BasicSkkAction.ConvertNext) }
+        }
+        assertEquals(2, f.session.view.registration?.depth)
+        f.changeScope(true, sources)
+        f.session.handleTouch(BasicSkkAction.CancelRegistrationFrame)
+        assertEquals("りょう", f.session.view.registration?.innerComposing)
+        assertNull(f.session.view.registration?.innerCandidate)
+        f.session.handleTouch(BasicSkkAction.CancelRegistrationFrame)
+        assertEquals("せんよう", f.text)
+        assertNull(f.session.view.candidate)
+        assertTrue(f.learned.isEmpty())
+    }
+
+    private fun source(id: String, entries: String, exclusive: Boolean = false) =
+        SkkDictionarySource(id, 1, SkkDictionaryCodec.parseText(entries).entries, predictionOnly = exclusive)
 
     @Test fun `直接予測を切っていても直接入力のかなを末尾に残して組には登録しない`() {
         val f = Fixture(extraTerms = mapOf("あした" to "明日", "かいしゃ" to "会社"),

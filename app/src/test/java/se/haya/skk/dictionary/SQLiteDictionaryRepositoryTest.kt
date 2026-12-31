@@ -1,6 +1,7 @@
 package se.haya.skk.dictionary
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import se.haya.skk.core.DictionaryQuery
@@ -8,6 +9,7 @@ import se.haya.skk.core.CompletionQuery
 import se.haya.skk.core.PredictionHistoryTarget
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchResult
+import se.haya.skk.core.date.DateSkkDictionary
 import se.haya.skk.core.dictionary.SkkDictionaryCodec
 import se.haya.skk.core.dictionary.SkkDictionaryCandidate
 import se.haya.skk.core.dictionary.SkkDictionaryDocument
@@ -37,6 +39,77 @@ class SQLiteDictionaryRepositoryTest {
 
     @After fun removeDatabases() {
         databases.forEach(context::deleteDatabase)
+    }
+
+    @Test fun `版12では個人辞書と既存システム辞書の用途を通常にして候補を保持する`() {
+        val name = databaseName()
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            repository.replacePersonal(document("かな /個人/"))
+            repository.importSystem("system", "既存", document("かな /仮名/"))
+        }
+        SQLiteDatabase.openDatabase(context.getDatabasePath(name).path, null, SQLiteDatabase.OPEN_READWRITE).use { database ->
+            database.setForeignKeyConstraintsEnabled(false)
+            database.execSQL("""CREATE TEMP TABLE prior_sources AS
+                SELECT source_id,source_name,source_kind,generation,enabled,source_order,origin_url FROM dictionary_sources""")
+            database.execSQL("DROP TABLE dictionary_sources")
+            database.execSQL("""CREATE TABLE dictionary_sources(source_id TEXT PRIMARY KEY NOT NULL, source_name TEXT NOT NULL,
+                source_kind INTEGER NOT NULL, generation INTEGER NOT NULL, enabled INTEGER NOT NULL,
+                source_order INTEGER NOT NULL, origin_url TEXT)""")
+            database.execSQL("INSERT INTO dictionary_sources SELECT * FROM prior_sources")
+            database.version = 12
+        }
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            assertTrue(repository.listSources().none { it.predictionOnly })
+            assertEquals(listOf("個人", "仮名"), lookupTexts(repository, "かな"))
+        }
+    }
+
+    @Test fun `用途の差分を戻せて更新では引き継ぎ古い設定との競合は一括で取り消す`() {
+        val name = databaseName()
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            val source = repository.importSystem("system", "既存", document("かな /旧/"))
+            val draft = DictionarySettingsDraft(repository.listSources())
+            val conflicting = DictionarySettingsDraft(repository.listSources())
+            assertThrows(IllegalArgumentException::class.java) { draft.stagePredictionOnly("personal", true) }
+            draft.stagePredictionOnly(source.id, true)
+            assertFalse(repository.listSources().single { it.id == source.id }.predictionOnly)
+            draft.stagePredictionOnly(source.id, false)
+            assertFalse(draft.hasChanges)
+            draft.stagePredictionOnly(source.id, true)
+            val revision = repository.dictionaryRevision()
+            val syncState = repository.syncSetupState()
+            repository.applySettingsEdits(draft.snapshot(), draft.baselineSystems)
+            assertEquals(revision + 1, repository.dictionaryRevision())
+            assertEquals(syncState, repository.syncSetupState())
+            assertEquals(source.generation, repository.listSources().single { it.id == source.id }.generation)
+
+            conflicting.stageImport(source.id, "競合", document("かな /失敗/"), source.generation)
+            assertThrows(IllegalStateException::class.java) {
+                repository.applySettingsEdits(conflicting.snapshot(), conflicting.baselineSystems)
+            }
+            assertEquals("既存", repository.listSources().single { it.id == source.id }.name)
+
+            val update = DictionarySettingsDraft(repository.listSources())
+            update.stageImport(source.id, "更新", document("かな /新/"), source.generation)
+            update.stageEnabled(source.id, false)
+            repository.applySettingsEdits(update.snapshot(), update.baselineSystems)
+            assertTrue(repository.predict(PredictionQuery("か", includePredictionOnlySources = true),
+                repository.dictionaryRevision()) == PredictionSearchResult.ConfirmedEmpty)
+            val remove = DictionarySettingsDraft(repository.listSources())
+            remove.stagePredictionOnly(source.id, false)
+            remove.stageRemove(remove.sources.single { it.id == source.id })
+            assertTrue(remove.snapshot().none { it is DictionarySettingsEdit.SetPredictionOnly })
+        }
+        SQLiteDictionaryRepository(context, name).use { repository ->
+            val source = repository.listSources().single { it.id == "system" }
+            assertTrue(source.predictionOnly)
+            assertFalse(source.enabled)
+            repository.setSourceEnabled(source.id, true)
+            val query = PredictionQuery("か", includePredictionOnlySources = true)
+            val result = repository.predict(query, repository.dictionaryRevision()) as PredictionSearchResult.Ready
+            assertEquals("新", result.items.single().committedText)
+            assertTrue(lookupTexts(repository, "かな").isEmpty())
+        }
     }
 
     @Test fun `共通見出し語の補完と予測は保存した送り区分と送り条件を保持する`() {
@@ -502,6 +575,54 @@ class SQLiteDictionaryRepositoryTest {
         SQLiteDictionaryRepository(context, name).use { reopened ->
             val target = PredictionHistoryTarget("かな", "仮名", null, "仮名")
             assertTrue(checkNotNull(reopened.predictionUsage(target, reopened.dictionaryRevision())) > 0)
+        }
+    }
+
+    @Test fun `復元後に通常辞書で非表示の候補と専用辞書だけに残る履歴は予測の作業上限を消費しない`() {
+        val bytes = java.io.ByteArrayOutputStream()
+        SQLiteDictionaryRepository(context, databaseName()).use { repository ->
+            val source = repository.importSystem("ordinary", "通常", document("tea /紅茶/\ntest /共通/"))
+            repository.deleteCandidate(DeleteCandidateRequest(0, listOf(
+                StoredCandidateOriginRef(source.id, source.generation, CandidateOriginKind.STORED_SYSTEM, "test", "共通", null),
+            )), emptyMap())
+            repository.importSystem("exclusive", "専用", document("test /共通/"))
+            val draft = DictionarySettingsDraft(repository.listSources())
+            draft.stagePredictionOnly("exclusive", true)
+            repository.applySettingsEdits(draft.snapshot(), draft.baselineSystems)
+            repository.recordPredictionUsage(PredictionHistoryTarget("test", "共通", null, "共通")) { true }
+            repository.writeCompleteBackup(bytes, emptyList(), "suppressed-usage")
+        }
+        ValidatedDictionaryBackup.prepare(context, bytes.toByteArray().inputStream()).use { staged ->
+            SQLiteDictionaryRepository(context, databaseName()).use { target ->
+                target.restoreComplete(staged, target.dictionaryRevision())
+                val query = PredictionQuery("t", abbrev = true, workLimit = 5)
+                val result = target.predict(query, target.dictionaryRevision()) as PredictionSearchResult.Ready
+                assertEquals(listOf("紅茶"), result.items.map { it.committedText })
+            }
+        }
+    }
+
+    @Test fun `日付辞書と異なる候補の代替辞書は専用辞書由来の巨大な使用履歴を復活させない`() {
+        SQLiteDictionaryRepository(context, databaseName()).use { repository ->
+            repository.importSystem("exclusive", "専用", document("test /対象外/共通/"))
+            repository.importSystem("ordinary", "通常", document("tea /紅茶/"))
+            val draft = DictionarySettingsDraft(repository.listSources())
+            draft.stagePredictionOnly("exclusive", true)
+            repository.applySettingsEdits(draft.snapshot(), draft.baselineSystems)
+            val shared = PredictionHistoryTarget("test", "共通", null, "共通")
+            repository.recordPredictionUsage(shared) { true }
+            repository.recordPredictionUsage(PredictionHistoryTarget("test", "対象外", null, "履".repeat(1_100))) { true }
+            val revision = repository.dictionaryRevision()
+            val query = PredictionQuery("t", abbrev = true, totalResultCharsLimit = 1_000)
+            val dates = DateSkkDictionary.builtinSource()
+            val withoutDuplicate = repository.predict(query, revision, listOf(dates)) as PredictionSearchResult.Ready
+            assertEquals(listOf("紅茶"), withoutDuplicate.items.map { it.committedText })
+
+            val fallback = SkkDictionarySource("fallback", 0, document("test /共通/別/\ntoast /トースト/").entries)
+            val withDuplicate = repository.predict(query, revision, listOf(dates, fallback)) as PredictionSearchResult.Ready
+            assertEquals(listOf("共通", "紅茶", "別", "トースト"), withDuplicate.items.map { it.committedText })
+            assertEquals(shared, withDuplicate.items.first().historyTarget)
+            assertEquals(1L, withDuplicate.items.first().lastUsedSequence)
         }
     }
 

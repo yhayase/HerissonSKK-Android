@@ -1,0 +1,9 @@
+variant	layout	gap_ms	keys	reps	worker_cpu_ms_per_key	worker_selects	worker_attempts	worker_cancelled	worker_updates	worker_update_p95_ms	vocabulary_load_ms	pss_kib
+baseline	qwerty	80	133	3	15.9045	2826	348	0	213	61	154	63585
+baseline	qwerty	200	133	3	18.711	2826	348	0	213	65	151	58655
+baseline	ten	80	87	3	12.0146	624	225	0	129	49	160	60099
+baseline	ten	200	87	3	12.3516	624	225	0	128	46	161	59254
+current	qwerty	80	133	3	16.9246	2826	348	0	213	60	180	64929
+current	qwerty	200	133	3	20.3009	2826	348	0	212	64	174	63425
+current	ten	80	87	3	12.3566	624	225	0	127	46	170	60327
+current	ten	200	87	3	12.8586	624	225	0	129	50	173	57869

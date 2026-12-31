@@ -40,6 +40,8 @@ data class DictionaryCandidate(
     val entrySection: SkkDictionarySection? = null,
     val dateExpression: Boolean = false,
     val predictionOnly: Boolean = false,
+    /** 拡張予測専用辞書だけに由来する候補です。 */
+    val predictionOnlySource: Boolean = false,
 )
 
 /** 数値・日付展開後の表示候補を、永続化用の元辞書候補へ結びます。 */
@@ -111,6 +113,9 @@ fun interface BasicSkkDictionary {
 
     /** 非同期予測の途中で辞書の公開版が変わったかを参照同一性で判定します。 */
     val predictionPublication: Any? get() = null
+
+    /** 通常変換に使うシステム辞書の構成が変わったときに更新されます。 */
+    val conversionScopePublication: Any? get() = null
 
     /** 履歴索引を辞書の管理下で検索します。未対応の場合は呼出側で履歴を取得します。 */
     fun rankWithPredictionHistory(
@@ -254,6 +259,7 @@ data class BasicSkkResult(
     val predictionCommit: PredictionHistoryEntry? = null,
     /** 次の入力に伴って暗黙に確定した範囲の終端です。後続の文字は履歴に使えます。 */
     val implicitCandidatePrefixLength: Int = 0,
+    val predictionOnlySourceCommit: Boolean = false,
 )
 
 /**
@@ -390,6 +396,35 @@ class BasicSkkEngine(
     }
 
     fun dispatch(action: BasicSkkAction): BasicSkkResult = dictionaryTransaction { dispatchReady(action) }
+
+    /** 辞書更新のため候補を取り直す前に、現在の候補に対する文字キー操作を判定します。 */
+    fun isCandidateTextCommand(action: BasicSkkAction.Text): Boolean {
+        val first = action.text.firstOrNull() ?: return false
+        if (deletion != null) return first == 'y' || first == 'n'
+        if (phase != InputPhase.SELECTING) return false
+        return menuIndexFor(first) != null || action.interpretCommands &&
+            (first in " x>" || first == 'X' && deletionEnabled)
+    }
+
+    /** 辞書の用途が変わった場合は変換候補を閉じ、元の読みで予測を更新します。 */
+    fun refreshConversionScope(): BasicSkkResult = dictionaryTransaction {
+        registrations.forEach { it.conversionScopeChanged = true }
+        val outcome = when {
+            phase == InputPhase.SELECTING -> {
+                deletion = null
+                restoreSelectionReturnState()
+                Outcome(true)
+            }
+            completionCycle != null -> {
+                restoreReadingForCompletion(checkNotNull(completionCycle).original)
+                completionCycle = null
+                Outcome(true)
+            }
+            else -> Outcome(false)
+        }
+        refreshPrediction()
+        result(outcome)
+    }
 
     private fun dispatchReady(action: BasicSkkAction): BasicSkkResult {
         if (action !is BasicSkkAction.Edit || action.command != EditCommand.UP && action.command != EditCommand.DOWN) {
@@ -1356,8 +1391,22 @@ class BasicSkkEngine(
     private fun restoreRegistrationReturn(frame: RegistrationFrame): BasicSkkResult {
         check(registrations.lastOrNull() === frame)
         registrations.removeAt(registrations.lastIndex)
-        restoreEngine(frame.returnState)
+        restoreRegistrationComposition(frame)
         return result(Outcome(true))
+    }
+
+    private fun restoreRegistrationComposition(frame: RegistrationFrame) {
+        restoreEngine(frame.returnState)
+        if (!frame.conversionScopeChanged) return
+        if (phase == InputPhase.SELECTING) {
+            deletion = null
+            restoreSelectionReturnState()
+        }
+        completionCycle?.let { restoreReadingForCompletion(it.original) }
+        completionCycle = null
+        dynamicCompletion = null
+        clearPredictionDemand()
+        refreshPrediction()
     }
 
     private fun abandonRegistrationFrame(
@@ -1367,7 +1416,7 @@ class BasicSkkEngine(
         check(registrations.lastOrNull() === frame)
         registrations.removeAt(registrations.lastIndex)
         if (restoreAutomaticReturnOnCancel && frame.returnState.okuriBoundary != null) {
-            restoreEngine(frame.returnState)
+            restoreRegistrationComposition(frame)
             if (phase == InputPhase.SELECTING) restoreSelectionReturnState()
             // 送りあり登録の取消後は、送りを含めた全文を通常の読みとして編集します。
             okuriBoundary = null
@@ -1377,7 +1426,7 @@ class BasicSkkEngine(
         } else if (restoreAutomaticReturnOnCancel && frame.restoreReturnOnCancel ||
             frame.returnState.phase == InputPhase.SELECTING
         ) {
-            restoreEngine(frame.returnState)
+            restoreRegistrationComposition(frame)
         } else {
             mode = frame.returnState.readingStartMode
             clearComposition()
@@ -2062,10 +2111,10 @@ class BasicSkkEngine(
             abbrev = phase == InputPhase.ABBREV,
             commonReading = touchReading || current.replacesDirectInput,
         )
-        val learnedCandidate = if (item.candidate.predictionOnly) {
-            extensionLearningCandidate(query, item.committedText)
-        } else {
-            item.candidate.copy(
+        val learnedCandidate = when {
+            item.candidate.predictionOnlySource -> null
+            item.candidate.predictionOnly -> extensionLearningCandidate(query, item.committedText)
+            else -> item.candidate.copy(
                 text = item.historyTarget.templateText,
                 okuriCondition = item.historyTarget.okuriCondition,
                 dateExpression = item.candidate.dateExpression || item.historyTarget.dateExpression,
@@ -2090,7 +2139,8 @@ class BasicSkkEngine(
             if (current.replacesDirectInput) romanizer.reset()
         }
         return Outcome(true, item.committedText, effects = effects,
-            predictionCommit = predictionCommit(query, item.candidate, item.committedText, item.historyTarget))
+            predictionCommit = predictionCommit(query, item.candidate, item.committedText, item.historyTarget),
+            predictionOnlySourceCommit = item.candidate.predictionOnlySource)
     }
 
     private fun extensionLearningCandidate(query: DictionaryQuery, surface: String): DictionaryCandidate? {
@@ -2417,7 +2467,8 @@ class BasicSkkEngine(
         val output = committed + conversionSuffix
         val selectedQuery = candidate.learningTarget?.query ?: checkNotNull(selectionQuery)
         val learnedCandidate = candidate.learningTarget?.let {
-            DictionaryCandidate(it.templateText, it.annotation, it.okuriCondition, annotationIsPersonal = it.annotationIsPersonal, entrySection = it.entrySection, dateExpression = it.dateExpression)
+            DictionaryCandidate(it.templateText, it.annotation, it.okuriCondition, selection = candidate.selection,
+                annotationIsPersonal = it.annotationIsPersonal, entrySection = it.entrySection, dateExpression = it.dateExpression)
         } ?: candidate
         val effects = if (!candidate.predictionOnly && learningEnabled &&
             registrationPolicy.savingAllowed && registrations.isEmpty()) {
@@ -2447,7 +2498,8 @@ class BasicSkkEngine(
         query: DictionaryQuery, candidate: DictionaryCandidate, surface: String,
         target: PredictionHistoryTarget? = null,
     ): PredictionHistoryEntry? {
-        if (registrations.isNotEmpty() || query.abbrev || candidate.dateExpression || candidate.learningTarget != null ||
+        if (registrations.isNotEmpty() || query.abbrev || candidate.predictionOnlySource ||
+            candidate.dateExpression || candidate.learningTarget != null ||
             target?.dateExpression == true || '#' in query.readingKey || target?.templateText?.contains('#') == true
         ) return null
         val reading = query.readingKey
@@ -2692,6 +2744,7 @@ class BasicSkkEngine(
         effects = outcome.effects,
         predictionCommit = outcome.predictionCommit,
         implicitCandidatePrefixLength = outcome.implicitCandidatePrefixLength,
+        predictionOnlySourceCommit = outcome.predictionOnlySourceCommit,
     )
 
     private fun editorReadingView(snapshot: ReadingSnapshot): EditorReadingView {
@@ -2895,6 +2948,7 @@ class BasicSkkEngine(
         var revision: Long = 0,
         var savingToken: RegistrationSaveToken? = null,
         var savingCommittedText: String? = null,
+        var conversionScopeChanged: Boolean = false,
     ) {
         fun frozenCopy() = copy(body = EditableBuffer(body.text, body.cursor))
     }
@@ -2931,6 +2985,7 @@ class BasicSkkEngine(
         val effects: List<BasicSkkEffect> = emptyList(),
         val predictionCommit: PredictionHistoryEntry? = null,
         val implicitCandidatePrefixLength: Int = 0,
+        val predictionOnlySourceCommit: Boolean = false,
     ) {
         fun then(next: Outcome) = Outcome(
             handled || next.handled,
@@ -2940,6 +2995,7 @@ class BasicSkkEngine(
             next.predictionCommit ?: predictionCommit,
             if (next.implicitCandidatePrefixLength != 0) commit.length + next.implicitCandidatePrefixLength
             else implicitCandidatePrefixLength,
+            predictionOnlySourceCommit || next.predictionOnlySourceCommit,
         )
     }
 

@@ -114,7 +114,9 @@ class CompleteDictionaryBackupCodec(
                 )
             }
             "source" -> {
-                if (version == 1) {
+                if ((version ?: 0) >= 8) {
+                    fields.requireExactly(recordNumber, "type", "id", "name", "kind", "generation", "enabled", "order", "originUrl", "predictionOnly")
+                } else if (version == 1) {
                     fields.requireExactly(recordNumber, "type", "id", "name", "kind", "generation", "enabled", "order")
                 } else {
                     fields.requireExactly(recordNumber, "type", "id", "name", "kind", "generation", "enabled", "order", "originUrl")
@@ -132,6 +134,7 @@ class CompleteDictionaryBackupCodec(
                     fields.boolean("enabled", recordNumber),
                     fields.int("order", recordNumber),
                     if (version == 1) null else fields.nullableString("originUrl", recordNumber),
+                    if ((version ?: 0) >= 8) fields.boolean("predictionOnly", recordNumber) else false,
                 )
             }
             "candidate" -> {
@@ -236,6 +239,7 @@ class CompleteDictionaryBackupCodec(
                 field("type", "source"); field("id", record.id); field("name", record.name); field("kind", record.kind.serializedName)
                 number("generation", record.generation); bool("enabled", record.enabled); number("order", record.order)
                 if (version != 1) nullableField("originUrl", record.originUrl)
+                if ((version ?: 0) >= 8) bool("predictionOnly", record.predictionOnly)
             }
             is BackupRecord.Candidate -> {
                 field("type", "candidate"); field("sourceId", record.sourceId); field("entryKey", record.entryKey); number("ordinal", record.ordinal)
@@ -369,6 +373,7 @@ private class RecordValidator(private val limits: CompleteDictionaryBackupLimits
             if (formatVersion == 1 || it.length > limits.maxStringChars || !isValidStoredOrigin(it)) invalid()
         }
         if (record.generation < 0) invalid()
+        if (record.predictionOnly && ((formatVersion ?: 0) < 8 || record.kind != BackupSourceKind.SYSTEM)) invalid()
         if (sources.size >= limits.maxSourceCount) limit()
         if (sources.containsKey(record.id)) fail(recordNumber, CompleteDictionaryBackupError.DUPLICATE_IDENTITY)
         if (sources.isEmpty()) {

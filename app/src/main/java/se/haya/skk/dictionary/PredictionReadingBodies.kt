@@ -6,6 +6,9 @@ import se.haya.skk.core.PredictionCancellation
 internal const val PREDICTION_READING_BATCH_SIZE = 16
 private const val MAX_PREFETCH_ROWS = 256
 
+internal fun predictionSourceScope(includePredictionOnlySources: Boolean): String =
+    if (includePredictionOnlySources) "s.enabled=1" else "s.enabled=1 AND s.prediction_only=0"
+
 internal enum class PredictionBodyKind(
     val from: String,
     val where: String,
@@ -16,12 +19,13 @@ internal enum class PredictionBodyKind(
 ) {
     CANDIDATE(
         "dictionary_candidates c INDEXED BY candidates_key_lookup JOIN dictionary_sources s ON c.source_id=s.source_id",
-        "s.enabled=1 AND c.date_expression=0",
+        "c.date_expression=0",
         listOf("c.source_id", "c.candidate_text", "c.annotation", "c.okuri_condition", "c.entry_section", "c.annotation_is_personal"),
         4, "c.entry_key,c.source_id,c.ordinal", "s.source_kind,s.source_order,c.ordinal",
     ),
     SUPPRESSION(
-        "candidate_suppressions c INDEXED BY suppressions_key_lookup", "c.date_expression=0",
+        "candidate_suppressions c INDEXED BY suppressions_key_lookup LEFT JOIN dictionary_sources s ON c.source_id=s.source_id",
+        "c.date_expression=0",
         listOf("c.source_id", "c.candidate_text", "c.okuri_condition"), 3, "c.entry_key,c.source_id",
     ),
     USAGE(
@@ -38,6 +42,9 @@ internal class PredictionReadingBodies(
     private val database: SQLiteDatabase,
     private val charLimit: Int,
     private val sourceOrder: Map<String, Int>,
+    private val sourceScope: String,
+    private val usageScope: String,
+    private val usageArgs: List<String>,
 ) {
     private val buffered = mutableMapOf<PredictionBodyKind, Map<String, List<PredictionBodyRow>>>()
 
@@ -89,9 +96,14 @@ internal class PredictionReadingBodies(
         }.joinToString(",")
         val placeholders = keys.joinToString(",") { "?" }
         val order = if (keys.size == 1) kind.singleOrder else kind.batchOrder
+        val scope = when (kind) {
+            PredictionBodyKind.CANDIDATE -> " AND $sourceScope"
+            PredictionBodyKind.SUPPRESSION -> " AND (s.source_id IS NULL OR ($sourceScope))"
+            PredictionBodyKind.USAGE -> usageScope
+        }
         predictionRead(database,
-            "SELECT c.entry_key,$oversized,$columns FROM ${kind.from} WHERE ${kind.where} AND c.entry_key IN ($placeholders) ORDER BY $order LIMIT $limit",
-            keys.toTypedArray(),
+            "SELECT c.entry_key,$oversized,$columns FROM ${kind.from} WHERE ${kind.where}$scope AND c.entry_key IN ($placeholders) ORDER BY $order LIMIT $limit",
+            (if (kind == PredictionBodyKind.USAGE && usageArgs.isNotEmpty()) usageArgs + keys else keys).toTypedArray(),
         ) { cursor ->
             while (cursor.moveToNext()) {
                 PredictionCancellation.check()

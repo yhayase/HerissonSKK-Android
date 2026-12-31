@@ -36,6 +36,109 @@ class BoundedSQLiteDictionaryTest {
     }
     @After fun clean() { names.forEach(context::deleteDatabase) }
 
+    @Test fun `専用辞書を同じ読みの通常検索上限から除外し空判定も検索範囲ごとにキャッシュする`() {
+        val repository = repository()
+        repository.importSystem("special", "専用", document(
+            "あい /候;${"注".repeat(300)}/\nえい /英/\nおい /追/\nかい /回;専用の注釈/界/",
+        ))
+        repository.importSystem("normal", "通常", document("あい /愛/\nあお /青/\nかい /回;通常の注釈/"))
+        val draft = DictionarySettingsDraft(repository.listSources())
+        draft.stagePredictionOnly("special", true)
+        repository.applySettingsEdits(draft.snapshot(), draft.baselineSystems)
+        repository.recordPredictionUsage(PredictionHistoryTarget("かい", "界", null, "履".repeat(300))) { true }
+        DictionaryManager(repository, direct, direct).use { manager ->
+            manager.loadAsync()
+            assertEquals(listOf("愛"), manager.readBlocking { manager.lookup(DictionaryQuery("あい")) }.map { it.text })
+            assertEquals(listOf("あい", "あお"), manager.readBlocking { manager.complete(CompletionQuery("あ")) })
+            val normal = PredictionQuery("あ", totalResultCharsLimit = 200)
+            assertEquals(setOf("愛", "青"), (manager.readBlocking { manager.predict(normal) } as PredictionSearchResult.Ready)
+                .items.map { it.committedText }.toSet())
+            assertEquals(PredictionSearchResult.Indeterminate(PredictionSearchFailure.RESULT_LIMIT),
+                manager.readBlocking { manager.predict(normal.copy(includePredictionOnlySources = true)) })
+            val duplicate = PredictionQuery("か", totalResultCharsLimit = 300, includePredictionOnlySources = true)
+            val expanded = manager.readBlocking { manager.predict(duplicate) } as PredictionSearchResult.Ready
+            assertEquals("通常の注釈", expanded.items.single { it.committedText == "回" }.candidate.annotation)
+            assertTrue(expanded.items.single { it.committedText == "界" }.candidate.predictionOnlySource)
+            assertEquals(listOf("回"), (manager.readBlocking { manager.predict(duplicate.copy(includePredictionOnlySources = false)) }
+                as PredictionSearchResult.Ready).items.map { it.committedText })
+
+            val first = PredictionQuery("え")
+            val second = PredictionQuery("お")
+            val extendedFirst = first.copy(includePredictionOnlySources = true)
+            val extendedSecond = second.copy(includePredictionOnlySources = true)
+            assertEquals(setOf(first), manager.readBlocking { manager.confirmedEmptyPredictions(listOf(first, extendedFirst)) })
+            assertEquals(PredictionSearchResult.ConfirmedEmpty, manager.predict(first))
+            assertTrue(manager.readBlocking { manager.predict(extendedFirst) } is PredictionSearchResult.Ready)
+            assertEquals(setOf(second), manager.readBlocking { manager.confirmedEmptyPredictions(listOf(extendedSecond, second)) })
+            assertTrue(manager.readBlocking { manager.predict(extendedSecond) } is PredictionSearchResult.Ready)
+            assertEquals(PredictionSearchResult.ConfirmedEmpty, manager.predict(second))
+        }
+    }
+
+    @Test fun `用途変更の前に選んだ出典から学習も削除も保存できない`() {
+        val repository = repository()
+        val source = repository.importSystem("system", "通常", document("かな /仮名/"))
+        DictionaryManager(repository, direct, direct).use { manager ->
+            manager.loadAsync()
+            val selection = checkNotNull(manager.readBlocking { manager.lookup(DictionaryQuery("かな")) }.single().selection)
+            val publication = manager.conversionScopePublication
+            val draft = manager.createSettingsDraft(repository.listSources())
+            draft.stagePredictionOnly("system", true)
+            manager.applySettingsDraft(draft.id) { assertEquals(DictionaryManagerWriteResult.Applied(Unit), it) }
+            assertNotSame(publication, manager.conversionScopePublication)
+            assertEquals(source.generation, repository.listSources().single { it.id == "system" }.generation)
+            val outcomes = mutableListOf<PersonalWriteResult>()
+            val input = manager.captureInputWriteContext()
+            manager.savePersonalCandidate("かな", SkkDictionaryCandidate("仮名"), true, input,
+                PredictionHistoryTarget("かな", "仮名", null, "仮名"), selection = selection) { outcomes += it }
+            manager.deleteSelection(selection, true, input) { outcomes += it }
+            assertEquals(List(2) { PersonalWriteResult.Failed(PersonalWriteFailure.CONFLICT) }, outcomes)
+            assertTrue(repository.listCandidateSuppressions().suppressions.isEmpty())
+            assertEquals(null, repository.predictionUsage(PredictionHistoryTarget("かな", "仮名", null, "仮名"),
+                repository.dictionaryRevision()))
+            assertTrue(manager.readBlocking { manager.lookup(DictionaryQuery("かな")) }.isEmpty())
+        }
+    }
+
+    @Test fun `検索対象外の更新と順序変更は変換を再取得せず拡張予測を更新する`() {
+        val repository = repository()
+        val special = repository.importSystem("special", "拡張予測専用", document("かな /旧/"))
+        repository.importSystem("first", "通常一", document("かな /甲/"))
+        repository.importSystem("second", "通常二", document("かな /乙/"))
+        repository.importSystem("disabled", "無効", document("かな /無効/"))
+        repository.setSourceEnabled("disabled", false)
+        val initial = DictionarySettingsDraft(repository.listSources())
+        initial.stagePredictionOnly("special", true)
+        repository.applySettingsEdits(initial.snapshot(), initial.baselineSystems)
+
+        DictionaryManager(repository, direct, direct).use { manager ->
+            manager.loadAsync()
+            val conversion = manager.conversionScopePublication
+            val prediction = manager.predictionPublication
+            manager.importSystem("special", special.name, document("かな /新/"), special.generation) {
+                assertTrue(it is DictionaryManagerWriteResult.Applied)
+            }
+            assertSame(conversion, manager.conversionScopePublication)
+            assertNotSame(prediction, manager.predictionPublication)
+            val query = PredictionQuery("か", includePredictionOnlySources = true)
+            val expanded = manager.readBlocking { manager.predict(query) } as PredictionSearchResult.Ready
+            assertEquals(setOf("新", "甲", "乙"), expanded.items.map { it.committedText }.toSet())
+
+            val reorder = manager.createSettingsDraft(repository.listSources())
+            reorder.stageOrder(listOf("disabled", "first", "second", "special"))
+            manager.applySettingsDraft(reorder.id) { assertEquals(DictionaryManagerWriteResult.Applied(Unit), it) }
+            assertSame(conversion, manager.conversionScopePublication)
+            val lookup = DictionaryQuery("かな")
+            assertEquals(listOf("甲", "乙"), manager.readBlocking { manager.lookup(lookup) }.map { it.text })
+
+            val ordinary = manager.createSettingsDraft(repository.listSources())
+            ordinary.stageOrder(listOf("disabled", "second", "first", "special"))
+            manager.applySettingsDraft(ordinary.id) { assertEquals(DictionaryManagerWriteResult.Applied(Unit), it) }
+            assertNotSame(conversion, manager.conversionScopePublication)
+            assertEquals(listOf("乙", "甲"), manager.readBlocking { manager.lookup(lookup) }.map { it.text })
+        }
+    }
+
     @Test fun `起動はメタデータだけを読み検索ミスを遅延し空検索も上限内へ追い出す`() {
         val repository = repository()
         repository.importSystem("large", "辞書", document((0..999).joinToString("\n") { "見出し${(0x4000 + it).toChar()} /候補/" }))

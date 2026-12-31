@@ -259,7 +259,11 @@ internal class AsyncPredictionDictionary(
             return if (show) ranked.asSearchResult() else PredictionSearchResult.ConfirmedEmpty
         }
         val prefixes = screen.prefixes
-        val skkQuery = query.copy(screen = null)
+        val skkQuery = query.copy(
+            screen = null,
+            includePredictionOnlySources = !query.abbrev && screen.options.vocabulary &&
+                (!screen.direct || screen.options.direct),
+        )
         val searches = if (screen.direct) prefixes.associateWith { prefix ->
             skkQuery.copy(prefix = prefix, alternativePrefixes = emptyList(),
                 workLimit = query.workLimit / prefixes.size,

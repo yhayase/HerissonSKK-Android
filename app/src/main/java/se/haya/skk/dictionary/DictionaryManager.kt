@@ -185,7 +185,11 @@ class DictionaryManager(
         val sqlite: SQLiteSkkDictionary? = null,
         val revision: Long = 0L,
         val publication: Any = Any(),
+        val conversionSources: List<ConversionSource> = emptyList(),
+        val conversionScopePublication: Any = Any(),
     )
+
+    private data class ConversionSource(val id: String, val generation: Long)
 
     private data class PendingPromotion(
         val key: String,
@@ -378,6 +382,7 @@ class DictionaryManager(
 
     private val historyCache = PredictionHistoryCache()
     override val predictionPublication: Any get() = published.publication
+    override val conversionScopePublication: Any get() = published.conversionScopePublication
 
     override fun rankWithPredictionHistory(
         ranker: ScreenPredictionRanker,
@@ -425,11 +430,15 @@ class DictionaryManager(
             return
         }
         val acceptedRevision = published.revision
+        val acceptedScope = conversionScopePublication
         serialExecutor.execute {
             val saved = runCatching {
                 if (resetAfter(acceptedRevision, reading, surface)) throw PersonalDataPolicyRejectedException()
                 repository.recordPredictionHistoryDelta(reading, surface, previousWord, katakana, suffix, opening) {
                     requireInputWrite(inputContext)
+                    if (!katakana && acceptedScope !== conversionScopePublication) {
+                        throw StaleDictionaryInputContextException()
+                    }
                     personalDataPolicy.accepts(permit) && predictionStatsPolicy.accepts(statsPermit)
                 }
             }
@@ -475,6 +484,7 @@ class DictionaryManager(
         historyTarget: PredictionHistoryTarget? = null,
         section: SkkDictionarySection? = null,
         explicitlyRegistered: Boolean = false,
+        selection: CandidateSelection? = null,
         callback: (PersonalWriteResult) -> Unit,
     ) {
         check(!closed) { "辞書管理器は閉じています" }
@@ -491,6 +501,7 @@ class DictionaryManager(
         val acceptedPromotion = promotionEpoch
         val acceptedUsage = usageEpoch
         val acceptedRevision = published.revision
+        val acceptedScope = conversionScopePublication
         pendingPromotions[promotionId] = PendingPromotion(key, candidate, inputContext, permit, explicitlyRegistered)
         if (pendingPromotions.size > 128) pendingPromotions.remove(pendingPromotions.keys.first())
         serialExecutor.execute {
@@ -498,6 +509,10 @@ class DictionaryManager(
                 requireInputWrite(inputContext)
                 val mayWrite = {
                     requireInputWrite(inputContext)
+                    if (!explicitlyRegistered && selection?.origins?.none { it.personal } == true &&
+                        acceptedScope !== conversionScopePublication) {
+                        throw StaleDictionaryInputContextException()
+                    }
                     personalDataPolicy.accepts(permit)
                 }
                 val usage = historyTarget?.takeIf {
@@ -505,7 +520,8 @@ class DictionaryManager(
                 }
                 if (explicitlyRegistered || acceptedPromotion === promotionEpoch &&
                     !resetAfter(acceptedRevision, key, candidate.text, candidate.okuriCondition, candidate.dateExpression)) {
-                    repository.promotePersonalCandidateWithSchedule(key, candidate, usage, section, explicitlyRegistered, mayWrite).second
+                    repository.promotePersonalCandidateWithSchedule(key, candidate, usage, section, explicitlyRegistered,
+                        mayWrite, selection, published.immutableApprovals).second
                 } else if (usage != null) {
                     repository.recordPredictionUsage(usage, mayWrite)
                 } else {
@@ -517,6 +533,7 @@ class DictionaryManager(
                 val reason = when (error) {
                     is SQLiteFullException -> PersonalWriteFailure.CAPACITY
                     is StaleDictionaryGenerationException,
+                    is CandidateOriginMismatchException,
                     is StaleDictionaryInputContextException -> PersonalWriteFailure.CONFLICT
                     is PersonalDataPolicyRejectedException -> PersonalWriteFailure.POLICY_REJECTED
                     else -> PersonalWriteFailure.GENERAL
@@ -561,11 +578,13 @@ class DictionaryManager(
             return
         }
         val approvals = published.immutableApprovals
+        val acceptedScope = conversionScopePublication
         serialExecutor.execute {
             val saved = runCatching {
                 requireInputWrite(inputContext)
                 repository.deleteCandidate(request, approvals) {
                     requireInputWrite(inputContext)
+                    if (acceptedScope !== conversionScopePublication) throw StaleDictionaryInputContextException()
                     personalDataPolicy.accepts(permit)
                 }
             }
@@ -1011,22 +1030,39 @@ class DictionaryManager(
         val metadata = loadMetadata()
         val ids = metadata.sources.map { it.id }.toSet()
         val fallbacks = if (metadata.allowFallback) fallbackSystems.filterNot { it.id in ids } else emptyList()
+        val approvals = fallbacks.filter { it.enabled && !it.predictionOnly }.associate { it.id to it.generation }
         val sqlite = SQLiteSkkDictionary(repository, metadata, fallbacks)
         val numeric = NumericSkkDictionary(sqlite, predictionsIncludeUsage = true)
+        val conversionSources = buildList {
+            for (source in metadata.sources) {
+                if (source.kind == DictionarySourceKind.SYSTEM && source.enabled && !source.predictionOnly) {
+                    add(ConversionSource(source.id, source.generation))
+                }
+            }
+            approvals.forEach { (id, generation) -> add(ConversionSource(id, generation)) }
+        }
         return Published(DateSkkDictionary(numeric, dateClock, dateZoneProvider), DictionaryManagerStatus.Ready(),
-            fallbacks.associate { it.id to it.generation }, published.inputEpoch, sqlite = sqlite, revision = metadata.revision)
+            approvals, published.inputEpoch, sqlite = sqlite, revision = metadata.revision,
+            conversionSources = conversionSources)
     }
 
     private fun buildFixturePublished(snapshot: DictionaryLookupSnapshot): Published {
         val fallbacks = if (snapshot.allowFallback) {
             fallbackSystems.filterNot { it.id in snapshot.storedSourceIds }
         } else emptyList()
+        val approvals = fallbacks.filter { it.enabled && !it.predictionOnly }.associate { it.id to it.generation }
         return Published(
             DateSkkDictionary(NumericSkkDictionary(snapshot.asComposite(fallbacks)), dateClock, dateZoneProvider),
             DictionaryManagerStatus.Ready(),
-            fallbacks.associate { it.id to it.generation },
+            approvals,
             published.inputEpoch,
             revision = snapshot.dictionaryRevision,
+            conversionSources = buildList {
+                for (source in snapshot.systems) {
+                    if (source.enabled && !source.predictionOnly) add(ConversionSource(source.id, source.generation))
+                }
+                approvals.forEach { (id, generation) -> add(ConversionSource(id, generation)) }
+            },
         )
     }
 
@@ -1081,7 +1117,10 @@ class DictionaryManager(
     private fun replacePublication(next: Published, delta: HistoryDelta? = null, unchangedHistory: Boolean = false) {
         val token = Any()
         historyCache.publish(token, published.revision, next.revision, delta, unchangedHistory)
-        published = next.copy(publication = token)
+        val conversionScope = if (published.conversionSources == next.conversionSources) {
+            published.conversionScopePublication
+        } else Any()
+        published = next.copy(publication = token, conversionScopePublication = conversionScope)
     }
 
     private fun <T> deliver(callback: (T) -> Unit, value: T) {

@@ -3,12 +3,62 @@ package se.haya.skk.core.dictionary
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import se.haya.skk.core.CompletionQuery
+import se.haya.skk.core.DictionaryQuery
 import se.haya.skk.core.PredictionQuery
 import se.haya.skk.core.PredictionSearchResult
 
 class PredictionDictionaryTest {
-    private fun source(id: String, text: String) =
-        SkkDictionarySource(id, 1, SkkDictionaryCodec.parseText(text).entries)
+    private fun source(id: String, text: String, exclusive: Boolean = false) =
+        SkkDictionarySource(id, 1, SkkDictionaryCodec.parseText(text).entries, predictionOnly = exclusive)
+
+    @Test fun `専用辞書は通常の検索範囲に含めず重複時は通常の注釈を選ぶ`() {
+        val dictionary = CompositeSkkDictionary(
+            personal = source("personal", "べつ /別/"),
+            systems = listOf(source("exclusive", "かな /仮名;専用/専用語/\nかなみ /補完専用/", exclusive = true),
+                source("normal", "かな /仮名;通常/")),
+            usageLookup = { 10L },
+        )
+        assertEquals(listOf("仮名"), dictionary.lookup(DictionaryQuery("かな")).map { it.text })
+        assertEquals(emptyList<String>(), dictionary.complete(CompletionQuery("かな")))
+        val traditional = dictionary.predict(PredictionQuery("かな")) as PredictionSearchResult.Ready
+        assertEquals(listOf("仮名"), traditional.items.map { it.committedText })
+        val extended = dictionary.predict(PredictionQuery("かな", includePredictionOnlySources = true)) as PredictionSearchResult.Ready
+        val mixed = extended.items.single { it.committedText == "仮名" }
+        val exclusive = extended.items.single { it.committedText == "専用語" }
+        assertEquals("通常", mixed.candidate.annotation)
+        assertEquals(listOf(false, true), mixed.candidate.selection!!.origins.map { it.predictionOnly })
+        assertTrue(!mixed.candidate.predictionOnlySource)
+        assertTrue(exclusive.candidate.predictionOnlySource)
+        assertEquals(null, exclusive.lastUsedSequence)
+    }
+
+    @Test fun `通常辞書で送りが未指定でも専用辞書の送りなし候補を残す`() {
+        val normal = source("normal", ";; okuri-ari entries.\nおくr /送;通常/")
+        val exclusive = source("exclusive", ";; okuri-nasi entries.\nおくr /送;専用/", exclusive = true)
+        for (systems in listOf(listOf(normal, exclusive), listOf(exclusive, normal))) {
+            val dictionary = CompositeSkkDictionary(source("personal", "べつ /別/"), systems, usageLookup = { 10L })
+            assertEquals(PredictionSearchResult.ConfirmedEmpty, dictionary.predict(PredictionQuery("おく")))
+            val result = dictionary.predict(PredictionQuery("おく", includePredictionOnlySources = true))
+                as PredictionSearchResult.Ready
+            val item = result.items.single()
+            assertEquals("送", item.committedText)
+            assertEquals("専用", item.candidate.annotation)
+            assertTrue(item.candidate.predictionOnlySource)
+            assertEquals("exclusive", item.candidate.selection!!.origins.single().dictionaryId)
+            assertEquals(null, item.lastUsedSequence)
+        }
+    }
+
+    @Test fun `同じ送り条件でも辞書の区分で確定文字列が異なれば由来を分ける`() {
+        val dictionary = CompositeSkkDictionary(systems = listOf(
+            source("normal", ";; okuri-ari entries.\nおくr /[る/送/]/"),
+            source("exclusive", ";; okuri-nasi entries.\nおくr /[る/送/]/", exclusive = true),
+        ))
+        val items = dictionary.predictionCandidatesForReading("おくr", includePredictionOnlySources = true)
+        assertEquals(listOf("送る", "送"), items.map { it.committedText })
+        assertEquals(listOf(false, true), items.map { it.candidate.predictionOnlySource })
+    }
 
     @Test fun `完全一致を含め読み順と辞書順で未使用候補を返し確定文字列を重複させない`() {
         val personal = source("personal", "かな /仮名/共通/")
