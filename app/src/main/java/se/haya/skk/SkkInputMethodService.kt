@@ -1536,7 +1536,10 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         touchKeyboardView?.updateMode(current?.engine?.state?.mode,
             current != null && current.active && !current.failed && !current.protectedInput &&
                 current.view.registration?.saving != true && current.view.deletion == null)
-        touchKeyboardView?.updateReadingConversion(touchReadingConversionAvailable(current))
+        touchKeyboardView?.updateReadingConversion(
+            touchReadingConversionAvailable(current),
+            touchReadingConversionTarget(current),
+        )
         touchKeyboardView?.updateShiftPending(current?.engine?.state?.touchShiftPending == true)
         touchKeyboardView?.updateSpaceAction(current != null && !current.protectedInput && (
             current.view.prediction?.phase == se.haya.skk.core.PredictionPhase.READING || current.view.candidate != null ||

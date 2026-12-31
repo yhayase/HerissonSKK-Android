@@ -388,6 +388,7 @@ internal class TouchKeyboardView(
     private var primaryLabel = "⏎"
     private var spaceConverts = false
     private var readingConversionEnabled = false
+    private var readingConversionTarget: InputMode? = null
     private var touchShiftPending = false
     private var primaryEnabled = true
     private var bottomInset = 0
@@ -461,6 +462,8 @@ internal class TouchKeyboardView(
     fun resetForEditorSession() {
         cancelTouches()
         controller.reset()
+        readingConversionEnabled = false
+        readingConversionTarget = null
         rebuildKeys()
     }
 
@@ -481,9 +484,10 @@ internal class TouchKeyboardView(
         tenKeyView?.updateShiftPending(pending)
     }
 
-    fun updateReadingConversion(enabled: Boolean) {
+    fun updateReadingConversion(enabled: Boolean, target: InputMode? = null) {
         readingConversionEnabled = enabled
-        tenKeyView?.updateReadingConversion(enabled)
+        readingConversionTarget = target
+        tenKeyView?.updateReadingConversion(enabled, target)
     }
 
     fun updateSpaceAction(convert: Boolean) {
@@ -555,7 +559,7 @@ internal class TouchKeyboardView(
                 it.updateSpaceAction(spaceConverts)
                 it.setSkkEnabled(modeEnabled)
                 it.updateMode(inputMode)
-                it.updateReadingConversion(readingConversionEnabled)
+                it.updateReadingConversion(readingConversionEnabled, readingConversionTarget)
                 it.updateShiftPending(touchShiftPending)
             }
             tenKeyAlignmentControl = Button(context).apply {

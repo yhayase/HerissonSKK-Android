@@ -1244,16 +1244,20 @@ class TouchKeyboardViewTest {
         assertFalse(globe.showAlternativeHint)
         assertFalse(key(view, "⌫") is AlternativeFunctionButton)
     }
-    @Test fun `読み確定の可否は十キーへの切替と再構築を越えて保持する`() {
+    @Test fun `読みの確定先は配列変更と再構築で保持し入力欄変更で初期化する`() {
         val commands = mutableListOf<TouchKeyboardCommand>()
         val view = view(commands)
-        view.updateReadingConversion(true)
+        view.updateReadingConversion(true, InputMode.HIRAGANA)
         view.configure(TouchKeyboardSettings(layout = ScreenKeyboardLayout.TEN_KEY))
-        val kind = key(view, "あ ア")
+        assertEquals("読みの変換確定", key(view, "かな").contentDescription)
+        view.configurationChanged()
+        val kind = key(view, "かな")
         event(kind, MotionEvent.ACTION_DOWN)
         event(kind, MotionEvent.ACTION_MOVE, x = 30f, y = -40f)
         event(kind, MotionEvent.ACTION_UP, x = 30f, y = -40f)
-        assertEquals(listOf(TouchKeyboardCommand.Skk(BasicSkkAction.ConvertTouchReading())), commands)
+        assertEquals(listOf(TouchKeyboardCommand.Skk(BasicSkkAction.ConvertTouchReading(halfwidth = true))), commands)
+        view.resetForEditorSession()
+        assertEquals("文字種切替", key(view, "あ ア").contentDescription)
     }
 
     @Test @Config(qualifiers = "land-hdpi") fun `固定距離の小さな揺れはキー寸法を変えてもタップになる`() {

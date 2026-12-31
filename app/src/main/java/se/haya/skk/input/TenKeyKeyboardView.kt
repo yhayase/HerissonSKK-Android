@@ -12,6 +12,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.os.Vibrator
 import android.os.Bundle
+import android.util.TypedValue
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.view.ViewCompat
 import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
@@ -75,9 +76,18 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
         if (mode != inputMode) action(BasicSkkAction.SetInputMode(mode))
     }
     private var readingConversionEnabled = false
-    fun updateReadingConversion(enabled: Boolean) {
+    private var readingConversionTarget: InputMode? = null
+    private val kanaConversion get() = readingConversionTarget
+        ?.takeIf { skkEnabled && controller.face == TenKeyController.Face.KANA }
+    private var kindButton: KindKeyButton? = null
+    private var cancelKindGesture: (() -> Unit)? = null
+    fun updateReadingConversion(enabled: Boolean, target: InputMode? = null) {
+        if (readingConversionEnabled == enabled && readingConversionTarget == target) return
         if (readingConversionEnabled != enabled) cancelTouches()
+        else cancelKindGesture?.invoke()
         readingConversionEnabled = enabled
+        readingConversionTarget = target
+        kindButton?.let(::updateKindKey)
     }
     private var readingButton: Button? = null
     private var shiftPending = false
@@ -86,10 +96,12 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
         updateReadingIndicator()
     }
     fun setSkkEnabled(enabled: Boolean) {
-        if (skkEnabled != enabled) cancelTouches()
+        if (skkEnabled == enabled) return
+        cancelTouches()
         skkEnabled = enabled
         readingButton?.isEnabled = enabled
         updateReadingIndicator()
+        kindButton?.let(::updateKindKey)
     }
     private var primary: PrimaryActionButton? = null
     private var primaryLabel = "⏎"
@@ -291,12 +303,35 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
     private fun cancelPendingShiftAfterAutoToggle() {
         if (shiftPending) action(BasicSkkAction.CancelTouchShift)
     }
-    private fun kindKey(): Button {
-        val kana = controller.face == TenKeyController.Face.KANA
-        val selected = if (kana) controller.katakana else if (controller.face == TenKeyController.Face.ALPHA) controller.wideAlpha else controller.wideNumber
-        return gestureKey("", null, true).apply {
-            setModeChoices(if (kana) listOf("あ", "ア") else listOf("半", "全"), if (selected) 1 else 0,
-                "文字種切替", if (kana) { if (selected) "カタカナ" else "ひらがな" } else { if (selected) "全角" else "半角" })
+    private val kindChoices get() = if (controller.face == TenKeyController.Face.KANA) listOf("あ", "ア") else listOf("半", "全")
+    private val kindSelected get() = when (controller.face) {
+        TenKeyController.Face.KANA -> controller.katakana
+        TenKeyController.Face.ALPHA -> controller.wideAlpha
+        TenKeyController.Face.NUMBER -> controller.wideNumber
+    }
+    private val conversionLabel get() = when (kanaConversion) {
+        InputMode.KATAKANA -> "カナ"
+        InputMode.HIRAGANA -> "かな"
+        else -> null
+    }
+    private fun kindKey(): Button = (gestureKey("", null, true) as KindKeyButton).also {
+        kindButton = it
+        updateKindKey(it)
+    }
+    private fun updateKindKey(button: KindKeyButton) {
+        val label = conversionLabel
+        button.showConversion = label != null
+        if (label != null) {
+            val target = if (kanaConversion == InputMode.KATAKANA) "カタカナ" else "ひらがな"
+            button.clearModeChoices()
+            button.text = label
+            button.contentDescription = "読みの変換確定"
+            ViewCompat.setStateDescription(button, "タップで${target}に変換して確定、上フリックで半角カタカナに変換して確定")
+        } else {
+            val state = if (controller.face == TenKeyController.Face.KANA) {
+                if (kindSelected) "カタカナ" else "ひらがな"
+            } else if (kindSelected) "全角" else "半角"
+            button.setModeChoices(kindChoices, if (kindSelected) 1 else 0, "文字種切替", state)
         }
     }
     private fun characterKey(group: List<String>): Button = gestureKey(
@@ -308,9 +343,12 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
     private fun gestureKey(label: String, group: List<String>?, kind: Boolean): Button {
         val capturedGeneration = generation
         val extraUp = group?.let(controller::extraUp).orEmpty()
-        val button = key(label, function = kind) {
-            if (kind) { controller.toggleKind(); updateModeForFace(); rebuild() }
-            else group?.let { emit(it, TenKeyController.Direction.CENTER, null, false) }
+        val button = key(label, function = kind, supplied = if (kind) KindKeyButton(context) else null) {
+            when {
+                !kind -> group?.let { emit(it, TenKeyController.Direction.CENTER, null, false) }
+                conversionLabel != null -> action(BasicSkkAction.ConvertTouchReading())
+                else -> { controller.toggleKind(); updateModeForFace(); rebuild() }
+            }
         }
         var gesture: TenKeyGesture? = null
         var direction: TenKeyController.Direction? = TenKeyController.Direction.CENTER
@@ -328,6 +366,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
         val delayedGuide = Runnable { gesture?.takeIf { it.active }?.let { showGuide(button, group, direction, it) } }
         fun clear(keepCancelPulse: Boolean = false) { if (!keepCancelPulse) button.removeCallbacks(secondCancelPulse); button.removeCallbacks(hold); button.removeCallbacks(delayedGuide); gesture?.cancel(); gesture = null; button.isPressed = false; dismissGuide() }
         cancellations += { clear() }
+        if (kind) cancelKindGesture = { if (gesture != null) clear() }
         fun sample(event: MotionEvent, reschedule: Boolean, includeCurrent: Boolean = true) {
             val active = gesture ?: return
             val revision = active.motionRevision
@@ -378,8 +417,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
                     }
                     if (kind) when {
                         direction == TenKeyController.Direction.CENTER -> button.performClick()
-                        skkEnabled && readingConversionEnabled && controller.face == TenKeyController.Face.KANA && direction == TenKeyController.Direction.UP -> action(BasicSkkAction.ConvertTouchReading())
-                        skkEnabled && readingConversionEnabled && controller.face == TenKeyController.Face.KANA && direction == TenKeyController.Direction.RIGHT -> action(BasicSkkAction.ConvertTouchReading(true))
+                        conversionLabel != null && direction == TenKeyController.Direction.UP -> action(BasicSkkAction.ConvertTouchReading(true))
                     } else if (direction != null) it.selectedOutput()?.let { output -> emitText(output, it.boundary) }
                     clear(keepCancelPulse = true)
                 }
@@ -400,9 +438,9 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
         controller.nextBoundary = false
     }
     private fun showGuide(anchor: Button, group: List<String>?, direction: TenKeyController.Direction?, gesture: TenKeyGesture?) {
+        val conversion = conversionLabel
         val options = group?.let { controller.modifiedRow(it, gesture?.modifier) }
-            ?: if (controller.face == TenKeyController.Face.KANA && skkEnabled && readingConversionEnabled) listOf(anchor.text.toString(), "", "カナ", "ｶﾅ", "")
-            else listOf(anchor.text.toString(), "", "", "", "")
+            ?: listOf(conversion ?: kindChoices[if (kindSelected) 0 else 1], "", if (conversion != null) "ｶﾅ" else "", "", "")
         val extraUp = group?.let(controller::extraUp).orEmpty()
         val chosen = if (direction == null || gesture?.cancelled == true) "×"
             else gesture?.selectedOutput() ?: options.getOrNull(direction.ordinal).orEmpty()
@@ -425,7 +463,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
             if (candidate == TenKeyController.Direction.CENTER) modifierSymbol(gesture?.modifier) else returnHint(candidate)
         }
         val labels = TenKeyController.Direction.entries.map { candidate ->
-            if (candidate == TenKeyController.Direction.CENTER) chosen else options.getOrNull(candidate.ordinal).orEmpty()
+            if (candidate == TenKeyController.Direction.CENTER && group != null) chosen else options.getOrNull(candidate.ordinal).orEmpty()
         }
         pendingGuide = (if ((gesture?.boundary == true)) "境界 " else "") + labels.mapIndexed { index, value ->
             value + hints[index]?.let { "\n$it" }.orEmpty()
@@ -494,13 +532,13 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
                     val effect = if (gesture?.modifier == candidate) "解除" else controller.modifierLabel(group, candidate)
                     "$label " + if (direction == candidate) "戻すと$effect" else "往復で$effect"
                 }
-                group == null && candidate == TenKeyController.Direction.UP && label == "カナ" -> "カナで確定"
-                group == null && candidate == TenKeyController.Direction.RIGHT && label == "ｶﾅ" -> "半角カナで確定"
+                group == null && candidate == TenKeyController.Direction.UP && label == "ｶﾅ" -> "半角カタカナで確定"
                 else -> label
             }
             cell.contentDescription = (if (candidate == TenKeyController.Direction.CENTER && (gesture?.boundary == true)) "境界 " else "") + description
             cell.background = GradientDrawable().apply {
-                setColor(if (candidate == TenKeyController.Direction.CENTER ||
+                setColor(if ((candidate == TenKeyController.Direction.CENTER && group != null) ||
+                    (group == null && candidate == direction) ||
                     extraUp.isNotEmpty() && candidate == TenKeyController.Direction.UP &&
                     direction == candidate && gesture?.upLevel == 1) keyboardColors.selectedBackground
                     else keyboardColors.panelBackground)
@@ -567,7 +605,7 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
                 addState(intArrayOf(), face(if (function) keyboardColors.functionBackground else keyboardColors.characterBackground))
             }
             stateListAnimator = null
-            if (supplied == null || supplied is PrimaryActionButton) {
+            if (supplied !is LayoutSwitchKey) {
                 setOnClickListener { if (currentGeneration == generation) click(this) }
             }
         }
@@ -582,6 +620,39 @@ internal class TenKeyKeyboardView(context: Context, private val settings: TouchK
     }
     private fun params() = LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+}
+
+/** 読みの確定先を中央に、上フリックの補助表示をその上に描きます。 */
+@android.annotation.SuppressLint("AppCompatCustomView")
+internal class KindKeyButton(context: Context) : Button(context) {
+    internal var showConversion = false
+        set(value) { if (field != value) { field = value; invalidate() } }
+    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+
+    override fun onDraw(canvas: Canvas) {
+        if (!showConversion) {
+            super.onDraw(canvas)
+            return
+        }
+        val label = text.toString()
+        labelPaint.color = currentTextColor
+        labelPaint.alpha = Color.alpha(currentTextColor)
+        val mainSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 18f, resources.displayMetrics)
+        labelPaint.textSize = minOf(mainSize, height * .4f)
+        val measured = labelPaint.measureText(label)
+        val available = width * .9f
+        if (measured > available) labelPaint.textSize *= available / measured
+        val centerX = width / 2f
+        val metrics = labelPaint.fontMetrics
+        val baseline = (height - metrics.ascent - metrics.descent) / 2f
+        canvas.drawText(label, centerX, baseline, labelPaint)
+
+        labelPaint.alpha = 150
+        labelPaint.textSize *= .55f
+        val hint = labelPaint.fontMetrics
+        val hintCenter = (baseline + metrics.ascent) / 2f
+        canvas.drawText("半", centerX, hintCenter - (hint.ascent + hint.descent) / 2f, labelPaint)
+    }
 }
 
 /** 主文字の中心を動かさず、修飾と中央へ戻る方向を下側へ控えめに描きます。 */
