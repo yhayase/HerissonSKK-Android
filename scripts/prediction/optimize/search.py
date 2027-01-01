@@ -15,6 +15,11 @@ import time
 
 import optuna
 
+if __package__:
+    from . import ordinary
+else:
+    import ordinary
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 C_ASSET = ROOT / "core/src/main/resources/se/haya/skk/core/prediction/screen-v1.tsv.gz"
@@ -25,8 +30,18 @@ REPLAY_BUILD_FILES = (
     "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties",
 )
 FIELDS = ["model", "domain", "doc", "sentence", "layout", "total", "saved", "status"]
-MAX_REGRESSION = 0.0025
-MAX_LOSS_RATE = 0.01
+SELECTION_PROTOCOL = {
+    "objective": "equal_cell_mean_action_ratio_vs_c",
+    "require_improvement": True,
+    "max_new_failures": 0,
+    "max_pooled_ordinary_added_actions": 0,
+}
+SHARED_INPUTS = frozenset({
+    "dictionary", "asset_c", "asset_a", "learned", "ranker_patch", "search", "ordinary",
+    "replay_script", "replay", "replay_driver", "personal_dictionary", "replay_init",
+})
+JOINT_STUDIES = ("tpe", "random")
+INDEPENDENT_STUDIES = ("inventory", "promotion", "ranking")
 SCENARIO_FIELDS = ["split", "domain", "doc", "sentence", "surface", "reading"]
 BASELINE_NAMES = {
     "A": "e62b934 の語彙と #77 の再生経路。直接追記と連語昇格を無効化",
@@ -164,14 +179,8 @@ class Paired:
                 "manual_relative_savings": 1 - actions / self.manual_actions[domain, layout],
             }
         average = math.fsum(ratios) / len(ratios)
-        eligible = new_failures == 0 and average < 1 and all(
-            cell["action_ratio"] <= 1 + MAX_REGRESSION and cell["loss_rate"] <= MAX_LOSS_RATE
-            for cell in cells.values()
-        )
         return {
             "action_ratio": average,
-            "objective": average + new_failures,
-            "eligible": eligible,
             "new_failures": new_failures,
             "baseline_failure_rows": [
                 {"domain": key[0], "doc": key[1], "sentence": key[2], "layout": key[3], "status": row.status}
@@ -193,6 +202,23 @@ class Paired:
                 for key, delta in sorted(delta_per_sentence)
             ],
         }
+
+
+def evaluate_model(paired, ordinary_units, label, rows):
+    result = paired.evaluate(rows)
+    if result["unexpected_rows"]:
+        raise ValueError(f"基準にない再生結果が含まれます {label}")
+    units = ordinary_units.evaluate(label, rows)
+    result["ordinary_units"] = units
+    result["eligible"] = (
+        result["action_ratio"] < 1 and result["new_failures"] == 0 and units["added_actions"] <= 0
+    )
+    return result
+
+
+def best_entries(entries, labels):
+    ranked = sorted(labels, key=lambda label: entries[label]["action_ratio"])
+    return ranked[0], next((label for label in ranked if entries[label]["eligible"]), None)
 
 
 def manual_diagnostics(path, baseline):
@@ -414,7 +440,9 @@ def measure(args, report, server, expected):
     if baseline.keys() != expected:
         raise ValueError("再生入力と基準 C の文・配列の組が一致しません")
     paired = Paired(baseline)
-    entries["C"] = {"seconds": baseline_time, "config": {}, **paired.evaluate(baseline)}
+    ordinary_units = ordinary.Ordinary(args.scenarios, C_ASSET, args.output, baseline)
+    entries["C"] = {"seconds": baseline_time, "config": {},
+                    **evaluate_model(paired, ordinary_units, "C", baseline)}
     report["manual_diagnostics"] = {
         "method": "手入力を実際に再生し、各文節を 1 操作で確定できる想定で上限を計算",
         "cells": manual_diagnostics(args.output / "C.upper.tsv", baseline),
@@ -423,14 +451,13 @@ def measure(args, report, server, expected):
 
     def evaluate(label, config):
         rows, seconds = server.run(label, config)
-        result = paired.evaluate(rows)
-        if result["unexpected_rows"]:
-            raise ValueError(f"基準にない再生結果が含まれます {label}")
+        result = evaluate_model(paired, ordinary_units, label, rows)
         recorded_config = ({key: str(value) if isinstance(value, Path) else value for key, value in config.items()}
                            if isinstance(config, dict) else str(config))
         entries[label] = {"seconds": seconds, "config": recorded_config, **result}
         save()
         print(f"{label}: {result['action_ratio']:.7f} losses={sum(cell['losses'] for cell in result['cells'].values())}"
+              f" ordinary_added_actions={result['ordinary_units']['added_actions']}"
               f" failures={result['new_failures']} elapsed={seconds:.1f}s", flush=True)
         return result
 
@@ -444,6 +471,8 @@ def measure(args, report, server, expected):
     if args.phase == "test":
         if args.candidate:
             evaluate("selected_candidate", args.candidate)
+            if digest(args.output / "selected_candidate.properties") != report["inputs"]["candidate"]["sha256"]:
+                raise ValueError("test で使用した設定が計測開始時の SHA-256 と一致しません")
         report["complete"] = True
         save()
         return
@@ -473,14 +502,15 @@ def measure(args, report, server, expected):
             trial.set_user_attr("entry", label)
             trial.set_user_attr("eligible", result["eligible"])
             trial.set_user_attr("new_failures", result["new_failures"])
-            return result["objective"]
+            trial.set_user_attr("ordinary_added_actions", result["ordinary_units"]["added_actions"])
+            return result["action_ratio"]
 
         study.optimize(objective, n_trials=budget, n_jobs=1)
-        eligible = [trial for trial in study.trials if trial.user_attrs["eligible"]]
+        unconstrained, eligible = best_entries(entries, completed)
         report["studies"][name] = {
-            "trials": len(study.trials),
-            "best_unconstrained": study.best_trial.user_attrs["entry"],
-            "best_eligible": min(eligible, key=lambda trial: trial.value).user_attrs["entry"] if eligible else None,
+            "trials": len(completed),
+            "best_unconstrained": unconstrained,
+            "best_eligible": eligible,
         }
         save()
 
@@ -492,12 +522,11 @@ def measure(args, report, server, expected):
                                  ("ranking", ranking_config)):
             search(name, tpe(args.independent_trials), args.independent_trials, config_for)
     searched = [label for labels in candidates.values() for label in labels]
-    report["best_unconstrained"] = min(searched, key=lambda label: entries[label]["objective"])
-    eligible = [label for label in searched if entries[label]["eligible"]]
-    if eligible:
-        selected = min(eligible, key=lambda label: entries[label]["objective"])
-        report["selected"] = selected
-        write_properties(args.output / "selection.properties", entries[selected]["config"])
+    report["best_unconstrained"], report["selected"] = best_entries(entries, searched)
+    if report["selected"] is not None:
+        frozen = args.output / "selection.properties"
+        write_properties(frozen, entries[report["selected"]]["config"])
+        report["selection_sha256"] = digest(frozen)
     report["complete"] = True
     save()
 
@@ -544,6 +573,7 @@ def main():
         parser.error(f"空の出力ディレクトリを指定します {args.output}")
     inputs = {"scenarios": args.scenarios, "dictionary": args.dictionary, "asset_c": C_ASSET,
               "ranker_patch": HERE / "ranker.patch", "search": Path(__file__),
+              "ordinary": HERE / "ordinary.py",
               "replay_script": HERE / "replay.sh", "replay": HERE / "SentenceReplay.kt",
               "replay_driver": HERE / "SentenceReplayTest.kt"}
     if not args.baseline_only:
@@ -567,8 +597,8 @@ def main():
             "guards": "長い読みの優先、辞書候補の保護、直接入力の連語昇格を維持",
         },
         "inputs": input_digests, "replay_source": replay_source(ROOT),
-        "max_regression_fraction": MAX_REGRESSION, "max_loss_rate": MAX_LOSS_RATE,
-        "entries": {}, "studies": {}, "selected": None, "complete": False,
+        "selection_protocol": SELECTION_PROTOCOL,
+        "entries": {}, "studies": {}, "selected": None, "selection_sha256": None, "complete": False,
     }
     server = ReplayServer(args.scenarios, args.dictionary, args.output, args.mode, args.timeout)
     try:

@@ -2,8 +2,6 @@
 """完了した再生結果から、基準 C と対にした集計を JSON で出力します。"""
 
 import argparse
-import csv
-import gzip
 import json
 from pathlib import Path
 import re
@@ -12,8 +10,9 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 if __package__:
-    from . import search
+    from . import ordinary, search
 else:
+    import ordinary
     import search
 
 
@@ -26,22 +25,6 @@ MODEL_LABEL = re.compile(
 )
 DRAWS = 10_000
 SEED = 77
-
-
-def phrase_endings(asset):
-    with gzip.open(asset, "rt", encoding="utf-8") as source:
-        phrases = {fields[2] for fields in csv.reader(source, delimiter="\t", quoting=csv.QUOTE_NONE)
-                   if len(fields) >= 4 and fields[0] == "L" and fields[3] == "chunk"}
-    if not phrases or "" in phrases:
-        raise ValueError("基準 C の語彙に連語の表記がありません")
-    return tuple(sorted(phrases))
-
-
-def phrase_sentences(scenarios, phrases):
-    with scenarios.open(encoding="utf-8", newline="") as source:
-        return {(row["domain"], row["doc"], row["sentence"])
-                for row in csv.DictReader(source, delimiter="\t", quoting=csv.QUOTE_NONE)
-                if row["surface"].endswith(phrases)}
 
 
 def overall_intervals(paired, results, draws=DRAWS, seed=SEED):
@@ -81,29 +64,6 @@ def overall_intervals(paired, results, draws=DRAWS, seed=SEED):
     return dict(zip(labels, intervals)), clusters, len(valid)
 
 
-def exposure_proxy(paired, results, cohort):
-    domains = {}
-    for domain in DOMAINS:
-        ordinary = {key[:3] for layout in LAYOUTS for key in paired.support[domain, layout]} - cohort
-        harmed = {layout: set() for layout in LAYOUTS}
-        for row in results["paired_deltas"]:
-            key = row["domain"], row["doc"], row["sentence"]
-            if key in ordinary and row["actions"] > 0:
-                harmed[row["layout"]].add(key)
-        domains[domain] = {
-            "ordinary_sentences": len(ordinary),
-            "harmed_ordinary_sentences": len(set.union(*harmed.values())),
-            "cells": {
-                layout: {
-                    "ordinary_pairs": sum(key[:3] in ordinary for key in paired.support[domain, layout]),
-                    "harmed_ordinary_pairs": len(harmed[layout]),
-                }
-                for layout in LAYOUTS
-            },
-        }
-    return domains
-
-
 def load_report(directory, phase):
     report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
     if report["phase"] != phase or report["complete"] is not True:
@@ -112,6 +72,19 @@ def load_report(directory, phase):
         not MODEL_LABEL.fullmatch(label) for label in report["entries"]
     ):
         raise ValueError("再生済みのモデルまたはその識別子が不正です")
+    if report["selection_protocol"] != search.SELECTION_PROTOCOL:
+        raise ValueError("報告書の選定条件が一致しません")
+    expected_inputs = search.SHARED_INPUTS | {"scenarios"}
+    if phase == "test" and "selected_candidate" in report["entries"]:
+        expected_inputs |= {"candidate"}
+    if report["inputs"].keys() != expected_inputs:
+        raise ValueError(f"{phase} の計測入力の項目が一致しません")
+    for name, sha256 in {
+        **{name: recorded["sha256"] for name, recorded in report["inputs"].items()},
+        "replay_source": report["replay_source"]["sha256"],
+    }.items():
+        if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise ValueError(f"{phase} の計測入力の SHA-256 が不正です ({name})")
     return report
 
 
@@ -125,57 +98,121 @@ def checked_input(report, name, override=None):
 
 def summarize(directory, report, scenarios_path, asset):
     scenarios = checked_input(report, "scenarios", scenarios_path)
-    phrases = phrase_endings(checked_input(report, "asset_c", asset))
+    asset = checked_input(report, "asset_c", asset)
+    checked_input(report, "ordinary", Path(ordinary.__file__))
     expected = search.expected_pairs(scenarios, report["phase"])
-    cohort = phrase_sentences(scenarios, phrases)
     baseline = search.read_rows(directory / "C.tsv", "C")
     if baseline.keys() != expected:
         raise ValueError("再生入力と基準 C の文・配列の組が一致しません")
     paired = search.Paired(baseline)
     if {f"{domain}/{layout}" for domain, layout in paired.support} != CELLS:
         raise ValueError("領域と配列の組が四つそろっていません")
+    ordinary_units = ordinary.Ordinary(scenarios, asset, directory, baseline)
     results = {}
     for label, entry in sorted(report["entries"].items()):
         rows = baseline if label == "C" else search.read_rows(directory / f"{label}.tsv", label)
-        result = paired.evaluate(rows)
-        if result["unexpected_rows"] or result["cells"] != entry["cells"]:
+        result = search.evaluate_model(paired, ordinary_units, label, rows)
+        if any(entry.get(name) != value for name, value in result.items()):
             raise ValueError(f"再生と検索の集計が一致しません ({label})")
         results[label] = result
 
     intervals, clusters, valid = overall_intervals(paired, results)
+    manual = search.manual_diagnostics(directory / "C.upper.tsv", baseline)
+    if manual != report["manual_diagnostics"]["cells"]:
+        raise ValueError("再生と検索の手入力集計が一致しません")
     return {
         "mode": report["mode"],
         "bootstrap_document_or_dialogue_counts": clusters,
         "bootstrap_valid_draws": valid,
-        "manual_diagnostics": search.manual_diagnostics(directory / "C.upper.tsv", baseline),
-        "phrase_ending_surfaces": len(phrases),
+        "manual_diagnostics": manual,
         "models": {
             label: {
+                "overall_action_ratio_vs_c": result["action_ratio"],
                 "overall_savings_vs_c_fraction": 1 - result["action_ratio"],
                 "overall_savings_vs_c_bootstrap_95": intervals[label],
-                "passes_cost_loss_and_failure_limits": result["eligible"],
+                "eligible": result["eligible"],
                 "new_failures": result["new_failures"],
                 "recovered_baseline_failures": result["recovered_baseline_failures"],
                 "cells": {name: {**cell, "savings_vs_c_fraction": 1 - cell["action_ratio"]}
                           for name, cell in sorted(result["cells"].items())},
-                "ordinary_sentence_harm_proxy": exposure_proxy(paired, result, cohort),
+                "ordinary_units": result["ordinary_units"],
             }
             for label, result in results.items()
         },
     }
 
 
+def check_tune_selection(directory, report):
+    entries = report["entries"]
+    joint = report["budget_per_sampler"]
+    independent = report["independent_budget"]
+    if type(joint) is not int or joint < 2 or type(independent) is not int or independent < 0:
+        raise ValueError("tune の試行数が不正です")
+    budgets = dict.fromkeys(search.JOINT_STUDIES, joint)
+    if independent:
+        budgets.update(dict.fromkeys(search.INDEPENDENT_STUDIES, independent))
+    if report["studies"].keys() != budgets.keys():
+        raise ValueError("tune の探索の種類が一致しません")
+    searched = []
+    for name, budget in budgets.items():
+        labels = [f"{name}_{i:03d}" for i in range(budget)]
+        if any(label not in entries for label in labels):
+            raise ValueError(f"tune の試行結果がそろっていません ({name})")
+        unconstrained, eligible = search.best_entries(entries, labels)
+        if report["studies"][name] != {
+            "trials": budget, "best_unconstrained": unconstrained, "best_eligible": eligible,
+        }:
+            raise ValueError(f"tune の探索別の選定結果が一致しません ({name})")
+        searched.extend(labels)
+    if entries.keys() != set("ABCD") | search.one_factor_configs().keys() | set(searched):
+        raise ValueError("tune の計測済みモデルが一致しません")
+    unconstrained, selected = search.best_entries(entries, searched)
+    if (report["best_unconstrained"], report["selected"]) != (unconstrained, selected):
+        raise ValueError("tune の選定結果が一致しません")
+    frozen = directory / "selection.properties"
+    if selected is None:
+        if report["selection_sha256"] is not None or frozen.exists():
+            raise ValueError("基準 C を維持する tune に選定設定が含まれます")
+        return "C", unconstrained
+    with TemporaryDirectory() as temp:
+        canonical = Path(temp) / "selection.properties"
+        search.write_properties(canonical, entries[selected]["config"])
+        if not search.digest(frozen) == report["selection_sha256"] == search.digest(canonical):
+            raise ValueError("tune で固定した設定の SHA-256 が一致しません (candidate)")
+    return selected, unconstrained
+
+
+def check_test(directory, tune_report, test_report, selected):
+    if tune_report["mode"] != test_report["mode"]:
+        raise ValueError("tune と test の再生モードが一致しません")
+    if tune_report["replay_source"]["sha256"] != test_report["replay_source"]["sha256"]:
+        raise ValueError("tune と test の再生ソースの SHA-256 が一致しません (replay_source)")
+    for name in sorted(search.SHARED_INPUTS):
+        if tune_report["inputs"][name]["sha256"] != test_report["inputs"][name]["sha256"]:
+            raise ValueError(f"tune と test の入力の SHA-256 が一致しません ({name})")
+    test_label = "C" if selected == "C" else "selected_candidate"
+    if test_report["entries"].keys() != set("ABCD") | {test_label}:
+        raise ValueError("test で計測したモデルが tune の選定結果と一致しません")
+    if test_report["studies"] or test_report["selected"] is not None or test_report["selection_sha256"] is not None:
+        raise ValueError("test の報告書に探索または選定結果が含まれます")
+    if selected != "C":
+        checked_input(test_report, "candidate", directory / "selected_candidate.properties")
+        if test_report["inputs"]["candidate"]["sha256"] != tune_report["selection_sha256"]:
+            raise ValueError("tune と test の設定の SHA-256 が一致しません (candidate)")
+    return test_label
+
+
 def analyze(tune, test, tune_scenarios, test_scenarios, asset):
     tune_report = load_report(tune, "tune")
-    unconstrained = tune_report["best_unconstrained"]
-    selected = tune_report["selected"] or "C"
-    if unconstrained not in tune_report["entries"] or selected not in tune_report["entries"]:
-        raise ValueError("探索結果に選定モデルがありません")
-    if selected != "C" and tune_report["entries"][selected]["eligible"] is not True:
-        raise ValueError("選定モデルが tune の許容条件を満たしていません")
+    tune_summary = summarize(tune, tune_report, tune_scenarios, asset)
+    selected, unconstrained = check_tune_selection(tune, tune_report)
     output = {
         "selected_on_tune": selected,
         "best_unconstrained_on_tune": unconstrained,
+        "selection_protocol": search.SELECTION_PROTOCOL,
+        "tune_search": {name: tune_report[name] for name in
+                        ("seed", "budget_per_sampler", "independent_budget", "optuna_version", "studies",
+                         "selection_sha256")},
         "bootstrap": {"draws": DRAWS, "seed": SEED, "level": 0.95},
         "methods": {
             "paired_support": "基準 C が成功した文・配列を全モデルに使用し、新規失敗や欠落には C の操作数の倍を計上します。",
@@ -183,26 +220,14 @@ def analyze(tune, test, tune_scenarios, test_scenarios, asset):
             "bootstrap": "領域内で文書または会話を復元抽出し、モデル・配列を同時に集計した百分位区間です。"
                          "四条件の分母がそろった標本を使用します。いずれかの領域で文書または会話が一つ以下なら区間は null です。"
                          "tune の区間は同じデータでの探索後の記述値です。",
-            "ordinary_sentence_harm_proxy": "C の連語表記で終わる入力単位を一つでも含む文を除き、"
-                                            "操作数が増えた文や新たに失敗した文を数えます。"
-                                            "同じ入力状態での候補の順位や選択可否の変化はトレースから判定できません。",
+            "ordinary_units": "C の連語に該当しない入力単位を文・配列・単位位置で対応させ、"
+                              "両モデルで再生できた単位の操作数差を全条件で合計します。",
         },
-        "tune": summarize(tune, tune_report, tune_scenarios, asset),
+        "tune": tune_summary,
     }
     if test is not None:
         test_report = load_report(test, "test")
-        if tune_report["mode"] != test_report["mode"]:
-            raise ValueError("tune と test の再生モードが一致しません")
-        test_label = "C" if selected == "C" else "selected_candidate"
-        if ("selected_candidate" in test_report["entries"]) != (selected != "C"):
-            raise ValueError("test で計測したモデルが tune の選定結果と一致しません")
-        if selected != "C":
-            checked_input(test_report, "candidate", tune / "selection.properties")
-            with TemporaryDirectory() as temp:
-                canonical = Path(temp) / "selection.properties"
-                search.write_properties(canonical, tune_report["entries"][selected]["config"])
-                checked_input(test_report, "candidate", canonical)
-        output["selected_test_model"] = test_label
+        output["selected_test_model"] = check_test(test, tune_report, test_report, selected)
         output["test"] = summarize(test, test_report, test_scenarios, asset)
     return output
 

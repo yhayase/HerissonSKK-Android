@@ -3,7 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if __package__:
     from . import search
@@ -81,6 +81,8 @@ class ReportInputsTest(unittest.TestCase):
                 self.assertEqual(report["inputs"][name], {
                     "path": relative, "sha256": search.digest(search.ROOT / relative),
                 })
+        self.assertEqual(report["inputs"]["ordinary"]["sha256"], search.digest(search.HERE / "ordinary.py"))
+        self.assertEqual(report["selection_protocol"], search.SELECTION_PROTOCOL)
         self.assertRegex(report["replay_source"]["sha256"], r"^[0-9a-f]{64}$")
 
     def test_source_digest_includes_working_files_without_git(self):
@@ -120,47 +122,68 @@ class PairedReplayTest(unittest.TestCase):
         self.baseline = {key: ReplayRow(200, 20, "ok") for key in self.keys}
         self.paired = Paired(self.baseline)
 
+    def evaluate(self, trial, ordinary_added_actions=0, lost=0, gained=0, paired=None):
+        ordinary = Mock()
+        ordinary.evaluate.return_value = {"added_actions": ordinary_added_actions, "lost": lost, "gained": gained}
+        result = search.evaluate_model(paired or self.paired, ordinary, "candidate", trial)
+        ordinary.evaluate.assert_called_once_with("candidate", trial)
+        return result
+
     def test_uses_all_cells_with_equal_weight(self):
         alternative = {
             key: ReplayRow(100 if key[0] == "chat" else 200, 20, "ok")
             for key in self.keys
         }
-        result = self.paired.evaluate(alternative)
+        result = self.evaluate(alternative)
         self.assertAlmostEqual(result["action_ratio"], 0.75)
         self.assertTrue(result["eligible"])
         self.assertEqual(result["cells"]["chat/ten"]["wins"], 100)
         self.assertEqual(result["cells"]["web/ten"]["wins"], 0)
 
-    def test_blocks_losses_even_with_improvement(self):
+    def test_sentence_losses_and_lost_predictions_do_not_block_when_ordinary_cost_is_balanced(self):
         alternative = self.baseline.copy()
         for key in self.keys[:8]:
             alternative[key] = ReplayRow(199 if int(key[2]) % 2 else 201, 20, "ok")
         alternative[self.keys[-1]] = ReplayRow(100, 20, "ok")
-        result = self.paired.evaluate(alternative)
+        result = self.evaluate(alternative, lost=2, gained=1)
         self.assertLess(result["action_ratio"], 1)
         self.assertEqual(result["cells"]["web/ten"]["loss_rate"], 0.02)
-        self.assertFalse(result["eligible"])
+        self.assertEqual(result["ordinary_units"]["lost"], 2)
+        self.assertTrue(result["eligible"])
 
-    def test_blocks_cell_regression_even_when_few_sentences_lose(self):
+    def test_cell_regression_does_not_block_when_the_average_and_ordinary_cost_improve(self):
         alternative = {key: ReplayRow(190, 20, "ok") if key[0] == "chat" else row
                        for key, row in self.baseline.items()}
         alternative[self.keys[0]] = ReplayRow(260, 20, "ok")
-        result = self.paired.evaluate(alternative)
+        result = self.evaluate(alternative, ordinary_added_actions=-2)
         self.assertLess(result["action_ratio"], 1)
         self.assertEqual(result["cells"]["web/ten"]["loss_rate"], 0.01)
         self.assertGreater(result["cells"]["web/ten"]["action_ratio"], 1.0025)
-        self.assertFalse(result["eligible"])
+        self.assertTrue(result["eligible"])
+
+    def test_added_ordinary_actions_block_even_when_the_whole_sentence_cost_improves(self):
+        better = {key: ReplayRow(170, 20, "ok") for key in self.keys}
+        best = {key: ReplayRow(100, 20, "ok") for key in self.keys}
+        entries = {
+            "better": self.evaluate(better),
+            "best": self.evaluate(best, ordinary_added_actions=1),
+            "C": self.evaluate(self.baseline, ordinary_added_actions=-3),
+        }
+        self.assertFalse(entries["best"]["eligible"])
+        self.assertFalse(entries["C"]["eligible"])
+        self.assertEqual(search.best_entries(entries, entries), ("best", "better"))
 
     def test_failures_are_penalized_and_baseline_support_stays_fixed(self):
         failed = self.keys[0]
         baseline_failure = self.keys[-1]
         self.baseline[baseline_failure] = ReplayRow(0, 0, "unsupported")
         alternative = {key: ReplayRow(100, 20, "ok") for key in self.keys if key != failed}
-        result = Paired(self.baseline).evaluate(alternative)
+        result = self.evaluate(alternative, paired=Paired(self.baseline))
         self.assertEqual(result["new_failures"], 1)
         self.assertEqual(result["recovered_baseline_failures"], 1)
         self.assertEqual(result["cells"]["chat/qwerty"]["pairs"], 99)
-        self.assertGreater(result["objective"], 1)
+        self.assertLess(result["action_ratio"], 1)
+        self.assertEqual(result["cells"]["web/ten"]["actions_with_failure_charge"], 10300)
         self.assertFalse(result["eligible"])
 
     def test_manual_replay_and_upper_bound_agree_with_baseline(self):
