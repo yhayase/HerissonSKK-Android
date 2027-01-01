@@ -82,7 +82,7 @@ JDK 17、Android SDK、オフラインビルド用の Gradle・Robolectric API 3
 
 リポジトリーのルートで実験用のコミットを別の作業ツリーに展開します。この版の測定コードと C の実装・資産を一緒に使い、測定用パッチは一時コピーに適用します。作業領域は `umask 077` で作ります。測定と集計は一つのサブシェルで実行し、コマンドが失敗した時点で止めます。
 
-Android と JVM の照合が一致したら、検証を実行します。主探索で固定した `selection.properties` を最終評価に渡し、同じディレクトリーに `selection.tsv.gz` を置きます。最初のコーパス生成でできる `test.tsv` は旧テスト用です。今回の最終評価では `fresh_holdout` で生成する `holdout.tsv` を使います。
+基準 C の Android と JVM の照合が一致したら、検証を実行します。探索後に同じ入力と辞書を使い、主探索で固定した設定も両環境で照合します。主探索で固定した `selection.properties` を最終評価に渡し、同じディレクトリーに `selection.tsv.gz` を置きます。最初のコーパス生成でできる `test.tsv` は旧テスト用です。今回の最終評価では `fresh_holdout` で生成する `holdout.tsv` を使います。
 
 ```sh
 (
@@ -121,6 +121,42 @@ Android と JVM の照合が一致したら、検証を実行します。主探�
     | sha256sum -c -
   python "$R/search.py" "$O/tune.tsv" "$D" "$O/tune" --mode seeded \
     --prior-asset "$O/prior.gz" --pool "$O/pool.json" --minutes 30 --study-workers 3
+
+  WINNER=$(python - "$O/parity.tsv" "$D" "$O/tune" "$O/jvm-winner" <<'PY'
+from contextlib import ExitStack
+import json
+from pathlib import Path
+from shutil import copyfile
+import sys
+
+from scripts.prediction.optimize.search import ReplayServer, digest, frozen_asset
+
+scenarios, dictionary, tune, jvm = map(Path, sys.argv[1:])
+report = json.loads((tune / "report.json").read_text(encoding="utf-8"))
+winner = report["selected"]
+jvm.mkdir()
+settings = jvm / f"{winner}.properties"
+copyfile(tune / "selection.properties", settings)
+copyfile(tune / "selection.tsv.gz", jvm / "selection.tsv.gz")
+if digest(settings) != report["selection_sha256"] or frozen_asset(settings) is None:
+    raise ValueError("選定した設定と資産が一致しません")
+
+with ExitStack() as stack:
+    replay = ReplayServer(scenarios, dictionary, jvm, "seeded", timeout=1800)
+    stack.push(replay.__exit__)
+    replay.wait_ready()
+    replay.run(winner, settings)
+
+for suffix in (".tsv", ".trace.tsv", ".upper.tsv", ".units.tsv"):
+    (jvm / f"{winner}{suffix}").rename(jvm / f"results{suffix}")
+print(winner)
+PY
+  )
+  python "$R/android_replay.py" --input "$O/parity.tsv" --dictionary "$D" \
+    --sdk "$SDK" --build-sdk "$ANDROID_HOME" --scenario seeded \
+    --model "$WINNER" --config "$O/jvm-winner/$WINNER.properties" --asset "$O/jvm-winner/selection.tsv.gz" \
+    --report "$O/android-winner" --jvm "$O/jvm-winner"
+
   python -m scripts.prediction.optimize.fresh_holdout --kwdlc "$KWDLC" --chat "$RPC" \
     --livedoor "$LDCC" --kokorochat "$KOKORO" --dictionary "$D" --output "$O"
   printf '%s  %s\n' dfa511d1a0b95faf7ef058555a57fb481b98de1b96f7338e8f62a7f485f99e8f "$O/holdout.tsv" \
