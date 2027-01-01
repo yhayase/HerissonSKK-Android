@@ -1,8 +1,10 @@
+import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 if __package__:
@@ -113,6 +115,78 @@ class ReportInputsTest(unittest.TestCase):
             app = root / "app/src/main/App.kt"
             app.rename(app.with_name("Renamed.kt"))
             self.assertNotEqual(search.replay_source(root)["sha256"], baseline["sha256"])
+
+
+class OptunaPipelineTest(unittest.TestCase):
+    def test_parallel_studies_evaluate_and_freeze_the_same_inventory_starts(self):
+        keys = {(domain, domain, "1", layout) for domain in ("web", "chat") for layout in ("ten", "qwerty")}
+        baseline = dict.fromkeys(keys, ReplayRow(10, 2, "ok"))
+
+        class Replay:
+            def __init__(self, *_args):
+                pass
+
+            def run(self, label, config):
+                asset = config.get("asset")
+                if isinstance(asset, str):
+                    candidate = output / asset
+                    if not candidate.is_file() or candidate.name != f"{label}.tsv.gz":
+                        raise AssertionError(candidate)
+                total = 9 if isinstance(asset, str) and asset.endswith("_001.tsv.gz") else 10
+                return dict.fromkeys(keys, ReplayRow(total, 12 - total, "ok")), 0.0
+
+            def __exit__(self, *_args):
+                pass
+
+        class Factory:
+            def __init__(self, *_args):
+                pass
+
+            def write(self, path, config):
+                path.write_text(json.dumps(config, sort_keys=True), encoding="utf-8")
+                return {"sha256": search.digest(path)}
+
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            args = SimpleNamespace(
+                output=output, scenarios=None, dictionary=None, mode="fresh", timeout=1,
+                loaded_pool={"candidates": []}, baseline_only=False, fixed_only=False,
+                phase="tune", trials=5, independent_trials=4, study_workers=3,
+                seed=77, prior_asset=search.C_ASSET, learned=search.HERE / "search-learned.json",
+            )
+            report = {"entries": {}, "studies": {}, "selection_sha256": None, "selection_asset_sha256": None}
+            metric = Mock()
+            metric.evaluate.return_value = {"added_actions": 0}
+            with (
+                patch.object(search.ordinary, "Ordinary", return_value=metric),
+                patch.object(search, "manual_diagnostics", return_value={}),
+                patch.object(search, "ReplayServer", Replay),
+                patch.object(search.inventory, "AssetFactory", Factory),
+            ):
+                search.measure(args, report, Replay(), baseline.keys())
+
+            self.assertTrue(report["complete"])
+            self.assertEqual(report["selected"], "tpe_001")
+            frozen = output / "selection.properties"
+            self.assertEqual(search.frozen_asset(frozen), output / search.SELECTION_ASSET)
+            self.assertEqual(report["selection_sha256"], search.digest(frozen))
+            self.assertEqual(report["selection_asset_sha256"], search.digest(search.frozen_asset(frozen)))
+            for name in search.JOINT_STUDIES:
+                trials = [report["entries"][f"{name}_{i:03d}"] for i in range(5)]
+                self.assertEqual([entry["trial"]["start"] for entry in trials], ["C", "narrow", "broad", "independent", None])
+                self.assertEqual(trials[1]["asset"]["config"], search.INVENTORY_STARTS[0])
+                self.assertEqual(trials[2]["asset"]["config"], search.INVENTORY_STARTS[1])
+                self.assertEqual(trials[3]["asset"]["config"], search.INVENTORY_STARTS[0])
+                self.assertEqual(report["studies"][name]["trials"], 5)
+            for name in search.INDEPENDENT_STUDIES:
+                self.assertEqual(report["studies"][name]["trials"], 4)
+                self.assertEqual(report["entries"][f"{name}_000"]["action_ratio"], 1)
+
+    def test_retaining_c_always_preserves_space_for_every_baseline_chunk(self):
+        params = {**search.INVENTORY_STARTS[1], "inventoryMaxChunks": 0}
+        self.assertEqual(search.effective_inventory(params)["inventoryMaxChunks"], 21)
+        params["inventoryRetainC"] = False
+        self.assertEqual(search.effective_inventory(params)["inventoryMaxChunks"], 0)
 
 
 class PairedReplayTest(unittest.TestCase):

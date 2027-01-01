@@ -79,10 +79,10 @@ class AnalysisTest(unittest.TestCase):
         }
         if phase == "tune":
             models.update({name: baseline.copy() for name in search.one_factor_configs()})
-            models.update({f"{name}_{i:03d}": baseline.copy() for name in search.JOINT_STUDIES for i in range(2)})
+            models.update({f"{name}_{i:03d}": baseline.copy() for name in search.JOINT_STUDIES for i in range(4)})
         candidate_label = None
         if candidate is not None:
-            candidate_label = "tpe_000" if phase == "tune" else "selected_candidate"
+            candidate_label = "tpe_001" if phase == "tune" else "selected_candidate"
             models[candidate_label] = {
                 key: search.ReplayRow(9, 3, "ok") if row.ok else row for key, row in baseline.items()
             }
@@ -111,29 +111,67 @@ class AnalysisTest(unittest.TestCase):
             encoding="utf-8",
         )
         inputs = dict.fromkeys(search.SHARED_INPUTS, asset)
-        inputs.update(scenarios=scenarios, ordinary=Path(analysis.ordinary.__file__))
+        pool = root / "pool.json"
+        support = search.inventory.load_fit_support(search.HERE / "inventory-support.json")
+        parts = ["あり", "ます"]
+        pool.write_text(json.dumps({
+            "version": search.inventory.POOL_VERSION,
+            "base_sha256": search.digest(asset),
+            "nwc_sha256": search.inventory.screen.NWC_SHA256,
+            "ipadic_sha256": search.inventory.IPADIC_SHA256,
+            "candidates": [{
+                "surface": "".join(parts), "parts": parts,
+                "documents": support["documents"][" ".join(parts)],
+            }],
+            "fit_support": support,
+        }), encoding="utf-8")
+        inputs.update(scenarios=scenarios, ordinary=Path(analysis.ordinary.__file__), pool=pool)
         if candidate is not None and phase == "test":
             inputs["candidate"] = candidate
             (directory / "selected_candidate.properties").write_bytes(candidate.read_bytes())
+            candidate_asset = search.frozen_asset(candidate)
+            if candidate_asset is not None:
+                inputs["candidate_asset"] = candidate_asset
+                (directory / search.SELECTION_ASSET).write_bytes(candidate_asset.read_bytes())
         ordinary = analysis.ordinary.Ordinary(scenarios, asset, directory, baseline)
         entries = {name: search.evaluate_model(paired, ordinary, name, replay) for name, replay in models.items()}
         studies = {}
         if phase == "tune":
             for name in search.JOINT_STUDIES:
-                unconstrained, eligible = search.best_entries(entries, [f"{name}_000", f"{name}_001"])
-                studies[name] = {"trials": 2, "best_unconstrained": unconstrained, "best_eligible": eligible}
+                for index in range(4):
+                    label = f"{name}_{index:03d}"
+                    start = ["C", "narrow", "broad", None][index]
+                    config = search.C_PROMOTION | search.C_RANKING
+                    inventory = search.INVENTORY_STARTS[0 if index == 1 else 1]
+                    use_base = index in (0, 3)
+                    metadata = None
+                    entry_config = config.copy()
+                    if not use_base:
+                        generated = directory / f"{label}.tsv.gz"
+                        generated.write_bytes(asset.read_bytes())
+                        metadata = {"path": generated.name, "sha256": search.digest(generated),
+                                    "bytes": generated.stat().st_size, "config": search.effective_inventory(inventory)}
+                        entry_config["asset"] = generated.name
+                    search.write_properties(directory / f"{label}.properties", entry_config)
+                    entries[label].update(
+                        config=config, asset=metadata,
+                        trial={"start": start, "params": {**config, **inventory, "inventoryUseBase": use_base}},
+                    )
+                unconstrained, eligible = search.best_entries(entries, [f"{name}_{i:03d}" for i in range(4)])
+                studies[name] = {"trials": 4, "best_unconstrained": unconstrained, "best_eligible": eligible}
         report = {
             "phase": phase,
             "mode": "seeded",
             "complete": True,
             "seed": 77,
-            "budget_per_sampler": 2,
+            "budget_per_sampler": 4,
             "independent_budget": 0,
             "optuna_version": "4.0",
             "selection_protocol": search.SELECTION_PROTOCOL,
             "selection_sha256": None,
+            "selection_asset_sha256": None,
             "studies": studies,
-            "best_unconstrained": "tpe_000" if phase == "tune" else None,
+            "best_unconstrained": studies["tpe"]["best_unconstrained"] if phase == "tune" else None,
             "selected": candidate_label if phase == "tune" else None,
             "replay_source": {"sha256": search.digest(asset), "git_head": phase},
             "inputs": {name: {"path": str(path), "sha256": search.digest(path)} for name, path in inputs.items()},
@@ -141,10 +179,12 @@ class AnalysisTest(unittest.TestCase):
             "manual_diagnostics": {"cells": search.manual_diagnostics(directory / "C.upper.tsv", baseline)},
         }
         if candidate_label is not None and phase == "tune":
-            report["entries"][candidate_label]["config"] = {"chunkBonus": 0.75}
+            entry = entries[candidate_label]
             frozen = directory / "selection.properties"
-            search.write_properties(frozen, report["entries"][candidate_label]["config"])
+            search.write_properties(frozen, search.selection_config(entry))
             report["selection_sha256"] = search.digest(frozen)
+            report["selection_asset_sha256"] = entry["asset"]["sha256"]
+            (directory / search.SELECTION_ASSET).write_bytes((directory / entry["asset"]["path"]).read_bytes())
         (directory / "report.json").write_text(json.dumps(report), encoding="utf-8")
         return directory
 
@@ -177,24 +217,31 @@ class AnalysisTest(unittest.TestCase):
             root = Path(temp)
             asset = root / "C.gz"
             write_asset(asset)
-            candidate = root / "candidate"
-            candidate.write_text("chunkBonus=0.75\n", encoding="utf-8")
-            tune, test = (self.make_run(root, phase, asset, candidate) for phase in ("tune", "test"))
+            tune = self.make_run(root, "tune", asset, candidate=True)
             frozen = tune / "selection.properties"
+            test = self.make_run(root, "test", asset, frozen)
             summary = analysis.analyze(tune, test, None, None, asset)
-            self.assertEqual(summary["selected_on_tune"], "tpe_000")
+            self.assertEqual(summary["selected_on_tune"], "tpe_001")
             self.assertEqual(summary["selected_test_model"], "selected_candidate")
             self.assertAlmostEqual(summary["test"]["models"]["selected_candidate"]["overall_savings_vs_c_fraction"], 0.1)
+            original = frozen.read_bytes()
             frozen.write_text("chunkBonus=1.0\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"SHA-256.*candidate"):
                 analysis.analyze(tune, test, None, None, asset)
 
             rerun = root / "rerun"
             rerun.mkdir()
-            test_with_replaced_candidate = self.make_run(rerun, "test", asset, frozen)
-            frozen.write_bytes(candidate.read_bytes())
+            candidate = rerun / "candidate.properties"
+            candidate.write_bytes(original.replace(b"chunkBonus=0.0", b"chunkBonus=1.0"))
+            (rerun / search.SELECTION_ASSET).write_bytes((tune / search.SELECTION_ASSET).read_bytes())
+            test_with_replaced_candidate = self.make_run(rerun, "test", asset, candidate)
+            frozen.write_bytes(original)
             with self.assertRaisesRegex(ValueError, r"SHA-256.*candidate"):
                 analysis.analyze(tune, test_with_replaced_candidate, None, None, asset)
+
+            (test / search.SELECTION_ASSET).write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, r"SHA-256.*candidate_asset"):
+                analysis.analyze(tune, test, None, None, asset)
 
     def test_test_shared_input_hashes_must_match_tune(self):
         with tempfile.TemporaryDirectory() as temp:

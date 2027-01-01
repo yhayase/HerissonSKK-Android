@@ -84,6 +84,14 @@ class OrdinaryTest(unittest.TestCase):
         self.assertEqual(result["cells"]["chat/qwerty"]["added_actions"], -1)
         self.assertEqual(metric.evaluate("C", self.baseline)["added_actions"], 0)
 
+    def test_pool_ending_is_excluded_even_when_absent_from_baseline_asset(self):
+        metric = ordinary.Ordinary(self.scenarios, self.asset, self.path, self.baseline, {"読書"})
+        trial = self.write_results("trial", {**self.baseline_units, self.TEN: self.TRIAL_UNITS})
+        result = metric.evaluate("trial", trial)
+        self.assertEqual(result["support_units"], 9)
+        self.assertEqual(result["cells"]["web/ten"]["added_actions"], 0)
+        self.assertTrue(metric.intents[self.TEN][2])
+
     def test_failed_and_missing_pairs_explicitly_remove_units_from_matched_costs(self):
         metric = ordinary.Ordinary(self.scenarios, self.asset, self.path, self.baseline)
         trial = self.write_results("trial", {self.QWERTY: self.BASE_UNITS})

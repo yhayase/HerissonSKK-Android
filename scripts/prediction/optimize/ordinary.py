@@ -1,4 +1,4 @@
-"""基準 C の連語で終わらない文節について、予測の採用と操作数の変化を測ります。"""
+"""基準 C と固定の候補集合の連語で終わらない文節について、予測の採用と操作数の変化を測ります。"""
 
 import csv
 from dataclasses import dataclass
@@ -98,8 +98,9 @@ METRICS = (
 
 
 class Ordinary:
-    def __init__(self, scenarios_path, asset_path, output_dir, baseline_rows):
-        self.intents = ordinary_intents(scenarios_path, phrase_endings(asset_path))
+    def __init__(self, scenarios_path, asset_path, output_dir, baseline_rows, pool_endings=()):
+        phrases = tuple(sorted(set(phrase_endings(asset_path)).union(pool_endings)))
+        self.intents = ordinary_intents(scenarios_path, phrases)
         if baseline_rows.keys() != self.intents.keys():
             raise ValueError("再生入力と基準 C の文・配列の組が一致しません")
         self.output_dir = output_dir
