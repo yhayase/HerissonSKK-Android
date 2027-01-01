@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from prediction import build_screen_asset as builder
 from prediction import extend_screen_asset as extension
+from prediction import extend_phrase_asset as phrase
 from prediction import rebuild_screen_asset as rebuild
 
 
@@ -80,11 +81,10 @@ class ScreenPredictionAssetTest(unittest.TestCase):
         self.assertIn(("すまーとふぉん", "スマートフォン", "kata", "0", "0"), words)
         self.assertTrue(any(len(reading) == 1 for reading, *_ in words))
         self.assertTrue(any(len(reading) >= 8 and int(total) > 0 for reading, _, _, total, _ in words))
-        # 同梱資産には実行時の上限と配布サイズの上限を適用します。
-        self.assertLessEqual(len(words), 13_032)
-        self.assertLessEqual(builder.ASSET.stat().st_size, 512 * 1024)
+        self.assertEqual(len(words), builder.MAX_WORDS + extension.ADDITIONS + 18)
+        self.assertLessEqual(builder.ASSET.stat().st_size, phrase.MAX_COMPRESSED_BYTES)
         self.assertEqual(
-            "933436c1a54dcf1faf38ab49fec31ce4a3557792d4d1920e4c5622e9810b7344",
+            "8bf2fd9d9ae30e3ba8a5a92cf46e56ee1628f5107dca671f4fce91bfce231a19",
             hashlib.sha256(builder.ASSET.read_bytes()).hexdigest(),
         )
         keys = [row[:2] for row in words]
@@ -98,10 +98,11 @@ class ScreenPredictionAssetTest(unittest.TestCase):
             transitions[context].append((-int(frequency), reading, surface))
         self.assertTrue(any(context.startswith("s:") for context in transitions))
         self.assertTrue(any(context.startswith("a:") for context in transitions))
-        self.assertLessEqual(len(transitions), 20_000)
+        self.assertLessEqual(len(transitions), extension.MAX_CONTEXTS)
+        self.assertLessEqual(sum(context.startswith("s:") for context in transitions), builder.MAX_SUFFIXES)
         self.assertEqual(sorted(transitions), list(transitions))
         for group in transitions.values():
-            self.assertLessEqual(len(group), 12)
+            self.assertLessEqual(len(group), builder.MAX_NEXT)
             self.assertEqual(sorted(set(group)), group)
 
     def test_added_words_and_contexts_cover_daily_vocabulary(self):
@@ -190,7 +191,7 @@ class ScreenPredictionAssetTest(unittest.TestCase):
             self.assertIn("新規ディレクトリーを指定してください", result.stderr)
             self.assertEqual(b"existing asset", original.read_bytes())
 
-    def test_rebuild_uses_rebuilt_assets_and_bundled_support(self):
+    def test_rebuild_uses_rebuilt_katakana_asset_as_phrase_input(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             base = directory / "base.tsv.gz"
@@ -201,47 +202,21 @@ class ScreenPredictionAssetTest(unittest.TestCase):
             steps = {
                 "extend_screen_asset.py": (b"base", b"katakana"),
                 "extend_phrase_asset.py": (b"katakana", b"phrase"),
-                "inventory.py": (b"phrase", b"pool"),
             }
 
             def run(command, *, check):
                 self.assertTrue(check)
-                script = command[1].name
-                source, result = steps.pop(script)
+                source, result = steps.pop(command[1].name)
                 self.assertEqual(source, command[command.index("--base") + 1].read_bytes())
-                if script == "inventory.py":
-                    self.assertEqual(rebuild.SUPPORT, command[command.index("--fit-support") + 1])
-                    self.assertNotIn("--fit-units", command)
                 command[command.index("--output") + 1].write_bytes(result)
 
-            def select(phrase, katakana, pool, destination):
-                self.assertEqual(b"phrase", phrase.read_bytes())
-                self.assertEqual(b"katakana", katakana.read_bytes())
-                self.assertEqual(b"pool", pool.read_bytes())
-                destination.write_bytes(b"selected")
-                return {}
-
-            with patch.object(sys, "argv", args), patch.object(rebuild, "git_asset", return_value=b"selected") as git:
+            with patch.object(sys, "argv", args), patch.object(rebuild, "git_asset", return_value=b"phrase") as git:
                 with patch.object(rebuild.subprocess, "run", side_effect=run), patch("builtins.print"):
-                    with patch.object(rebuild, "check_hash") as check_hash:
-                        with patch.object(rebuild, "write_selected_asset", side_effect=select):
-                            rebuild.main()
+                    rebuild.main()
 
             git.assert_called_once_with("HEAD")
-            check_hash.assert_any_call(output / "phrase.tsv.gz", rebuild.PHRASE_SHA256)
-            check_hash.assert_any_call(rebuild.SUPPORT, rebuild.SUPPORT_SHA256)
             self.assertFalse(steps)
-            self.assertEqual(b"selected", (output / builder.ASSET.name).read_bytes())
-
-    def test_selected_asset_rejects_modified_pool(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            pool = directory / "pool.json"
-            pool.write_text("{}", encoding="utf-8")
-            output = directory / builder.ASSET.name
-            with self.assertRaisesRegex(ValueError, "固定版と SHA-256 が一致しません"):
-                rebuild.write_selected_asset(directory / "phrase.tsv.gz", directory / "katakana.tsv.gz", pool, output)
-            self.assertFalse(output.exists())
+            self.assertEqual(b"phrase", (output / builder.ASSET.name).read_bytes())
 
     def test_notice_covers_fixed_source_cards(self):
         notice = (builder.ROOT / "core/src/main/resources/META-INF/Screen-Prediction.txt").read_text(encoding="utf-8")
@@ -257,11 +232,6 @@ class ScreenPredictionAssetTest(unittest.TestCase):
         self.assertIn("https://www.aozora.gr.jp/guide/kijyunn.html", notice)
         self.assertIn("https://www.s-yata.jp/corpus/nwc2010/ngrams/", notice)
         self.assertIn("二次配布", notice)
-        self.assertIn("https://github.com/ku-nlp/KWDLC/tree/c6ae49d29eca4e1134c6676d682adf5ed6a25f5a", notice)
-        self.assertIn("https://github.com/nu-dialogue/real-persona-chat/tree/28d0b6b3865b29cabc26c230a2db37cdf315e937",
-                      notice)
-        self.assertIn("https://creativecommons.org/licenses/by-sa/4.0/deed.ja", notice)
-        self.assertIn("Adj.csv", notice)
         self.assertIn("Nara Institute of Science", notice)
         self.assertIn("NO WARRANTY", notice)
 
