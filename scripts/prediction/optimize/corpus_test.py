@@ -6,8 +6,8 @@ import unittest
 from unittest.mock import patch
 
 from .corpus import (
-    COLUMNS, PRIOR_COLUMNS, Document, Token, eligible_sentences, intents, load_candidates,
-    manifest_sources, manifest_text, partition_sources, sample, sentence_parts, write_tsv,
+    COLUMNS, PRIOR_COLUMNS, Document, Token, eligible_sentences, holdout_sentences, intents, load_candidates,
+    manifest_sources, manifest_text, partition_sources, sample, sentence_parts, text_digest, write_tsv,
 )
 
 
@@ -150,6 +150,48 @@ class CorpusTest(unittest.TestCase):
                 (kwdlc / "w001.org").unlink()
                 with self.assertRaisesRegex(ValueError, "分割表と一致"):
                     manifest_sources(manifest, root, root, archive)
+
+    def test_holdout_resolves_frozen_sentences_and_rejects_leakage(self):
+        web = Document("web-livedoor-1", "news", ("今日の話。明日の話。",))
+        chat = Document("chat-00001", "rpc", ("話をしましょう",), ("a", "b"))
+        previous_web = Document("web-w001", "kwdlc", ("今日の話。",))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "dialogues").mkdir()
+            (root / "dialogues/00001.json").touch()
+            archive = root / "livedoor.tar.gz"
+            manifest = root / "holdout.tsv"
+
+            def write_manifest(ordinal, web_body):
+                manifest.write_text(
+                    "doc_sha256\tsentence\tbody_sha256\n"
+                    f"{text_digest(web.identifier)}\t{ordinal}\t{text_digest(web_body)}\n"
+                    f"{text_digest(chat.identifier)}\t1\t{text_digest(chat.lines[0])}\n",
+                    encoding="utf-8",
+                )
+
+            with (
+                patch("scripts.prediction.optimize.corpus.HOLDOUT_COUNT", 1),
+                patch("scripts.prediction.optimize.corpus.livedoor_ids", return_value=[web.identifier]),
+                patch("scripts.prediction.optimize.corpus.read_livedoor", return_value=[web]),
+                patch("scripts.prediction.optimize.corpus.read_chat", return_value=[chat]),
+            ):
+                write_manifest(2, "明日の話。")
+                previous = {previous_web.identifier: previous_web}
+                _, selected = holdout_sentences(manifest, previous, root, archive)
+                self.assertEqual([row.body for row in selected["web"]], ["明日の話。"])
+                self.assertEqual([row.body for row in selected["chat"]], ["話をしましょう"])
+                with self.assertRaisesRegex(ValueError, "文書 ID が重複"):
+                    holdout_sentences(manifest, {web.identifier: web}, root, archive)
+                previous_chat = Document("chat-00002", "rpc", (), ("b", "c"))
+                with self.assertRaisesRegex(ValueError, "共通する話者"):
+                    holdout_sentences(manifest, {previous_chat.identifier: previous_chat}, root, archive)
+                write_manifest(2, "今日の話。")
+                with self.assertRaisesRegex(ValueError, "本文のハッシュ"):
+                    holdout_sentences(manifest, previous, root, archive)
+                write_manifest(1, "今日の話。")
+                with self.assertRaisesRegex(ValueError, "本文が.*重複"):
+                    holdout_sentences(manifest, previous, root, archive)
 
     def test_stem_is_a_real_dictionary_candidate_and_suffix_joins_auxiliaries(self):
         source = "努力しませんが"

@@ -18,6 +18,8 @@ import unicodedata
 from ..build_screen_asset import KANA, KATAKANA, hiragana
 
 SPLIT_MANIFEST = Path(__file__).with_name("corpus-splits.tsv")
+HOLDOUT_MANIFEST = Path(__file__).with_name("corpus-holdout.tsv")
+HOLDOUT_COUNT = 400
 COLUMNS = ("split", "domain", "doc", "sentence", "surface", "reading")
 PRIOR_COLUMNS = ("split", "book", "sentence", "unit", "context", "anchor", "target")
 LIVEDOOR_SHA256 = "b17606ed8c670013a3809100a9e6104701baab62cc019abc262111bd2acf1063"
@@ -268,6 +270,70 @@ def eligible_sentences(document, counts, tune_bodies=()):
                 yield Sentence(document.identifier, ordinal, body)
 
 
+def sentence_key(body):
+    return unicodedata.normalize("NFKC", body).strip()
+
+
+def text_digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def holdout_sentences(manifest, previous, chat, livedoor):
+    """最終評価用の文書、文の位置、本文のハッシュを照合します。"""
+    locations = {}
+    with manifest.open(encoding="utf-8", newline="") as stream:
+        rows = csv.reader(stream, delimiter="\t")
+        if next(rows, None) != ["doc_sha256", "sentence", "body_sha256"]:
+            raise ValueError("最終評価用分割表の列が一致しません")
+        for row in rows:
+            if len(row) != 3:
+                raise ValueError("最終評価用分割表の列数が一致しません")
+            key, ordinal, body_hash = row
+            if (key in locations or not re.fullmatch(r"[1-9][0-9]*", ordinal)
+                    or not all(re.fullmatch(r"[a-f0-9]{64}", value) for value in (key, body_hash))):
+                raise ValueError("最終評価用分割表に不正または重複した値があります")
+            locations[key] = (int(ordinal), body_hash)
+    identifiers = itertools.chain(
+        (f"chat-{file.stem}" for file in (chat / "dialogues").glob("*.json")),
+        livedoor_ids(livedoor),
+    )
+    found = {key: identifier for identifier in identifiers if (key := text_digest(identifier)) in locations}
+    if found.keys() != locations.keys():
+        raise ValueError("公開コーパスの文書 ID が最終評価用分割表と一致しません")
+    wanted = set(found.values())
+    if wanted & previous.keys():
+        raise ValueError("既存の分割と最終評価用の文書 ID が重複しています")
+    documents = indexed(itertools.chain(
+        read_livedoor(livedoor, wanted),
+        read_chat(chat, {identifier for identifier in wanted if identifier.startswith("chat-")}),
+    ), wanted)
+    validate_speaker_disjointness(previous.values(), documents.values())
+    seen_bodies = {
+        sentence_key(body)
+        for document in previous.values()
+        for line in document.lines
+        for body, _ in sentence_parts(line)
+    }
+    selected = {"web": [], "chat": []}
+    for key, (ordinal, body_hash) in locations.items():
+        document = documents[found[key]]
+        domain = document.identifier.partition("-")[0]
+        sentences = eligible_sentences(document, Counter())
+        sentence = next((row for row in sentences if row.ordinal == ordinal), None)
+        if sentence is None:
+            raise ValueError("最終評価用分割表の位置に入力対象の文がありません")
+        if text_digest(sentence.body) != body_hash:
+            raise ValueError("最終評価用分割表の本文のハッシュが一致しません")
+        body_key = sentence_key(sentence.body)
+        if body_key in seen_bodies:
+            raise ValueError("最終評価用の本文が既存の文書または最終評価内で重複しています")
+        seen_bodies.add(body_key)
+        selected[domain].append(sentence)
+    if any(len(sentences) != HOLDOUT_COUNT for sentences in selected.values()):
+        raise ValueError(f"最終評価用の文数が領域ごとに {HOLDOUT_COUNT} 件必要です")
+    return documents, selected
+
+
 def round_robin(groups):
     iterators = deque(map(iter, groups))
     while iterators:
@@ -445,18 +511,32 @@ def output_rows(split, documents, entries, limit, audit, selected_bodies):
             counts["excluded_tune_exact"] = 0
         sentences = sample(subset, limit, counts, tune_bodies)
         audit[domain] = counts
-        categories = Counter()
-        for sentence, tokens in zip(sentences, analyze_sentences(sentences), strict=True):
-            categories[documents[sentence.doc].category] += 1
-            selected_bodies[split].add(sentence.body)
-            units = intents(sentence.body, tokens, entries, counts)
-            counts["units"] += len(units)
-            unsupported = sum(reading == "-" for _, reading in units)
-            counts["unsupported_units"] += unsupported
-            counts["sentences_with_unsupported"] += unsupported > 0
-            for surface, reading in units:
-                yield split, domain, sentence.doc, sentence.ordinal, surface, reading
-        audit[f"{domain}_categories"] = categories
+        selected_bodies[split].update(sentence.body for sentence in sentences)
+        yield from sentence_rows(split, domain, documents, entries, sentences, counts, audit)
+
+
+def sentence_rows(split, domain, documents, entries, sentences, counts, audit):
+    categories = Counter()
+    for sentence, tokens in zip(sentences, analyze_sentences(sentences), strict=True):
+        categories[documents[sentence.doc].category] += 1
+        units = intents(sentence.body, tokens, entries, counts)
+        counts["units"] += len(units)
+        unsupported = sum(reading == "-" for _, reading in units)
+        counts["unsupported_units"] += unsupported
+        counts["sentences_with_unsupported"] += unsupported > 0
+        for surface, reading in units:
+            yield split, domain, sentence.doc, sentence.ordinal, surface, reading
+    audit[f"{domain}_categories"] = categories
+
+
+def holdout_rows(documents, selected, entries, audit):
+    for domain, sentences in selected.items():
+        audit[domain] = Counter(
+            sampled_sentences=len(sentences),
+            sampled_documents=len(sentences),
+            sampled_speakers=len({speaker for sentence in sentences for speaker in documents[sentence.doc].speakers}),
+        )
+        yield from sentence_rows("test", domain, documents, entries, sentences, audit[domain], audit)
 
 
 def write_tsv(path, rows):
@@ -485,8 +565,13 @@ def main():
     parser.add_argument("--write-split-manifest", type=Path, help="既存 TSV から作成する文書分割表")
     parser.add_argument("--dictionary", type=Path, required=True, help="EUC-JP の SKK-JISYO.L")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--count", type=int, default=200, help="分割×ドメインごとの文数")
+    parser.add_argument("--count", type=int, help="既存分割の領域ごとの文数（既定値は 200）")
+    parser.add_argument("--holdout", action="store_true", help="最終評価用の holdout.tsv だけを作成します")
     args = parser.parse_args()
+    if args.holdout and any(value is not None for value in (args.count, args.prior, args.fresh, args.write_split_manifest)):
+        parser.error("--holdout は --count や既存分割表を作成するオプションと併用できません")
+    if args.count is None:
+        args.count = 200
     if args.count <= 0:
         parser.error("--count は正の整数で指定してください")
     if bool(args.prior) != bool(args.fresh) or args.write_split_manifest and not args.prior:
@@ -509,6 +594,20 @@ def main():
             hashes["split_manifest"] = digest(args.split_manifest)
         entries = load_candidates(args.dictionary)
         args.output.mkdir(parents=True, exist_ok=True)
+        if args.holdout:
+            hashes["holdout_manifest"] = digest(HOLDOUT_MANIFEST)
+            previous = partitions["tune"] | partitions["test"]
+            documents, selected = holdout_sentences(HOLDOUT_MANIFEST, previous, args.chat, args.livedoor)
+            path = args.output / "holdout.tsv"
+            audit = {}
+            write_tsv(path, holdout_rows(documents, selected, entries, audit))
+            audit["sha256"] = digest(path)
+            audit["input_sha256"] = hashes
+            audit["count_per_domain"] = HOLDOUT_COUNT
+            (args.output / "holdout-audit.json").write_text(
+                json.dumps(audit, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+            )
+            return
         audit = {"input_sha256": hashes, "count_per_split_domain": args.count}
         selected_bodies = defaultdict(set)
         for split, documents in partitions.items():
