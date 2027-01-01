@@ -32,28 +32,32 @@ class RealisticMeasurementTest(unittest.TestCase):
         current_ranker = benchmark.git_file(head, benchmark.RANKER)
         current_asset = benchmark.git_file(head, benchmark.RESOURCE)
         old_ranker = "// 基準の実装です。\n".encode()
-        old_asset = gzip.compress(b"L\tfixture\n")
+        old_asset = gzip.compress(b"L\tfixture\nL\tsecond\n")
+        vocabulary_baseline = gzip.compress(b"L\tlegacy\n")
         old_commit = "1" * 40
         git_commit = benchmark.git_commit
         git_file = benchmark.git_file
         run = benchmark.subprocess.run
 
         def resolve(revision):
-            return old_commit if revision == "old-ranker" else git_commit(revision)
+            return old_commit if revision == "old-model" else git_commit(revision)
 
         def read_file(commit, path):
             if (commit, path) == (old_commit, benchmark.RANKER):
                 return old_ranker
-            if (commit, path) == (benchmark.BASE, benchmark.RESOURCE):
+            if (commit, path) == (old_commit, benchmark.RESOURCE):
                 return old_asset
+            if (commit, path) == (benchmark.BASE, benchmark.RESOURCE):
+                return vocabulary_baseline
             return git_file(commit, path)
 
-        for ref, expected_base, expected_inputs in (
-            (None, benchmark.BASE, [(current_ranker, old_asset), (current_ranker, current_asset)]),
-            ("old-ranker", old_commit, [(old_ranker, current_asset), (current_ranker, current_asset)]),
-            ("HEAD", head, [(current_ranker, current_asset)] * 2),
+        for ref, expected_base, expected_inputs, stale_apk in (
+            (None, benchmark.BASE, [(current_ranker, vocabulary_baseline), (current_ranker, current_asset)], False),
+            ("old-model", old_commit, [(old_ranker, old_asset), (current_ranker, current_asset)], False),
+            ("HEAD", head, [(current_ranker, current_asset)] * 2, False),
+            ("old-model", old_commit, [(old_ranker, old_asset), (current_ranker, current_asset)], True),
         ):
-            with self.subTest(ref=ref), TemporaryDirectory() as temp:
+            with self.subTest(ref=ref, stale_apk=stale_apk), TemporaryDirectory() as temp:
                 work = Path(temp)
                 dictionary = work / "standard"
                 dictionary.write_bytes(b"standard")
@@ -66,7 +70,8 @@ class RealisticMeasurementTest(unittest.TestCase):
                     app = cwd / "app/build/outputs/apk/benchmark/app-benchmark.apk"
                     app.parent.mkdir(parents=True, exist_ok=True)
                     with ZipFile(app, "w") as apk:
-                        apk.write(cwd / benchmark.RESOURCE, benchmark.ASSET)
+                        asset = old_asset if stale_apk and len(built) == 2 else built[-1][1]
+                        apk.writestr(benchmark.ASSET, asset)
                         for key in DICTIONARIES:
                             apk.write(cwd / "app/src/main/assets" / f"{key}.skk", f"assets/{key}.skk")
                     editor = cwd / "test-editor/build/outputs/apk/debug/test-editor-debug.apk"
@@ -77,33 +82,49 @@ class RealisticMeasurementTest(unittest.TestCase):
                         patch.object(benchmark, "git_file", side_effect=read_file), \
                         patch.object(benchmark.subprocess, "run", side_effect=gradle), \
                         patch.dict(DICTIONARIES, standard=digest(dictionary)), patch("builtins.print"):
-                    baseline_ranker = benchmark.load_baseline_ranker(ref) if ref is not None else None
-                    config = benchmark.build(work, work / "sdk", dictionary, work, baseline_ranker=baseline_ranker)
+                    baseline_model = benchmark.load_baseline_model(ref) if ref is not None else None
+                    if stale_apk:
+                        with self.assertRaisesRegex(ValueError, "APK の語彙または辞書が一致しません: current"):
+                            benchmark.build(work, work / "sdk", dictionary, work, baseline_model=baseline_model)
+                        self.assertEqual(built, expected_inputs)
+                        continue
+                    config = benchmark.build(work, work / "sdk", dictionary, work, baseline_model=baseline_model)
                 self.assertEqual(built, expected_inputs)
                 self.assertEqual(config["base"], expected_base)
                 self.assertEqual(config["commit"], head)
-                self.assertEqual(config["comparison"], "vocabulary" if ref is None else "ranker")
+                self.assertEqual(config["comparison"], "vocabulary" if ref is None else "model")
                 self.assertEqual(list(config["artifacts"]), ["baseline", "current"])
                 for name, (ranker, asset) in zip(config["artifacts"], expected_inputs, strict=True):
                     artifact = config["artifacts"][name]
-                    self.assertEqual(artifact["asset_sha256"], hashlib.sha256(asset).hexdigest())
+                    apk_path = work / f"{name}.apk"
+                    with ZipFile(apk_path) as apk:
+                        self.assertEqual(apk.read(benchmark.ASSET), asset)
+                        self.assertEqual(artifact["asset_sha256"], hashlib.sha256(asset).hexdigest())
+                    self.assertEqual(artifact["apk_sha256"], digest(apk_path))
                     if ref is not None:
+                        expected_commit = expected_base if name == "baseline" else head
+                        self.assertEqual(artifact["asset_commit"], expected_commit)
                         self.assertEqual(artifact["ranker_sha256"], hashlib.sha256(ranker).hexdigest())
-                        self.assertEqual(artifact["ranker_commit"], expected_base if name == "baseline" else head)
+                        self.assertEqual(artifact["ranker_commit"], expected_commit)
+                    else:
+                        self.assertTrue({"asset_commit", "ranker_commit", "ranker_sha256"}.isdisjoint(artifact))
 
-    def test_ranker_revision_must_identify_a_commit(self):
+    def test_model_revision_must_identify_a_commit(self):
         for revision in ("--help", f"HEAD:{benchmark.RANKER}"):
             with self.subTest(revision=revision), self.assertRaises(ValueError):
                 benchmark.git_commit(revision)
 
     def test_cli_rejects_invalid_baseline_before_creating_report(self):
-        for ref, message in (("HEAD:missing-ranker.kt", "コミットを特定できません"),
-                             ("HEAD", "ファイルを読み取れません")):
-            with self.subTest(ref=ref), TemporaryDirectory() as temp:
+        for ref, field, path, message in (
+            ("HEAD:missing-ranker.kt", "RANKER", benchmark.RANKER, "コミットを特定できません"),
+            ("HEAD", "RANKER", Path("missing-ranker.kt"), "ファイルを読み取れません: missing-ranker.kt"),
+            ("HEAD", "RESOURCE", Path("missing-model.tsv.gz"), "ファイルを読み取れません: missing-model.tsv.gz"),
+        ):
+            with self.subTest(ref=ref, field=field), TemporaryDirectory() as temp:
                 report = Path(temp) / "report"
                 argv = ["run.py", "--sdk", "sdk", "--build-sdk", "sdk", "--dictionary", "dict",
-                        "--report", str(report), "--baseline-ranker", ref]
-                with patch.object(sys, "argv", argv), patch.object(benchmark, "RANKER", Path("missing-ranker.kt")), \
+                        "--report", str(report), "--baseline-model", ref]
+                with patch.object(sys, "argv", argv), patch.object(benchmark, field, path), \
                         redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
                     main()
                 self.assertEqual(error.exception.code, 2)

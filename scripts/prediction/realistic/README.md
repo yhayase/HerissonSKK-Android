@@ -14,7 +14,7 @@ python3 scripts/prediction/realistic/run.py \
 
 既定では 2 モデル × 2 配列 × 2 打鍵間隔（80、200 ms）× 3 回の計 24 試行です。動作確認だけなら `--gap 80 --repetitions 1` で 4 試行に絞れます。エミュレーターのポートは既定で 5564 です。競合する場合は `--port` で 5554〜5584 の空いている偶数ポートを指定します。AVD とビルドで一時領域を使うため、空きが少ない場合は実行前に十分な容量のディレクトリーを `TMPDIR` に指定します。
 
-`--baseline-ranker 19e9322dd0bbab3a289d0926c67d55be895399c7` を追加すると、#77 の `ScreenPredictionRanker.kt` とコミット済み HEAD の同ファイルを比べます。指定したコミットのファイルは一時コピーの `baseline` にだけ適用し、両方の APK で HEAD の内蔵語彙と同じ辞書を使います。指定するコミットはローカルに必要です。両方に同じ順位付けを使う反復試験も実行できます。順位付けを比較した場合、`config.json` に各 APK に使った順位付けのコミットと SHA-256 を記録します。
+`--baseline-model 19e9322dd0bbab3a289d0926c67d55be895399c7` を追加すると、`baseline` に #77 の、`current` にコミット済み HEAD の `ScreenPredictionRanker.kt` と内蔵語彙 `screen-v1.tsv.gz` を組み込みます。両方の APK の残りのコードは HEAD から取得し、同じ測定パッチと辞書を使います。指定するコミットはローカルに必要です。基準の順位付けと語彙を組み込んだ状態で HEAD の呼び出し側や関連クラスが動作することが前提です。`--baseline-model HEAD` で同じモデルを使った反復試験も実行できます。このモードでは `config.json` の `comparison` は `model` になり、各 APK の順位付けと語彙の出典コミットと SHA-256 を記録します。
 
 [共通の測定パッチ](../extended-prediction-measurement.patch)、[日常文のシナリオ](scenario.patch)、[辞書の準備と検証](RealProbe.kt)は作業ツリーから読み、一時コピーだけに適用します。辞書入りの benchmark APK とテストエディターを [固定版の実行スクリプト](../../run-pinned-android-e2e.py)で専用 adb サーバーと使い捨て Android 11 エミュレーターにインストールします。終了時に APK と AVD を破棄します。
 

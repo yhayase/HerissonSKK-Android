@@ -42,9 +42,9 @@ def git_file(commit, path):
         raise ValueError(f"{commit} からファイルを読み取れません: {path}") from error
 
 
-def load_baseline_ranker(revision):
+def load_baseline_model(revision):
     commit = git_commit(revision)
-    return commit, git_file(commit, RANKER)
+    return commit, {path: git_file(commit, path) for path in (RANKER, RESOURCE)}
 
 
 def prepare(source):
@@ -68,9 +68,9 @@ def prepare(source):
     return provenance
 
 
-def build(work, sdk, dictionary, report, baseline_ranker=None):
-    compare_ranker = baseline_ranker is not None
-    baseline, baseline_source = baseline_ranker if compare_ranker else (BASE, git_file(BASE, RESOURCE))
+def build(work, sdk, dictionary, report, baseline_model=None):
+    compare_model = baseline_model is not None
+    baseline, baseline_files = baseline_model if compare_model else (BASE, {RESOURCE: git_file(BASE, RESOURCE)})
     source = work / "source"
     source.mkdir()
     provenance = prepare(source)
@@ -83,19 +83,20 @@ def build(work, sdk, dictionary, report, baseline_ranker=None):
         if digest(target) != DICTIONARIES[key]:
             raise ValueError(f"辞書の SHA-256 が一致しません: {key}")
 
-    comparison_path = RANKER if compare_ranker else RESOURCE
-    target = source / comparison_path
     current = provenance["commit"]
+    current_files = ({path: git_file(current, path) for path in baseline_files} if compare_model
+                     else {RESOURCE: (source / RESOURCE).read_bytes()})
     variants = {
-        "baseline": baseline_source,
-        "current": git_file(current, RANKER) if compare_ranker else target.read_bytes(),
+        "baseline": (baseline, baseline_files),
+        "current": (current, current_files),
     }
     artifacts = {}
     env = dict(os.environ, ANDROID_HOME=str(sdk), ANDROID_SDK_ROOT=str(sdk))
-    for name, variant in variants.items():
+    for name, (commit, files) in variants.items():
         print(f"測定用 APK を作成します: {name}", flush=True)
-        target.write_bytes(variant)
-        data = (source / RESOURCE).read_bytes()
+        for path, data in files.items():
+            (source / path).write_bytes(data)
+        data = files[RESOURCE]
         with (report / f"{name}-gradle.log").open("w") as log:
             subprocess.run([source / "gradlew", ":app:assembleBenchmark", ":test-editor:assembleDebug", "--offline"],
                            cwd=source, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
@@ -110,10 +111,10 @@ def build(work, sdk, dictionary, report, baseline_ranker=None):
             "words": sum(line.startswith(b"L\t") for line in gzip.decompress(data).splitlines()),
             "apk_sha256": digest(app), "apk_bytes": app.stat().st_size,
         }
-        if compare_ranker:
-            artifacts[name].update(ranker_commit=baseline if name == "baseline" else current,
-                                   ranker_sha256=hashlib.sha256(variant).hexdigest())
+        if compare_model:
+            artifacts[name].update(asset_commit=commit, ranker_commit=commit,
+                                   ranker_sha256=hashlib.sha256(files[RANKER]).hexdigest())
     editor = work / "editor.apk"
     shutil.copyfile(source / "test-editor/build/outputs/apk/debug/test-editor-debug.apk", editor)
-    return {**provenance, "base": baseline, "comparison": "ranker" if compare_ranker else "vocabulary",
+    return {**provenance, "base": baseline, "comparison": "model" if compare_model else "vocabulary",
             "artifacts": artifacts, "dictionaries": DICTIONARIES, "editor_sha256": digest(editor)}
