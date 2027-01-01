@@ -10,7 +10,6 @@ import hashlib
 import io
 import itertools
 import json
-import math
 import os
 from pathlib import Path
 import subprocess
@@ -35,18 +34,10 @@ POOL_VERSION = 2
 SUPPORT_VERSION = 2
 HERE = Path(__file__).resolve().parent
 SUPPORT_MANIFESTS = ("corpus-splits.tsv", "corpus-holdout.tsv", "corpus-holdout-fresh.tsv")
-MAX_CHUNKS = phrase.MAX_CHUNKS + 3
 MIN_COUNT = 25_000
 MAX_LENGTH = 6
-# ScreenPredictionRanker の読み込み上限に合わせます。
-MAX_WORDS = 13_032
 HEAD_ROLES = frozenset({"verb", "adj", "aux", "te", "verbal_noun"})
 ARCHAIC = ("文語", "上二", "下二", "四段")
-CONFIG_KEYS = frozenset({
-    "inventoryMinCount", "inventoryMinAssociation", "inventoryMaxParts",
-    "inventoryMaxLength", "inventoryMaxChunks", "inventoryMinDocuments", "inventorySupportWeight",
-    "inventoryTransitionMinCount", "inventoryTransitionScale", "inventoryRetainC",
-})
 
 
 @dataclass(frozen=True)
@@ -409,128 +400,71 @@ class AssetFactory:
         base = base_path.read_bytes()
         if hashlib.sha256(base).hexdigest() != pool["base_sha256"]:
             raise ValueError("基準 C と連語候補の SHA-256 が一致しません")
-        self.c_blob = base
-        self.c_words, self.c_transitions = screen.read_base(io.BytesIO(base))
-        self.c_chunks = {surface for (_, surface), (kind, _, _) in self.c_words.items() if kind == "chunk"}
+        c_words, _ = screen.read_base(io.BytesIO(base))
+        c_chunks = {surface: entry for (_, surface), entry in c_words.items() if entry[0] == "chunk"}
+        self.c_chunks = c_chunks.keys()
         self.prior_blob = prior = prior_path.read_bytes() if prior_path is not None else phrase.git_asset(phrase.BASE_COMMIT)
         if hashlib.sha256(prior).hexdigest() != phrase.BASE_SHA256:
             raise ValueError("連語追加前の資産が SHA-256 で一致しません")
         self.prior_words, self.prior_transitions = screen.read_base(io.BytesIO(prior))
-        self.candidates = pool["candidates"]
+
+        counts = Counter()
+        self.successors = defaultdict(Counter)
+        for entry in pool["candidates"]:
+            surface = entry["surface"]
+            counts[surface] = max(counts[surface], entry["count"])
+            for context, count in entry["successors"].items():
+                row = self.successors[surface]
+                row[context] = max(row[context], count)
+
+        # 集計にない基準 C の表記には、配布資産に記録された語彙の値を使います。
+        self.entries = dict(c_chunks)
+        for surface, count in counts.items():
+            frequency = max(1, min(phrase.MAX_FREQUENCY, round(count / phrase.COUNT_SCALE)))
+            self.entries[surface] = ("chunk", frequency, 0)
+        self.surfaces = tuple(sorted(self.entries))
 
     def write(self, path, config):
-        min_count = config["inventoryMinCount"]
-        min_association = config["inventoryMinAssociation"]
-        max_parts = config["inventoryMaxParts"]
-        max_length = config["inventoryMaxLength"]
-        max_chunks = config["inventoryMaxChunks"]
-        min_documents = config.get("inventoryMinDocuments", 0)
-        support_weight = config.get("inventorySupportWeight", 0.0)
-        min_transition = config.get("inventoryTransitionMinCount", phrase.MIN_ANCHOR_COUNT)
-        transition_scale = config.get("inventoryTransitionScale", 1.0)
-        retain_c = config.get("inventoryRetainC", False)
-        retained = self.c_chunks if retain_c else set()
-        if (not MIN_COUNT <= min_count or not 0 <= min_association <= 1 or not 1 <= max_parts <= 3
-                or not 2 <= max_length <= MAX_LENGTH or not len(retained) <= max_chunks <= MAX_CHUNKS
-                or min_documents < 0 or not 0 <= support_weight <= 1
-                or min_transition < phrase.MIN_ANCHOR_COUNT or not 0 <= transition_scale <= 2):
+        min_transition = config["inventoryTransitionMinCount"]
+        transition_scale = config["inventoryTransitionScale"]
+        if min_transition < phrase.MIN_ANCHOR_COUNT or not 0 <= transition_scale <= 2:
             raise ValueError("連語候補を選ぶ試行設定が範囲外です")
-        base_words = self.c_words if retain_c else self.prior_words
-        base_transitions = self.c_transitions if retain_c else self.prior_transitions
-        available_words = MAX_WORDS - len(base_words)
-        eligible = sorted(
-            (entry for entry in self.candidates
-             if entry["surface"] not in retained and entry["count"] >= min_count
-             and entry["association"] >= min_association and entry["documents"] >= min_documents
-             and len(entry["parts"]) <= max_parts and len(entry["surface"]) <= max_length),
-            key=lambda entry: (
-                -(math.log(entry["count"]) + support_weight * math.log1p(entry["documents"])),
-                -entry["association"], entry["parts"],
-            ),
-        )
-        selected, successors = {}, defaultdict(Counter)
-        for entry in eligible:
-            surface = entry["surface"]
-            if surface not in selected:
-                if len(selected) + len(retained) == max_chunks:
-                    continue
-                if (surface, surface) not in base_words:
-                    if not available_words:
-                        continue
-                    available_words -= 1
-                selected[surface] = entry["count"]
-            for context, count in entry["successors"].items():
-                if count >= min_transition:
-                    key = surface, surface
-                    successors[context][key] = max(successors[context][key], count)
+        choices = {surface: config[f"phrase_{surface}"] for surface in self.surfaces}
+        if any(type(selected) is not bool for selected in choices.values()):
+            raise ValueError("連語候補の選択には真偽値を指定してください")
+        chunks = {surface for surface, selected in choices.items() if selected}
 
-        words = dict(base_words)
-        for surface, count in selected.items():
+        words = self.prior_words.copy()
+        transitions = self.prior_transitions.copy()
+        for surface in chunks:
             if not 2 <= len(surface) <= MAX_LENGTH or not phrase.HIRAGANA.fullmatch(surface):
                 raise ValueError(f"連語候補の表記が不正です [{surface}]")
             key = surface, surface
             original = words.get(key)
-            frequency, opening = original[1:] if original else (
-                max(1, min(phrase.MAX_FREQUENCY, round(count / phrase.COUNT_SCALE))), 0,
-            )
-            words[key] = ("chunk", frequency, opening)
-        if len(words) > MAX_WORDS:
-            raise ValueError("語彙数が配布資産の上限を超えています")
+            words[key] = ("chunk", *original[1:]) if original else self.entries[surface]
 
-        ranked = sorted(
-            (-count, context, key)
-            for context, row in successors.items() for key, count in row.items()
-        )
-        capacity = Counter({context: len(targets) for context, targets in base_transitions.items()}) if retain_c else Counter()
-        contexts = set(base_transitions)
-        updates = []
-        for count, context, key in ranked:
-            prior = base_transitions.get(context, {})
-            weight = min(100, round(-count * transition_scale / phrase.COUNT_SCALE))
-            if not weight or retain_c and key in prior or capacity[context] >= screen.MAX_NEXT:
-                continue
-            if context not in contexts and len(contexts) == screen.MAX_CONTEXTS:
-                continue
-            contexts.add(context)
-            capacity[context] += 1
-            updates.append((context, key, max(weight, prior.get(key, 0))))
+        additions = defaultdict(dict)
+        for surface in chunks:
+            key = surface, surface
+            for context, count in self.successors.get(surface, {}).items():
+                if count >= min_transition:
+                    weight = min(100, round(count * transition_scale / phrase.COUNT_SCALE))
+                    if weight:
+                        prior = self.prior_transitions.get(context, {})
+                        additions[context][key] = max(weight, prior.get(key, 0))
 
-        def compile_prefix(size):
-            additions = defaultdict(dict)
-            for context, key, weight in updates[:size]:
-                additions[context][key] = weight
-            transitions = dict(base_transitions)
-            for context, targets in additions.items():
-                prior = base_transitions.get(context, {})
-                # 自由選択では追加遷移を優先し、空いた枠を元の重みが高い順に埋めます。
-                remaining = sorted(prior.keys() - targets.keys(), key=lambda key: (-prior[key], key))
-                targets.update((key, prior[key]) for key in remaining[:screen.MAX_NEXT - len(targets)])
-                transitions[context] = targets
+        for context, targets in additions.items():
+            transitions[context] = {**transitions.get(context, {}), **targets}
+
+        if chunks:
             data, contexts, rows = screen.model_text(words, transitions)
-            return gzip.compress(data, compresslevel=9, mtime=0), contexts, rows
-
-        if selected:
-            blob, contexts, rows = compile_prefix(len(updates))
+            blob = gzip.compress(data, compresslevel=9, mtime=0)
         else:
-            blob = self.c_blob if retain_c else self.prior_blob
-            contexts, rows = len(base_transitions), sum(map(len, base_transitions.values()))
-        if len(blob) > phrase.MAX_COMPRESSED_BYTES:
-            blob, contexts, rows = compile_prefix(0)
-            if len(blob) > phrase.MAX_COMPRESSED_BYTES:
-                raise ValueError("語彙と既存の遷移が圧縮資産の上限を超えています")
-            left, right = 1, len(updates) - 1
-            while left <= right:
-                middle = (left + right) // 2
-                candidate = compile_prefix(middle)
-                if len(candidate[0]) <= phrase.MAX_COMPRESSED_BYTES:
-                    blob, contexts, rows = candidate
-                    left = middle + 1
-                else:
-                    right = middle - 1
+            blob = self.prior_blob
+            contexts, rows = len(transitions), sum(map(len, transitions.values()))
 
         with path.open("xb") as stream:
             stream.write(blob)
-        chunks = selected.keys() | retained
         return {
             "chunks": sorted(chunks),
             "added_chunks": sorted(chunks - self.c_chunks),

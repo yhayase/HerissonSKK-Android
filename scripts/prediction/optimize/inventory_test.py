@@ -1,7 +1,6 @@
 import csv
 import gzip
 import hashlib
-import io
 import lzma
 from pathlib import Path
 import tempfile
@@ -94,104 +93,142 @@ class InventoryTest(unittest.TestCase):
         for tokens in (spaced, boundary, particle):
             self.assertEqual([], list(inventory.observe_tokens(tokens, parts)))
 
-    def test_generation_retains_c_only_in_expansion_and_preserves_bounds(self):
-        before = {("ます", "ます"): ("aux", 50, 7), ("できる", "できる"): ("hira", 10, 0)}
-        context = "s:でき"
-        original = {context: {("ます", "ます"): 1}}
-        c_words = {
-            **before,
+
+class AssetFactoryTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.context = "s:でき"
+        self.words = {("ます", "ます"): ("aux", 50, 7), ("に", "に"): ("particle", 30, 0)}
+        self.transitions = {self.context: {("ます", "ます"): 5, ("に", "に"): 1}}
+        self.prior = self.root / "prior.gz"
+        self.prior.write_bytes(model(self.words, self.transitions))
+        digest = hashlib.sha256(self.prior.read_bytes()).hexdigest()
+        self.enterContext(patch.object(inventory.phrase, "BASE_SHA256", digest))
+        self.base = self.root / "C.gz"
+        self.base.write_bytes(model({
+            **self.words,
             ("ます", "ます"): ("chunk", 50, 7),
             ("ました", "ました"): ("chunk", 20, 0),
+            ("である", "である"): ("chunk", 3_000, 0),
+        }, {
+            self.context: {**self.transitions[self.context], ("ました", "ました"): 3},
+        }))
+        self.pool = {
+            "base_sha256": hashlib.sha256(self.base.read_bytes()).hexdigest(),
+            "candidates": [
+                {"surface": "ました", "count": 500_000, "successors": {self.context: 150_000}},
+                {"surface": "ます", "count": 100_000, "successors": {self.context: 100_000}},
+                {"surface": "できそう", "count": 70_000, "successors": {}},
+                {"surface": "ました", "count": 400_000, "successors": {
+                    self.context: 200_000, "s:言い": 160_000,
+                }},
+                {"surface": "できた", "count": 300_000, "successors": {}},
+            ],
         }
-        c_transitions = {context: {**original[context], ("ました", "ました"): 3}}
-        base = model(c_words, c_transitions)
-        prior = model(before, original)
-        candidates = [
-            {"surface": "ました", "parts": ["まし", "た"], "count": 900_000,
-             "association": 0.2, "documents": 4, "successors": {context: 200_000}},
-            {"surface": "できそう", "parts": ["でき", "そう"], "count": 70_000,
-             "association": 0.3, "documents": 0, "successors": {}},
-            {"surface": "できた", "parts": ["でき", "た"], "count": 300_000,
-             "association": 0.1, "documents": 20, "successors": {context: 150_000}},
-        ]
-        pool = {"base_sha256": hashlib.sha256(base).hexdigest(), "candidates": candidates}
-        config = {
-            "inventoryMinCount": 25_000, "inventoryMinAssociation": 0,
-            "inventoryMaxParts": 3, "inventoryMaxLength": 6, "inventoryMaxChunks": 1,
-        }
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch.object(inventory.phrase, "git_asset", return_value=prior),
-            patch.object(inventory.phrase, "BASE_SHA256", hashlib.sha256(prior).hexdigest()),
-            patch.object(inventory, "MAX_WORDS", 4),
-        ):
-            root = Path(directory)
-            c_path = root / "C.gz"
-            c_path.write_bytes(base)
-            factory = inventory.AssetFactory(c_path, pool)
-            shrink = factory.write(root / "shrink.gz", {**config, "inventoryMaxChunks": 0})
-            self.assertEqual(["ました", "ます"], shrink["removed_chunks"])
-            self.assertEqual((before, original), inventory.screen.read_base(root / "shrink.gz"))
-            selected = factory.write(root / "selected.gz", {**config, "inventoryMinDocuments": 5})
-            self.assertEqual(["できた"], selected["chunks"])
-            weighted = factory.write(root / "weighted.gz", {**config, "inventorySupportWeight": 1})
-            self.assertEqual(["できた"], weighted["chunks"])
 
-            expansion = {**config, "inventoryRetainC": True, "inventoryMaxChunks": 4}
-            first = factory.write(root / "expand.gz", expansion)
-            second = factory.write(root / "repeat.gz", expansion)
-            self.assertEqual(first, second)
-            self.assertEqual(["できた"], first["added_chunks"])
-            self.assertEqual([], first["removed_chunks"])
-            self.assertEqual(4, first["words"])
-            words, transitions = inventory.screen.read_base(root / "expand.gz")
-            self.assertEqual(c_words, {key: words[key] for key in c_words})
-            self.assertEqual(c_transitions[context], {key: transitions[context][key] for key in c_transitions[context]})
-            self.assertGreater(transitions[context]["できた", "できた"], 0)
+    def factory(self):
+        return inventory.AssetFactory(self.base, self.pool, prior_path=self.prior)
 
-            no_edges = factory.write(root / "noedges.gz", {**expansion, "inventoryTransitionMinCount": 200_000})
-            self.assertEqual(first["chunks"], no_edges["chunks"])
-            self.assertEqual(c_transitions, inventory.screen.read_base(root / "noedges.gz")[1])
-            self.assertEqual((c_words, c_transitions), inventory.screen.read_base(io.BytesIO(c_path.read_bytes())))
+    def config(self, *surfaces, minimum=100_000, scale=1.0):
+        return {
+            "inventoryTransitionMinCount": minimum,
+            "inventoryTransitionScale": scale,
+            **{f"phrase_{surface}": surface in surfaces for surface in self.factory().surfaces},
+        }
 
-    def test_free_selection_can_replace_weak_full_row_and_zero_scale_keeps_base(self):
-        context = "s:でき"
-        prior_words = {
-            ("ます", "ます"): ("aux", 50, 0),
-            ("に", "に"): ("particle", 30, 0),
-        }
-        prior_row = {("ます", "ます"): 5, ("に", "に"): 1}
-        prior = model(prior_words, {context: prior_row})
-        pool = {
-            "base_sha256": hashlib.sha256(prior).hexdigest(),
-            "candidates": [{
-                "surface": "ました", "parts": ["まし", "た"], "count": 500_000,
-                "association": 0.1, "documents": 0, "successors": {context: 150_000},
-            }],
-        }
-        config = {
-            "inventoryMinCount": 25_000, "inventoryMinAssociation": 0,
-            "inventoryMaxParts": 3, "inventoryMaxLength": 6, "inventoryMaxChunks": 1,
-        }
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch.object(inventory.phrase, "git_asset", return_value=prior),
-            patch.object(inventory.phrase, "BASE_SHA256", hashlib.sha256(prior).hexdigest()),
-            patch.object(inventory.screen, "MAX_NEXT", 2),
-        ):
-            root = Path(directory)
-            base = root / "C.gz"
-            base.write_bytes(prior)
-            factory = inventory.AssetFactory(base, pool)
-            normal, retain, no_edges = root / "normal.gz", root / "retain.gz", root / "noedges.gz"
-            factory.write(normal, config)
-            factory.write(retain, {**config, "inventoryRetainC": True})
-            factory.write(no_edges, {**config, "inventoryTransitionScale": 0})
-            row = inventory.screen.read_base(normal)[1][context]
-            self.assertEqual({("ました", "ました"), ("ます", "ます")}, set(row))
-            self.assertEqual(prior_row, inventory.screen.read_base(retain)[1][context])
-            self.assertEqual(prior_row, inventory.screen.read_base(no_edges)[1][context])
+    def test_empty_selection_is_original_asset_and_each_surface_can_be_selected(self):
+        factory = self.factory()
+        self.assertEqual(("である", "できそう", "できた", "ました", "ます"), factory.surfaces)
+        empty = self.root / "empty.gz"
+        stats = factory.write(empty, self.config())
+        self.assertEqual(self.prior.read_bytes(), empty.read_bytes())
+        self.assertEqual([], stats["chunks"])
+        self.assertEqual(["である", "ました", "ます"], stats["removed_chunks"])
 
+        for surface in factory.surfaces:
+            with self.subTest(surface=surface):
+                path = self.root / f"{surface}.gz"
+                stats = factory.write(path, self.config(surface))
+                self.assertEqual([surface], stats["chunks"])
+                words, transitions = inventory.screen.read_base(path)
+                key = surface, surface
+                self.assertEqual({key}, {key for key, entry in words.items() if entry[0] == "chunk"})
+                self.assertEqual(self.words.keys() - {key}, words.keys() - {key})
+                if surface == "である":
+                    self.assertEqual(("chunk", 3_000, 0), words[key])
+                    self.assertEqual(self.transitions, transitions)
+                if surface == "ます":
+                    self.assertEqual(("chunk", 50, 7), words[key])
+
+    def test_split_counts_use_maximum_without_replacing_rows(self):
+        path = self.root / "merged.gz"
+        config = self.config("ました")
+        stats = self.factory().write(path, config)
+        self.assertEqual(self.config("ました"), config)
+        self.assertEqual(["ました"], stats["chunks"])
+        self.assertEqual(3, stats["words"])
+        self.assertEqual(4, stats["transitions"])
+        words, transitions = inventory.screen.read_base(path)
+        key = "ました", "ました"
+        self.assertEqual(("chunk", 32, 0), words[key])
+        self.assertEqual({
+            self.context: {**self.transitions[self.context], key: 13},
+            "s:言い": {key: 10},
+        }, transitions)
+
+    def test_only_explicit_transition_settings_are_applied(self):
+        factory = self.factory()
+        key = "ました", "ました"
+        low = self.root / "low.gz"
+        high = self.root / "high.gz"
+        off = self.root / "off.gz"
+        factory.write(low, self.config("ました", minimum=200_000, scale=0.5))
+        factory.write(high, self.config("ました", scale=2))
+        factory.write(off, self.config("ました", scale=0))
+        self.assertEqual({
+            self.context: {**self.transitions[self.context], key: 6},
+        }, inventory.screen.read_base(low)[1])
+        self.assertEqual({
+            self.context: {**self.transitions[self.context], key: 25},
+            "s:言い": {key: 20},
+        }, inventory.screen.read_base(high)[1])
+        self.assertEqual(self.transitions, inventory.screen.read_base(off)[1])
+
+        missing = self.config("ました")
+        del missing["inventoryTransitionMinCount"]
+        with self.assertRaises(KeyError):
+            factory.write(self.root / "missing.gz", missing)
+
+    def test_all_surface_choices_and_transitions_are_emitted(self):
+        extra = [chr(0x3041 + index) + "た" for index in range(45)]
+        self.pool["candidates"].extend({
+            "surface": surface, "count": 200_000,
+            "successors": {self.context: 100_000, f"s:{surface}": 100_000},
+        } for surface in extra)
+        factory = self.factory()
+        path = self.root / "all.gz"
+        stats = factory.write(path, self.config(*factory.surfaces))
+        words, transitions = inventory.screen.read_base(path)
+        self.assertEqual(list(factory.surfaces), stats["chunks"])
+        self.assertEqual(50, len(stats["chunks"]))
+        self.assertEqual(51, len(words))
+        keys = {(surface, surface) for surface in extra}
+        self.assertEqual(keys | {("ました", "ました")} | self.transitions[self.context].keys(),
+                         transitions[self.context].keys())
+        for surface in extra:
+            self.assertEqual({(surface, surface): 6}, transitions[f"s:{surface}"])
+
+    def test_surface_choices_require_explicit_booleans(self):
+        path = self.root / "invalid.gz"
+        config = self.config()
+        del config["phrase_である"]
+        with self.assertRaises(KeyError):
+            self.factory().write(path, config)
+        with self.assertRaisesRegex(ValueError, "真偽値"):
+            self.factory().write(path, {**config, "phrase_である": 1})
+        self.assertFalse(path.exists())
 
 if __name__ == "__main__":
     unittest.main()

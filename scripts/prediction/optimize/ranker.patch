@@ -12,7 +12,7 @@
      override fun predictionHistory(prefix: String, previousWord: String?, exact: Boolean) =
 --- /dev/null
 +++ b/core/src/main/kotlin/se/haya/skk/core/ScreenPredictionExperiment.kt
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,96 @@
 +package se.haya.skk.core
 +
 +import java.io.File
@@ -31,9 +31,6 @@
 +    }?.canonicalFile
 +    val append = flag("append", true)
 +    val promotion = flag("promotion", true)
-+    val chunkMinFrequency = integer("chunkMinFrequency", 0, 0..Int.MAX_VALUE)
-+    val chunkMaxLength = integer("chunkMaxLength", 6, 2..6)
-+    val keepLowFrequencyWords = flag("keepLowFrequencyWords", true)
 +    val weakSlots = integer("weakSlots", 1, 0..4)
 +    val strongSlots = integer("strongSlots", 3, 0..4)
 +    val weakCount = integer("weakCount", 8, 1..Int.MAX_VALUE)
@@ -289,39 +286,9 @@
          val available = (minOf(FIRST_PAGE_SIZE, ranked.size) - 1 downTo 0).filter {
              ranked[it].protectedPosition == null && ranked[it] !in selected
          }
-@@ -346,7 +396,54 @@
-         return matches.sortedByDescending { words[it].frequency }
+@@ -347,11 +397,27 @@
      }
 
-+    private fun withExperiment(configuration: ScreenPredictionExperiment): ScreenPredictionRanker {
-+        if (configuration.chunkMinFrequency == 0 && configuration.chunkMaxLength == 6) {
-+            return ScreenPredictionRanker(words, ids, transitions, configuration)
-+        }
-+        val selected = ArrayList<Word>(words.size)
-+        val selectedIds = HashMap<HistoryTerm, Int>(ids.size)
-+        val remap = IntArray(words.size) { -1 }
-+        for ((id, word) in words.withIndex()) {
-+            val masked = word.chunk && (word.frequency < configuration.chunkMinFrequency ||
-+                word.term.reading.length > configuration.chunkMaxLength)
-+            if (masked && !configuration.keepLowFrequencyWords) continue
-+            remap[id] = selected.size
-+            selectedIds[word.term] = selected.size
-+            selected += if (masked) word.copy(chunk = false) else word
-+        }
-+        val rows = if (selected.size == words.size) transitions else transitions.mapValues { (_, row) ->
-+            buildList {
-+                for (index in row.indices step 2) {
-+                    val target = remap[row[index]]
-+                    if (target >= 0) {
-+                        add(target)
-+                        add(row[index + 1])
-+                    }
-+                }
-+            }.toIntArray()
-+        }
-+        return ScreenPredictionRanker(selected, selectedIds, rows, configuration)
-+    }
-+
      companion object {
 +        // 設定の切り替えと配列ごとの計測は、一つのリプレイ JVM 内で直列に行います。
 +        private val experimentBase by lazy(::load)
@@ -333,7 +300,8 @@
 +        fun loadExperiment(config: File?): ScreenPredictionRanker {
 +            val configuration = ScreenPredictionExperiment(config)
 +            val asset = configuration.asset?.inputStream()?.use(::read) ?: experimentBase
-+            return asset.withExperiment(configuration).also { experimentRanker = it }
++            return ScreenPredictionRanker(asset.words, asset.ids, asset.transitions, configuration)
++                .also { experimentRanker = it }
 +        }
 +
 +        @JvmStatic
@@ -343,7 +311,53 @@
 +
          private const val ASSET = "/se/haya/skk/core/prediction/screen-v1.tsv.gz"
          private const val FIRST_PAGE_SIZE = 4
-         private const val MAX_WORDS = 13_032
+-        private const val MAX_WORDS = 13_032
+-        private const val MAX_CONTEXTS = 20_000
+-        private const val MAX_TRANSITIONS = 12
+         private val kinds = setOf("kanji", "hira", "kata", "particle", "aux", "conjunction", "punct", "chunk")
+         private val termOrder = compareBy<HistoryTerm, String>(CODE_POINT_ORDER) { it.reading }
+             .thenBy(CODE_POINT_ORDER) { it.surface }
+@@ -370,12 +436,11 @@
+             val ids = HashMap<HistoryTerm, Int>()
+             val contexts = HashMap<String, IntArray>()
+             var key = ""
+-            val row = IntArray(MAX_TRANSITIONS * 2)
+-            var size = 0
++            val row = ArrayList<Int>()
+             fun finishContext() {
+-                if (size == 0) return
+-                checkAsset(contexts.size < MAX_CONTEXTS && contexts.put(key, row.copyOf(size)) == null)
+-                size = 0
++                if (row.isEmpty()) return
++                checkAsset(contexts.put(key, row.toIntArray()) == null)
++                row.clear()
+             }
+             GZIPInputStream(source).bufferedReader(Charsets.UTF_8).use { reader ->
+                 checkAsset(reader.readLine() == "screen-prediction\t1")
+@@ -386,7 +451,7 @@
+                     val fields = line.split('\t')
+                     when (fields.first()) {
+                         "L" -> {
+-                            checkAsset(fields.size == 6 && words.size < MAX_WORDS && key.isEmpty())
++                            checkAsset(fields.size == 6 && key.isEmpty())
+                             val term = HistoryTerm(fields[1], fields[2])
+                             checkAsset(fields[3] in kinds &&
+                                 (words.isEmpty() || termOrder.compare(words.last().term, term) < 0))
+@@ -402,10 +467,11 @@
+                                 finishContext()
+                                 key = fields[1]
+                             }
+-                            checkAsset(size < row.size && (key.startsWith("a:") || key.startsWith("s:")))
+-                            row[size++] = ids[HistoryTerm(fields[2], fields[3])]
++                            checkAsset(key.startsWith("a:") || key.startsWith("s:"))
++                            val target = ids[HistoryTerm(fields[2], fields[3])]
+                                 ?: throw IOException("画面予測の遷移先が語彙にありません")
+-                            row[size++] = count(fields[4])
++                            row.add(target)
++                            row.add(count(fields[4]))
+                         }
+                         else -> checkAsset(false)
+                     }
 --- a/core/src/test/kotlin/se/haya/skk/core/ScreenPredictionRankerTest.kt
 +++ b/core/src/test/kotlin/se/haya/skk/core/ScreenPredictionRankerTest.kt
 @@ -18,6 +18,18 @@
