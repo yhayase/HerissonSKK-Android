@@ -405,14 +405,14 @@ def load_pool(path):
 
 
 class AssetFactory:
-    def __init__(self, base_path, pool):
+    def __init__(self, base_path, pool, *, prior_path=None):
         base = base_path.read_bytes()
         if hashlib.sha256(base).hexdigest() != pool["base_sha256"]:
             raise ValueError("基準 C と連語候補の SHA-256 が一致しません")
         self.c_blob = base
         self.c_words, self.c_transitions = screen.read_base(io.BytesIO(base))
         self.c_chunks = {surface for (_, surface), (kind, _, _) in self.c_words.items() if kind == "chunk"}
-        self.prior_blob = prior = phrase.git_asset(phrase.BASE_COMMIT)
+        self.prior_blob = prior = prior_path.read_bytes() if prior_path is not None else phrase.git_asset(phrase.BASE_COMMIT)
         if hashlib.sha256(prior).hexdigest() != phrase.BASE_SHA256:
             raise ValueError("連語追加前の資産が SHA-256 で一致しません")
         self.prior_words, self.prior_transitions = screen.read_base(io.BytesIO(prior))

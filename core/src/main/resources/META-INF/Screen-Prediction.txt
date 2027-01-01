@@ -12,7 +12,19 @@ https://www.s-yata.jp/corpus/nwc2010/ngrams/
 出現回数1,000以上の1〜3-gram からカタカナの語彙と確定語の直後に続く語の集計を選び、青空文庫の基礎資産と同じ尺度に換算して収録しています。2・3-gram からは、短いかな連接と、入力の文脈から短いかな連接への遷移も集計して収録しています。使用した集計ファイルは 1gms/1gm-0000.xz、2gms/2gm-0000.xz、3gms/3gm-0000.xz です。
 https://s3-ap-northeast-1.amazonaws.com/nwc2010-ngrams/word/over999/filelist
 
-語彙の選別には IPADIC の一般名詞・形容動詞語幹・サ変接続名詞に対応する CSV を参照しました。短いかな連接と遷移の集計には、サ変接続名詞に加え、助動詞・動詞・助詞の CSV を参照しました。
+語彙の選別には IPADIC の一般名詞・形容動詞語幹・サ変接続名詞に対応する Noun.csv、Noun.adjv.csv、Noun.verbal.csv を参照しました。短いかな連接と遷移の集計には、Noun.verbal.csv に加え、助動詞・動詞・助詞の Auxil.csv、Verb.csv、Postp.csv と、形容詞の Adj.csv を参照しました。
+
+短いかな連接の確認に使った資料
+
+NWC2010 から抽出した連語候補が訓練分割の文書で出現することを、京都大学ウェブ文書リードコーパス（KWDLC）と RealPersonaChat の形態素列から確認しました。出現した文書の数を収録候補の選定に使いました。配布資産の語彙頻度と遷移の重みは NWC2010 の集計に基づきます。KWDLC の文書本文と RealPersonaChat の対話本文は同梱しません。
+
+京都大学ウェブ文書リードコーパス（KWDLC）の固定版と利用上の注意
+https://github.com/ku-nlp/KWDLC/tree/c6ae49d29eca4e1134c6676d682adf5ed6a25f5a
+
+RealPersonaChat の固定版（山下紗苗、井上昂治、郭傲、望月翔太、河原達也、東中竜一郎）
+https://github.com/nu-dialogue/real-persona-chat/tree/28d0b6b3865b29cabc26c230a2db37cdf315e937
+RealPersonaChat の利用条件（CC BY-SA 4.0）
+https://creativecommons.org/licenses/by-sa/4.0/deed.ja
 
 
 参考にした手法と謝辞

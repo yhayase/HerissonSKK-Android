@@ -190,7 +190,7 @@ class ScreenPredictionAssetTest(unittest.TestCase):
             self.assertIn("新規ディレクトリーを指定してください", result.stderr)
             self.assertEqual(b"existing asset", original.read_bytes())
 
-    def test_rebuild_uses_rebuilt_katakana_asset_as_phrase_input(self):
+    def test_rebuild_uses_rebuilt_assets_and_bundled_support(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             base = directory / "base.tsv.gz"
@@ -201,21 +201,47 @@ class ScreenPredictionAssetTest(unittest.TestCase):
             steps = {
                 "extend_screen_asset.py": (b"base", b"katakana"),
                 "extend_phrase_asset.py": (b"katakana", b"phrase"),
+                "inventory.py": (b"phrase", b"pool"),
             }
 
             def run(command, *, check):
                 self.assertTrue(check)
-                source, result = steps.pop(command[1].name)
+                script = command[1].name
+                source, result = steps.pop(script)
                 self.assertEqual(source, command[command.index("--base") + 1].read_bytes())
+                if script == "inventory.py":
+                    self.assertEqual(rebuild.SUPPORT, command[command.index("--fit-support") + 1])
+                    self.assertNotIn("--fit-units", command)
                 command[command.index("--output") + 1].write_bytes(result)
 
-            with patch.object(sys, "argv", args), patch.object(rebuild, "git_asset", return_value=b"phrase") as git:
+            def select(phrase, katakana, pool, destination):
+                self.assertEqual(b"phrase", phrase.read_bytes())
+                self.assertEqual(b"katakana", katakana.read_bytes())
+                self.assertEqual(b"pool", pool.read_bytes())
+                destination.write_bytes(b"selected")
+                return {}
+
+            with patch.object(sys, "argv", args), patch.object(rebuild, "git_asset", return_value=b"selected") as git:
                 with patch.object(rebuild.subprocess, "run", side_effect=run), patch("builtins.print"):
-                    rebuild.main()
+                    with patch.object(rebuild, "check_hash") as check_hash:
+                        with patch.object(rebuild, "write_selected_asset", side_effect=select):
+                            rebuild.main()
 
             git.assert_called_once_with("HEAD")
+            check_hash.assert_any_call(output / "phrase.tsv.gz", rebuild.PHRASE_SHA256)
+            check_hash.assert_any_call(rebuild.SUPPORT, rebuild.SUPPORT_SHA256)
             self.assertFalse(steps)
-            self.assertEqual(b"phrase", (output / builder.ASSET.name).read_bytes())
+            self.assertEqual(b"selected", (output / builder.ASSET.name).read_bytes())
+
+    def test_selected_asset_rejects_modified_pool(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            pool = directory / "pool.json"
+            pool.write_text("{}", encoding="utf-8")
+            output = directory / builder.ASSET.name
+            with self.assertRaisesRegex(ValueError, "固定版と SHA-256 が一致しません"):
+                rebuild.write_selected_asset(directory / "phrase.tsv.gz", directory / "katakana.tsv.gz", pool, output)
+            self.assertFalse(output.exists())
 
     def test_notice_covers_fixed_source_cards(self):
         notice = (builder.ROOT / "core/src/main/resources/META-INF/Screen-Prediction.txt").read_text(encoding="utf-8")
@@ -231,6 +257,11 @@ class ScreenPredictionAssetTest(unittest.TestCase):
         self.assertIn("https://www.aozora.gr.jp/guide/kijyunn.html", notice)
         self.assertIn("https://www.s-yata.jp/corpus/nwc2010/ngrams/", notice)
         self.assertIn("二次配布", notice)
+        self.assertIn("https://github.com/ku-nlp/KWDLC/tree/c6ae49d29eca4e1134c6676d682adf5ed6a25f5a", notice)
+        self.assertIn("https://github.com/nu-dialogue/real-persona-chat/tree/28d0b6b3865b29cabc26c230a2db37cdf315e937",
+                      notice)
+        self.assertIn("https://creativecommons.org/licenses/by-sa/4.0/deed.ja", notice)
+        self.assertIn("Adj.csv", notice)
         self.assertIn("Nara Institute of Science", notice)
         self.assertIn("NO WARRANTY", notice)
 

@@ -83,7 +83,7 @@ python -m scripts.prediction.optimize.inventory --inputs "$NWC" --ipadic "$IPADI
 cmp "$O/inventory-support.json" "$R/inventory-support.json"
 ```
 
-基準 C の配布資産は作業ツリーの `core/src/main/resources/se/haya/skk/core/prediction/screen-v1.tsv.gz` です。SHA-256 は `8bf2fd9d9ae30e3ba8a5a92cf46e56ee1628f5107dca671f4fce91bfce231a19` です。連語追加前の A の資産はコミット `e62b93483fd8e72a9d31b3eee7a092f55cd7df9a` の同じパスから取得します。SHA-256 は `c9b078c19088ec3426831a5983ea070b2932f363ea94039d88fe0f2dff1e14c5` です。
+基準 C の配布資産は、下の手順でコミット `94df1ab9c0f89010c2a3a921d3901f7bd49476a7` から展開した実験用作業ツリーの `core/src/main/resources/se/haya/skk/core/prediction/screen-v1.tsv.gz` です。SHA-256 は `8bf2fd9d9ae30e3ba8a5a92cf46e56ee1628f5107dca671f4fce91bfce231a19` です。連語追加前の A の資産はコミット `e62b93483fd8e72a9d31b3eee7a092f55cd7df9a` の同じパスから取得します。SHA-256 は `c9b078c19088ec3426831a5983ea070b2932f363ea94039d88fe0f2dff1e14c5` です。
 
 ## 再現手順
 

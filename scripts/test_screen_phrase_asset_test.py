@@ -64,10 +64,13 @@ class ScreenPhraseAssetTest(unittest.TestCase):
 
     def test_bundle_contains_supported_chunks_and_successors(self):
         words, transitions = extension.read_base(extension.ASSET)
-        chunks = {surface for (reading, surface), (kind, count, _) in words.items()
-                  if kind == "chunk" and reading == surface and count > 0}
-        self.assertTrue({"しました", "ました", "ません", "でした", "だった", "ている", "ています"} <= chunks)
-        self.assertTrue(all(2 <= len(surface) <= 6 for surface in chunks))
+        chunks = {(reading, surface) for (reading, surface), (kind, _, _) in words.items() if kind == "chunk"}
+        self.assertEqual(33, len(chunks))
+        surfaces = {surface for _, surface in chunks}
+        self.assertTrue({"しました", "ました", "ません", "でした", "だった", "ている", "ています"} <= surfaces)
+        self.assertTrue(all(reading == surface and 2 <= len(surface) <= 6
+                            and all("ぁ" <= char <= "ゖ" for char in surface)
+                            for reading, surface in chunks))
         self.assertGreater(transitions["a:確認"]["しました", "しました"], 0)
         self.assertGreater(transitions["s:し"]["ました", "ました"], 0)
         for context in ("s:でき", "s:ができ", "s:わかり", "s:あり", "s:なり"):
