@@ -23,6 +23,52 @@ class SentenceReplayTest {
         assertEquals("n", paths.shortest("ん", conversion = true))
     }
 
+    @Test fun reportsActualUnitCostsAndDistinguishesPredictionFromConversion() {
+        val directory = Files.createTempDirectory("prediction-units").toFile()
+        try {
+            val surfaces = "甲乙丙丁戊己庚辛".map { "仮候補$it" }
+            val official = directory.resolve("official").apply {
+                writeText(";; okuri-nasi entries.\nい /${surfaces.joinToString("/")}/\n", charset("EUC-JP"))
+            }
+            val personal = directory.resolve("personal").apply { writeText(";; okuri-nasi entries.\n") }
+            val intents = listOf(ReplayIntent("シーズン", "しーずん")) +
+                surfaces.map { ReplayIntent(it, "い") } + ReplayIntent("対象外", "-")
+            val sentences = intents.mapIndexed { index, intent ->
+                ReplaySentence(ReplayKey("tune", "web", "doc", index.toString()), listOf(intent))
+            }
+            val ranker = ScreenPredictionRanker::class.java
+            ranker.methods.firstOrNull { it.name == "loadExperiment" && it.parameterCount == 1 }?.invoke(null, null)
+            SentenceReplay(RuntimeEnvironment.getApplication(), official, personal).use { replay ->
+                replay.evaluate(sentences, "C", "fresh", directory.resolve("results.tsv"), directory.resolve("trace.tsv"))
+            }
+
+            val lines = directory.resolve("results.units.tsv").readLines()
+            assertEquals("model\tdomain\tdoc\tsentence\tlayout\tintent\tmanual\tactual\tpredicted", lines.first())
+            val units = lines.drop(1).map { it.split('\t') }.groupBy { it[4] }
+            val replayed = directory.resolve("results.tsv").readLines().drop(1).map { it.split('\t') }
+                .associateBy { it.take(5) }
+            assertEquals(setOf("ten", "qwerty"), units.keys)
+            for (layout in units.values) {
+                assertEquals((0..surfaces.size).map(Int::toString), layout.map { it[3] })
+                val prediction = layout.first()
+                assertEquals("1", prediction[8])
+                assertTrue(prediction[7].toInt() < prediction[6].toInt())
+                val conversions = layout.drop(1).filter { it[8] == "0" }
+                assertTrue(conversions.isNotEmpty())
+                assertTrue(conversions.all { it[6] == it[7] })
+                for (unit in layout) {
+                    val result = replayed.getValue(unit.take(5))
+                    assertEquals("1", unit[5])
+                    assertEquals("ok", result[7])
+                    assertEquals(result[5].toInt(), unit[7].toInt())
+                    assertEquals(result[6].toInt(), unit[6].toInt() - unit[7].toInt())
+                }
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun replay() {
         val config = File(checkNotNull(System.getProperty("prediction.optimize.config"))).readLines()
         val (input, official, personal, output) = config.take(4).map(::File)

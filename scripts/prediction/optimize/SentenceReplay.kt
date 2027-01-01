@@ -130,7 +130,7 @@ private class ReplayConnection(context: Context) : BaseInputConnection(View(cont
         }
 }
 
-private data class IntentResult(val cost: Int, val failure: String? = null)
+private data class IntentResult(val cost: Int, val failure: String? = null, val predicted: Boolean = false)
 private data class ReplayOutcome(val costs: List<IntentResult>, val verified: Boolean) {
     val total get() = costs.sumOf(IntentResult::cost)
     val failure get() = costs.firstNotNullOfOrNull(IntentResult::failure) ?: if (verified) null else "final_text"
@@ -358,10 +358,13 @@ private class ReplayEditor(
             val costs = sentence.intents.mapIndexed { index, intent ->
                 val before = cost
                 val baseline = manualCosts?.get(index)?.takeIf { it.failure == null }?.cost ?: 0
+                var predicted = false
+                fun predict(step: String): Boolean {
+                    predicted = visible(index, step, intent.surface, baseline - (cost - before))
+                    return predicted
+                }
                 val failure = try {
-                    if (!visible(index, "start", intent.surface, baseline)) {
-                        manual(intent) { step -> visible(index, step, intent.surface, baseline - (cost - before)) }
-                    }
+                    if (!predict("start")) manual(intent, ::predict)
                     if (connection.editable.toString() != expected + intent.surface ||
                         session.engine.state.phase != InputPhase.IDLE || session.engine.state.pendingRomaji.isNotEmpty()
                     ) throw IntentFailure("editor_text")
@@ -381,7 +384,7 @@ private class ReplayEditor(
                     failure.reason
                 }
                 expected += intent.surface
-                IntentResult(cost - before, failure)
+                IntentResult(cost - before, failure, predicted)
             }
             return ReplayOutcome(costs, connection.editable.toString() == expected)
         } finally {
@@ -498,31 +501,42 @@ internal class SentenceReplay(
                             upperSaved, baseline.failure ?: "ok"))
                     }
                 }
-                for (layout in layouts) {
-                    val qwerty = layout == "qwerty"
-                    setLayout(qwerty)
-                    database(scenario) { manager ->
-                        for ((index, sentence) in sentences.withIndex()) {
-                            val key = sentence.key
-                            val prefix = listOf(model, key.domain, key.doc, key.sentence, layout)
-                            val baseline = manual.getValue(layout)[index]
-                            if (unsupported[index]) {
-                                results.row(prefix + listOf(0, 0, "unsupported"))
-                                observed.row(prefix + listOf("", "skip", "", "", "", "unsupported"))
-                                continue
-                            }
-                            val actual = ReplayEditor(context, manager, paths, qwerty, true, learning) {
-                                    intent, step, phase, items, selected, status ->
-                                val top4 = items.joinToString("|") {
-                                    traceCell(it.committedText).replace("|", "\\|") + ":${it.replaceLength}"
+                val unitsFile = File(output.parentFile, output.nameWithoutExtension + ".units.tsv")
+                unitsFile.printWriter().use { units ->
+                    units.println("model\tdomain\tdoc\tsentence\tlayout\tintent\tmanual\tactual\tpredicted")
+                    for (layout in layouts) {
+                        val qwerty = layout == "qwerty"
+                        setLayout(qwerty)
+                        database(scenario) { manager ->
+                            for ((index, sentence) in sentences.withIndex()) {
+                                val key = sentence.key
+                                val prefix = listOf(model, key.domain, key.doc, key.sentence, layout)
+                                val baseline = manual.getValue(layout)[index]
+                                if (unsupported[index]) {
+                                    results.row(prefix + listOf(0, 0, "unsupported"))
+                                    observed.row(prefix + listOf("", "skip", "", "", "", "unsupported"))
+                                    continue
                                 }
-                                observed.row(prefix + listOf(intent + 1, step, phase, top4, selected ?: "", status))
-                            }.run(sentence, baseline.costs)
-                            val failure = actual.failure ?: baseline.failure
-                            val saved = if (failure == null) baseline.total - actual.total else 0
-                            results.row(prefix + listOf(actual.total, saved, failure ?: "ok"))
+                                val actual = ReplayEditor(context, manager, paths, qwerty, true, learning) {
+                                        intent, step, phase, items, selected, status ->
+                                    val top4 = items.joinToString("|") {
+                                        traceCell(it.committedText).replace("|", "\\|") + ":${it.replaceLength}"
+                                    }
+                                    observed.row(prefix + listOf(intent + 1, step, phase, top4, selected ?: "", status))
+                                }.run(sentence, baseline.costs)
+                                val failure = actual.failure ?: baseline.failure
+                                val saved = if (failure == null) baseline.total - actual.total else 0
+                                results.row(prefix + listOf(actual.total, saved, failure ?: "ok"))
+                                if (failure == null) {
+                                    actual.costs.forEachIndexed { unit, result ->
+                                        units.row(prefix + listOf(unit + 1, baseline.costs[unit].cost, result.cost,
+                                            if (result.predicted) 1 else 0))
+                                    }
+                                }
+                            }
                         }
                     }
+                    check(!units.checkError()) { "文節ごとの再生結果を保存できません $unitsFile" }
                 }
             }
         }

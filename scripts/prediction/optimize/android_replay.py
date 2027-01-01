@@ -18,7 +18,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CLASS = "se.haya.skk.dictionary.AndroidSentenceReplayTest"
 PACKAGE = "se.haya.skk"
-FILES = ("results.tsv", "results.trace.tsv", "results.upper.tsv")
+UNIT_FILE = "results.units.tsv"
+FILES = ("results.tsv", "results.trace.tsv", "results.upper.tsv", UNIT_FILE)
 DICTIONARY = "d3ff9ed7f6b614cda8fff11faedb509fe8ce9892e8412eb04f1e0883743327ff"
 
 
@@ -92,8 +93,9 @@ def run_device(device, env, report, app, instrument, scenario, model, asset):
         raise RuntimeError("Android の文再生試験が失敗しました。instrumentation.log を確認してください")
     for name in FILES:
         content = adb("exec-out", "run-as", PACKAGE, "cat", f"cache/prediction-optimize/{name}")
-        if len(content.splitlines()) < 2:
-            raise RuntimeError(f"Android から取得した結果にデータ行がありません（{name}）")
+        # 文節の結果は、すべての文の再生に失敗するとヘッダーだけになります。
+        if len(content.splitlines()) < (1 if name == UNIT_FILE else 2):
+            raise RuntimeError(f"Android から取得した結果の行数が足りません（{name}）")
         (report / name).write_bytes(content)
     return 0
 
