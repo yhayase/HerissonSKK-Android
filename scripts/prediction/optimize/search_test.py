@@ -122,26 +122,29 @@ class ReportInputsTest(unittest.TestCase):
 
 
 class OptunaPipelineTest(unittest.TestCase):
-    SURFACES = tuple(f"連語{i}" for i in range(575))
     KEYS = {
         (domain, domain, "1", layout)
         for domain in ("web", "chat") for layout in ("ten", "qwerty")
     }
 
-    def test_inventory_suggests_each_surface_as_an_independent_boolean(self):
-        factory = SimpleNamespace(surfaces=self.SURFACES)
-        for selected in ((), self.SURFACES[::3], self.SURFACES):
-            with self.subTest(count=len(selected)):
-                params = {
-                    **{f"phrase_{surface}": surface in selected for surface in self.SURFACES},
-                    "inventoryTransitionMinCount": 100_000,
-                    "inventoryTransitionScale": 0.5,
-                }
+    def test_inventory_suggests_shared_log_thresholds_across_the_observed_ranges(self):
+        factory = SimpleNamespace(max_count=400, max_transition_count=200)
+        distributions = search.optuna.distributions
+        for params in (
+            {"inventoryMinCount": 1, "inventoryMinProbability": 1 / 400,
+             "inventoryTransitionMinCount": 1, "inventoryTransitionScale": 0.0},
+            {"inventoryMinCount": 401, "inventoryMinProbability": 1.0,
+             "inventoryTransitionMinCount": 201, "inventoryTransitionScale": 2.0},
+        ):
+            with self.subTest(params=params):
                 trial = search.optuna.trial.FixedTrial(params)
                 self.assertEqual(search.inventory_config(trial, factory), params)
-                self.assertEqual(trial.distributions.keys(), params.keys())
-                for surface in self.SURFACES:
-                    self.assertEqual(trial.distributions[f"phrase_{surface}"].choices, (False, True))
+                self.assertEqual(trial.distributions, {
+                    "inventoryMinCount": distributions.IntDistribution(1, 401, log=True),
+                    "inventoryMinProbability": distributions.FloatDistribution(1 / 400, 1.0, log=True),
+                    "inventoryTransitionMinCount": distributions.IntDistribution(1, 201, log=True),
+                    "inventoryTransitionScale": distributions.CategoricalDistribution([0.0, 0.5, 1.0, 2.0]),
+                })
 
     def run_studies(self, output, *, primary_totals=(7, 8)):
         keys = self.KEYS
@@ -171,7 +174,7 @@ class OptunaPipelineTest(unittest.TestCase):
                 pass
 
         class Factory:
-            surfaces = self.SURFACES
+            max_count, max_transition_count = 400, 200
 
             def write(self, path, config):
                 path.write_text(json.dumps(config, sort_keys=True), encoding="utf-8")
@@ -251,7 +254,7 @@ class OptunaPipelineTest(unittest.TestCase):
                     self.assertEqual(entry["asset"]["config"], {
                         key: value for key, value in trial.params.items() if key not in entry["config"]
                     })
-                    self.assertEqual(len(entry["asset"]["config"]), len(self.SURFACES) + 2)
+                    self.assertEqual(len(entry["asset"]["config"]), 4)
                     self.assertEqual((output / entry["asset"]["path"]).read_text(encoding="utf-8"),
                                      json.dumps(entry["asset"]["config"], sort_keys=True))
                 else:

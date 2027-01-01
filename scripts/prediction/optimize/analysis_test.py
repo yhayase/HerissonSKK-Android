@@ -16,7 +16,13 @@ search = analysis.search
 
 
 BASELINE_CHUNKS = {"ました", *(f"あ{chr(code)}" for code in range(ord("あ"), ord("あ") + 20))}
-SURFACES = BASELINE_CHUNKS | {"あります"}
+CANDIDATES = [
+    {"surface": "あ", "count": 10, "association": 1.0, "successors": {}},
+    {"surface": "あります", "count": 5, "association": 0.5, "successors": {"a:猫": 2}},
+    {"surface": "ありましたらおしえてください", "count": 1, "association": 0.1, "successors": {}},
+]
+SURFACES = {candidate["surface"] for candidate in CANDIDATES}
+INVENTORY_SPACE = search.inventory_space(10, 2)
 
 
 def write_asset(asset, chunks=BASELINE_CHUNKS):
@@ -126,18 +132,15 @@ class AnalysisTest(unittest.TestCase):
         )
         inputs = dict.fromkeys(search.SHARED_INPUTS, asset)
         pool = root / "pool.json"
-        support = search.inventory.load_fit_support(search.HERE / "inventory-support.json")
-        parts = ["あり", "ます"]
+        inventory_module = search.inventory
         pool.write_text(json.dumps({
-            "version": search.inventory.POOL_VERSION,
+            "version": inventory_module.POOL_VERSION,
             "base_sha256": search.digest(asset),
-            "nwc_sha256": search.inventory.screen.NWC_SHA256,
-            "ipadic_sha256": search.inventory.IPADIC_SHA256,
-            "candidates": [{
-                "surface": "".join(parts), "parts": parts,
-                "documents": support["documents"][" ".join(parts)],
-            }],
-            "fit_support": support,
+            "fit_sha256": search.digest(search.HERE / inventory_module.FIT_MANIFEST),
+            "fit_document_count": 1,
+            "fit_corpus_sha256": "0" * 64,
+            "excluded_manifests": inventory_module.excluded_manifests(),
+            "candidates": CANDIDATES,
         }), encoding="utf-8")
         inputs.update(scenarios=scenarios, ordinary=Path(analysis.ordinary.__file__), pool=pool)
         if candidate is not None and phase == "test":
@@ -147,7 +150,7 @@ class AnalysisTest(unittest.TestCase):
             if candidate_asset is not None:
                 inputs["candidate_asset"] = candidate_asset
                 (directory / search.SELECTION_ASSET).write_bytes(candidate_asset.read_bytes())
-        ordinary = analysis.ordinary.Ordinary(scenarios, asset, directory, baseline, {"あります"})
+        ordinary = analysis.ordinary.Ordinary(scenarios, asset, directory, baseline, SURFACES)
         entries = {name: search.evaluate_model(paired, ordinary, name, replay) for name, replay in models.items()}
         studies = {}
         selected = None
@@ -163,8 +166,9 @@ class AnalysisTest(unittest.TestCase):
                 inventory = {}
                 if name in (*search.JOINT_STUDIES, "inventory"):
                     inventory = {
-                        **{f"phrase_{surface}": label != "tpe_000" for surface in SURFACES},
-                        "inventoryTransitionMinCount": 100_000,
+                        "inventoryMinCount": 11 if label == "tpe_000" else 1,
+                        "inventoryMinProbability": 0.1,
+                        "inventoryTransitionMinCount": 2,
                         "inventoryTransitionScale": 1.0,
                     }
                 params = config | inventory
@@ -172,7 +176,7 @@ class AnalysisTest(unittest.TestCase):
                 replay_config = config.copy()
                 if inventory:
                     generated = directory / f"{label}.tsv.gz"
-                    chunks = {surface for surface in SURFACES if inventory[f"phrase_{surface}"]}
+                    chunks = set() if label == "tpe_000" else SURFACES
                     write_asset(generated, chunks)
                     metadata = {"path": generated.name, "sha256": search.digest(generated),
                                 "bytes": generated.stat().st_size, "config": inventory, "chunks": sorted(chunks)}
@@ -184,9 +188,7 @@ class AnalysisTest(unittest.TestCase):
                     value=entry["action_ratio"],
                     params=params,
                     distributions={
-                        key: optuna.distributions.CategoricalDistribution(
-                            [False, True] if key.startswith("phrase_") else [value]
-                        )
+                        key: INVENTORY_SPACE.get(key, optuna.distributions.CategoricalDistribution([value]))
                         for key, value in params.items()
                     },
                 ))
@@ -321,33 +323,44 @@ class AnalysisTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r"選定結果が一致しません \(tpe\)"):
                 analysis.analyze(tune, None, None, None, asset)
 
-    def test_inventory_assignment_preserves_more_than_39_selected_chunks(self):
+    def test_inventory_verifies_both_thresholds_without_a_chunk_limit(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
             label = "inventory_000"
-            surfaces = {f"あ{chr(code)}" for code in range(ord("あ"), ord("あ") + 40)}
+            surfaces = {"あ", "ありましたらおしえてください",
+                        *(f"あ{chr(code)}" for code in range(ord("あ"), ord("あ") + 40))}
+            candidates = [
+                {"surface": surface, "count": 5, "association": 0.25, "successors": {}}
+                for surface in surfaces - {"あ"}
+            ] + [
+                {"surface": "あ", "count": 20, "association": 1.0, "successors": {}},
+                {"surface": "あああ", "count": 2, "association": 0.1, "successors": {}},
+                {"surface": "い", "count": 1, "association": 1.0, "successors": {}},
+            ]
             path = directory / f"{label}.tsv.gz"
             write_asset(path, surfaces)
             params = {
-                **{f"phrase_{surface}": True for surface in surfaces},
-                "inventoryTransitionMinCount": 100_000,
+                "inventoryMinCount": 2,
+                "inventoryMinProbability": 0.25,
+                "inventoryTransitionMinCount": 1,
                 "inventoryTransitionScale": 1.0,
             }
-            trial = optuna.trial.create_trial(
-                value=1.0,
-                params=params,
-                distributions={
-                    key: optuna.distributions.CategoricalDistribution([False, True] if key.startswith("phrase_") else [value])
-                    for key, value in params.items()
-                },
-            )
+            space = search.inventory_space(20, 0)
+            trial = optuna.trial.create_trial(value=1.0, params=params, distributions=space)
             entry = {
                 "action_ratio": 1.0, "trial": {"params": params}, "config": {},
                 "asset": {"path": path.name, "sha256": search.digest(path), "bytes": path.stat().st_size,
                           "config": params, "chunks": sorted(surfaces)},
             }
             search.write_properties(directory / f"{label}.properties", {"asset": path.name})
-            analysis.check_trial(directory, "inventory", label, entry, trial, surfaces)
+            analysis.check_trial(directory, "inventory", label, entry, trial, candidates, space)
+            for rejected in ("あああ", "い"):
+                with self.subTest(rejected=rejected):
+                    chunks = surfaces | {rejected}
+                    write_asset(path, chunks)
+                    entry["asset"].update(sha256=search.digest(path), bytes=path.stat().st_size, chunks=sorted(chunks))
+                    with self.assertRaisesRegex(ValueError, r"選んだ連語と再生用語彙が一致しません"):
+                        analysis.check_trial(directory, "inventory", label, entry, trial, candidates, space)
 
     def test_archive_checks_trial_count_params_and_objective(self):
         with tempfile.TemporaryDirectory(prefix="探索 #") as temp:
@@ -369,7 +382,7 @@ class AnalysisTest(unittest.TestCase):
                 analysis.analyze(tune, None, None, None, asset)
 
             report = json.loads(original)
-            report["entries"]["tpe_001"]["trial"]["params"].pop("phrase_あります")
+            report["entries"]["tpe_001"]["trial"]["params"].pop("inventoryMinProbability")
             report_path.write_text(json.dumps(report), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"設定が一致しません \(tpe_001\)"):
                 analysis.analyze(tune, None, None, None, asset)
@@ -380,7 +393,7 @@ class AnalysisTest(unittest.TestCase):
             with analysis.optuna_archive(tune) as storage:
                 trial = optuna.load_study(study_name="tpe", storage=storage).trials[0]
                 with self.assertRaisesRegex(ValueError, r"目的値が一致しません \(tpe_000\)"):
-                    analysis.check_trial(tune, "tpe", "tpe_000", entry, trial, SURFACES)
+                    analysis.check_trial(tune, "tpe", "tpe_000", entry, trial, CANDIDATES, INVENTORY_SPACE)
 
             report = json.loads(original)
             metadata = report["entries"]["tpe_000"]["asset"]

@@ -413,15 +413,26 @@ def fixed_configs(args):
     return configs
 
 
-def inventory_config(trial, factory):
+def inventory_space(max_count, max_transition_count):
+    distributions = optuna.distributions
     return {
-        **{
-            name: trial.suggest_categorical(name, [False, True])
-            for name in (f"phrase_{surface}" for surface in factory.surfaces)
-        },
-        "inventoryTransitionMinCount": trial.suggest_categorical("inventoryTransitionMinCount", [100_000, 250_000, 1_000_000]),
-        "inventoryTransitionScale": trial.suggest_categorical("inventoryTransitionScale", [0.0, 0.5, 1.0, 2.0]),
+        "inventoryMinCount": distributions.IntDistribution(1, max_count + 1, log=True),
+        "inventoryMinProbability": distributions.FloatDistribution(1 / max_count, 1.0, log=True),
+        "inventoryTransitionMinCount": distributions.IntDistribution(1, max_transition_count + 1, log=True),
+        "inventoryTransitionScale": distributions.CategoricalDistribution([0.0, 0.5, 1.0, 2.0]),
     }
+
+
+def inventory_config(trial, factory):
+    config = {}
+    for name, distribution in inventory_space(factory.max_count, factory.max_transition_count).items():
+        if isinstance(distribution, optuna.distributions.IntDistribution):
+            config[name] = trial.suggest_int(name, distribution.low, distribution.high, log=distribution.log)
+        elif isinstance(distribution, optuna.distributions.FloatDistribution):
+            config[name] = trial.suggest_float(name, distribution.low, distribution.high, log=distribution.log)
+        else:
+            config[name] = trial.suggest_categorical(name, distribution.choices)
+    return config
 
 
 def promotion_config(trial):
@@ -493,7 +504,8 @@ def measure(args, report, server, expected):
     entries["C"] = {"seconds": baseline_time, "config": {},
                     **evaluate_model(paired, ordinary_units, "C", baseline)}
     report["manual_diagnostics"] = {
-        "method": "手入力を実際に再生し、各文節を 1 操作で確定できる想定で上限を計算",
+        "method": "手入力を実際に再生し、連続する直接ひらがな入力の各区間と、"
+                  "それ以外の各入力単位をそれぞれ 1 操作で確定できる想定で上限を計算",
         "cells": manual_diagnostics(args.output / "C.upper.tsv", baseline),
     }
     save()

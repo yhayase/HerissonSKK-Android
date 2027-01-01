@@ -165,7 +165,7 @@ def read_chunk_keys(asset):
         return chunks
 
 
-def check_trial(directory, name, label, entry, trial, surfaces):
+def check_trial(directory, name, label, entry, trial, candidates, inventory_space):
     if (trial.state != optuna.trial.TrialState.COMPLETE or trial.datetime_start is None
             or trial.datetime_complete is None or trial.datetime_complete < trial.datetime_start
             or entry["trial"] != {"params": trial.params}):
@@ -176,30 +176,29 @@ def check_trial(directory, name, label, entry, trial, surfaces):
         runtime_keys.update(search.C_PROMOTION)
     if name in (*search.JOINT_STUDIES, "ranking"):
         runtime_keys.update(search.C_RANKING)
-    inventory_keys = set()
     has_inventory = name in (*search.JOINT_STUDIES, "inventory")
-    if has_inventory:
-        switches = {f"phrase_{surface}" for surface in surfaces}
-        inventory_keys = switches | {"inventoryTransitionMinCount", "inventoryTransitionScale"}
-        expected_distribution = optuna.distributions.CategoricalDistribution([False, True])
-        if any(type(params.get(key)) is not bool or trial.distributions[key] != expected_distribution
-               for key in switches):
-            raise ValueError(f"試行の連語の選択が不正です ({label})")
+    inventory_keys = inventory_space.keys() if has_inventory else set()
+    if params.keys() != runtime_keys | inventory_keys:
+        raise ValueError(f"試行の設定が一致しません ({label})")
     runtime_config = {key: params[key] for key in runtime_keys}
-    if params.keys() != runtime_keys | inventory_keys or entry["config"] != runtime_config:
+    if entry["config"] != runtime_config:
         raise ValueError(f"試行の設定が一致しません ({label})")
     asset = entry["asset"]
     if trial.value != entry["action_ratio"] or trial.value is None or not math.isfinite(trial.value):
         raise ValueError(f"保存した試行の目的値が一致しません ({label})")
     replay_config = runtime_config
     if has_inventory:
+        if any(trial.distributions.get(key) != expected for key, expected in inventory_space.items()):
+            raise ValueError(f"試行の連語の探索範囲が一致しません ({label})")
         path = directory / f"{label}.tsv.gz"
         if (asset is None or asset["path"] != path.name or asset["sha256"] != search.digest(path)
                 or asset["bytes"] != path.stat().st_size):
             raise ValueError(f"試行の語彙の SHA-256 またはサイズが一致しません ({label})")
         if asset["config"] != {key: params[key] for key in inventory_keys}:
             raise ValueError(f"試行の語彙の生成設定が一致しません ({label})")
-        chosen = {surface for surface in surfaces if params[f"phrase_{surface}"]}
+        chosen = {candidate["surface"] for candidate in search.inventory.selected_candidates(
+            candidates, params["inventoryMinCount"], params["inventoryMinProbability"],
+        )}
         if asset["chunks"] != sorted(chosen) or read_chunk_keys(path) != {(surface, surface) for surface in chosen}:
             raise ValueError(f"試行で選んだ連語と再生用語彙が一致しません ({label})")
         replay_config["asset"] = path.name
@@ -232,13 +231,14 @@ def optuna_archive(directory):
         storage.engine.dispose()
 
 
-def check_tune_selection(directory, report, surfaces):
+def check_tune_selection(directory, report, candidates):
     entries = report["entries"]
     minutes = report["minutes"]
     if type(minutes) not in (int, float) or not math.isfinite(minutes) or minutes <= 0:
         raise ValueError("tune の探索時間が不正です")
     if report["studies"].keys() != set(search.STUDY_NAMES):
         raise ValueError("tune の探索の種類が一致しません")
+    inventory_space = search.inventory_space(*search.inventory.count_bounds(candidates))
     searched = set()
     with optuna_archive(directory) as storage:
         summaries = optuna.study.get_all_study_summaries(storage, include_best_trial=False)
@@ -253,7 +253,7 @@ def check_tune_selection(directory, report, surfaces):
                 label = f"{name}_{index:03d}"
                 if trial.number != index or label not in entries:
                     raise ValueError(f"tune の試行結果がそろっていません ({name})")
-                check_trial(directory, name, label, entries[label], trial, surfaces)
+                check_trial(directory, name, label, entries[label], trial, candidates, inventory_space)
                 searched.add(label)
             if not trials or report["studies"][name] != {
                 "trials": len(trials), "best_trial": f"{name}_{study.best_trial.number:03d}",
@@ -308,10 +308,10 @@ def analyze(tune, test, tune_scenarios, test_scenarios, asset, pool_path=None):
     tune_report = load_report(tune, "tune")
     baseline_asset = checked_input(tune_report, "asset_c", asset)
     pool = search.inventory.load_pool(checked_input(tune_report, "pool", pool_path))
-    pool_endings = {item["surface"] for item in pool["candidates"]}
-    surfaces = pool_endings | {surface for _, surface in read_chunk_keys(baseline_asset)}
+    candidates = pool["candidates"]
+    pool_endings = {item["surface"] for item in candidates}
     tune_summary = summarize(tune, tune_report, tune_scenarios, baseline_asset, pool_endings)
-    selected = check_tune_selection(tune, tune_report, surfaces)
+    selected = check_tune_selection(tune, tune_report, candidates)
     output = {
         "selected_on_tune": selected,
         "selection_protocol": search.SELECTION_PROTOCOL,
