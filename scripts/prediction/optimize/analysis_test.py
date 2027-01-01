@@ -4,6 +4,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import optuna
+
 if __package__:
     from . import analysis
 else:
@@ -13,10 +15,15 @@ else:
 search = analysis.search
 
 
-def write_asset(asset):
+BASELINE_CHUNKS = {"ました", *(f"あ{chr(code)}" for code in range(ord("あ"), ord("あ") + 20))}
+SURFACES = BASELINE_CHUNKS | {"あります"}
+
+
+def write_asset(asset, chunks=BASELINE_CHUNKS):
     with gzip.open(asset, "wt", encoding="utf-8") as out:
-        for phrase in ("ました", *(f"仮の連語{i}" for i in range(20))):
-            out.write(f"L\tよみ\t{phrase}\tchunk\t9\t1\n")
+        out.write(f"{search.inventory.screen.HEADER}\n")
+        for surface in sorted(chunks):
+            out.write(f"L\t{surface}\t{surface}\tchunk\t9\t1\n")
 
 
 class AnalysisTest(unittest.TestCase):
@@ -77,13 +84,20 @@ class AnalysisTest(unittest.TestCase):
             "C": baseline, "B": baseline.copy(), "D": baseline.copy(),
             "A": {key: search.ReplayRow(12, 0, "ok") for key in keys},
         }
+        trial_names = {}
         if phase == "tune":
-            models.update({name: baseline.copy() for name in search.one_factor_configs()})
-            models.update({f"{name}_{i:03d}": baseline.copy() for name in search.JOINT_STUDIES for i in range(4)})
-        candidate_label = None
-        if candidate is not None:
-            candidate_label = "tpe_001" if phase == "tune" else "selected_candidate"
-            models[candidate_label] = {
+            for name in search.STUDY_NAMES:
+                trial_names[f"{name}_000"] = name
+            trial_names["tpe_001"] = search.PRIMARY_STUDY
+            models.update({label: baseline.copy() for label in trial_names})
+            models["tpe_000"] = {
+                key: search.ReplayRow(11, 1, "ok") if row.ok else row for key, row in baseline.items()
+            }
+            models["random_000"] = {
+                key: search.ReplayRow(8, 4, "ok") if row.ok else row for key, row in baseline.items()
+            }
+        elif candidate is not None:
+            models["selected_candidate"] = {
                 key: search.ReplayRow(9, 3, "ok") if row.ok else row for key, row in baseline.items()
             }
         paired = search.Paired(baseline)
@@ -133,54 +147,75 @@ class AnalysisTest(unittest.TestCase):
             if candidate_asset is not None:
                 inputs["candidate_asset"] = candidate_asset
                 (directory / search.SELECTION_ASSET).write_bytes(candidate_asset.read_bytes())
-        ordinary = analysis.ordinary.Ordinary(scenarios, asset, directory, baseline)
+        ordinary = analysis.ordinary.Ordinary(scenarios, asset, directory, baseline, {"あります"})
         entries = {name: search.evaluate_model(paired, ordinary, name, replay) for name, replay in models.items()}
         studies = {}
+        selected = None
         if phase == "tune":
-            for name in search.JOINT_STUDIES:
-                for index in range(4):
-                    label = f"{name}_{index:03d}"
-                    start = ["C", "narrow", "broad", None][index]
-                    config = search.C_PROMOTION | search.C_RANKING
-                    inventory = search.INVENTORY_STARTS[0 if index == 1 else 1]
-                    inventory_params = search.inventory_params(inventory) if index else {}
-                    use_base = index == 0
-                    metadata = None
-                    entry_config = config.copy()
-                    if not use_base:
-                        generated = directory / f"{label}.tsv.gz"
-                        generated.write_bytes(asset.read_bytes())
-                        metadata = {"path": generated.name, "sha256": search.digest(generated),
-                                    "bytes": generated.stat().st_size, "config": inventory}
-                        entry_config["asset"] = generated.name
-                    search.write_properties(directory / f"{label}.properties", entry_config)
-                    entries[label].update(
-                        config=config, asset=metadata,
-                        trial={"start": start, "params": {**config, **inventory_params}},
-                    )
-                unconstrained, eligible = search.best_entries(entries, [f"{name}_{i:03d}" for i in range(4)])
-                studies[name] = {"trials": 4, "best_unconstrained": unconstrained, "best_eligible": eligible}
+            storage = optuna.storages.RDBStorage(f"sqlite:///{directory / 'study.sqlite3'}")
+            archives = {name: optuna.create_study(study_name=name, storage=storage) for name in search.STUDY_NAMES}
+            for label, name in trial_names.items():
+                config = {}
+                if name in (*search.JOINT_STUDIES, "promotion"):
+                    config.update(search.C_PROMOTION)
+                if name in (*search.JOINT_STUDIES, "ranking"):
+                    config.update(search.C_RANKING)
+                inventory = {}
+                if name in (*search.JOINT_STUDIES, "inventory"):
+                    inventory = {
+                        **{f"phrase_{surface}": label != "tpe_000" for surface in SURFACES},
+                        "inventoryTransitionMinCount": 100_000,
+                        "inventoryTransitionScale": 1.0,
+                    }
+                params = config | inventory
+                metadata = None
+                replay_config = config.copy()
+                if inventory:
+                    generated = directory / f"{label}.tsv.gz"
+                    chunks = {surface for surface in SURFACES if inventory[f"phrase_{surface}"]}
+                    write_asset(generated, chunks)
+                    metadata = {"path": generated.name, "sha256": search.digest(generated),
+                                "bytes": generated.stat().st_size, "config": inventory, "chunks": sorted(chunks)}
+                    replay_config["asset"] = generated.name
+                search.write_properties(directory / f"{label}.properties", replay_config)
+                entry = entries[label]
+                entry.update(config=config, asset=metadata, trial={"params": params})
+                archives[name].add_trial(optuna.trial.create_trial(
+                    value=entry["action_ratio"],
+                    params=params,
+                    distributions={
+                        key: optuna.distributions.CategoricalDistribution(
+                            [False, True] if key.startswith("phrase_") else [value]
+                        )
+                        for key, value in params.items()
+                    },
+                ))
+            for name, archive in archives.items():
+                studies[name] = {
+                    "trials": len(archive.trials), "best_trial": f"{name}_{archive.best_trial.number:03d}",
+                }
+            selected = studies[search.PRIMARY_STUDY]["best_trial"]
+            storage.remove_session()
+            storage.engine.dispose()
         report = {
             "phase": phase,
             "mode": "seeded",
             "complete": True,
-            "seed": 77,
-            "budget_per_sampler": 4,
-            "independent_budget": 0,
-            "optuna_version": "4.0",
+            "minutes": 5 if phase == "tune" else None,
+            "optuna_version": optuna.__version__,
             "selection_protocol": search.SELECTION_PROTOCOL,
+            "deployment_diagnostics": search.DEPLOYMENT_DIAGNOSTICS,
             "selection_sha256": None,
             "selection_asset_sha256": None,
             "studies": studies,
-            "best_unconstrained": studies["tpe"]["best_unconstrained"] if phase == "tune" else None,
-            "selected": candidate_label if phase == "tune" else None,
+            "selected": selected,
             "replay_source": {"sha256": search.digest(asset), "git_head": phase},
             "inputs": {name: {"path": str(path), "sha256": search.digest(path)} for name, path in inputs.items()},
             "entries": entries,
             "manual_diagnostics": {"cells": search.manual_diagnostics(directory / "C.upper.tsv", baseline)},
         }
-        if candidate_label is not None and phase == "tune":
-            entry = entries[candidate_label]
+        if selected is not None:
+            entry = entries[selected]
             frozen = directory / "selection.properties"
             search.write_properties(frozen, search.selection_config(entry))
             report["selection_sha256"] = search.digest(frozen)
@@ -189,15 +224,14 @@ class AnalysisTest(unittest.TestCase):
         (directory / "report.json").write_text(json.dumps(report), encoding="utf-8")
         return directory
 
-    def test_c_fallback_and_ordinary_units_on_fixed_support(self):
+    def test_ordinary_units_on_fixed_support(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             asset = root / "C.gz"
             write_asset(asset)
-            tune, test = (self.make_run(root, phase, asset) for phase in ("tune", "test"))
+            tune = self.make_run(root, "tune", asset)
+            test = self.make_run(root, "test", asset, tune / "selection.properties")
             summary = analysis.analyze(tune, test, None, None, asset)
-            self.assertEqual(summary["selected_on_tune"], "C")
-            self.assertEqual(summary["selected_test_model"], "C")
             alternative = summary["test"]["models"]["A"]
             self.assertAlmostEqual(alternative["overall_savings_vs_c_fraction"], -0.2)
             self.assertEqual(alternative["overall_savings_vs_c_bootstrap_95"], [-0.2, -0.2])
@@ -218,11 +252,16 @@ class AnalysisTest(unittest.TestCase):
             root = Path(temp)
             asset = root / "C.gz"
             write_asset(asset)
-            tune = self.make_run(root, "tune", asset, candidate=True)
+            tune = self.make_run(root, "tune", asset)
             frozen = tune / "selection.properties"
             test = self.make_run(root, "test", asset, frozen)
             summary = analysis.analyze(tune, test, None, None, asset)
             self.assertEqual(summary["selected_on_tune"], "tpe_001")
+            models = summary["tune"]["models"]
+            self.assertFalse(models["tpe_001"]["eligible"])
+            self.assertLess(models["random_000"]["overall_action_ratio_vs_c"], models["tpe_001"]["overall_action_ratio_vs_c"])
+            self.assertEqual(models["tpe_000"]["asset"]["chunks"], [])
+            self.assertEqual(models["tpe_001"]["asset"]["chunks"], sorted(SURFACES))
             self.assertEqual(summary["selected_test_model"], "selected_candidate")
             self.assertAlmostEqual(summary["test"]["models"]["selected_candidate"]["overall_savings_vs_c_fraction"], 0.1)
             original = frozen.read_bytes()
@@ -249,7 +288,8 @@ class AnalysisTest(unittest.TestCase):
             root = Path(temp)
             asset = root / "C.gz"
             write_asset(asset)
-            tune, test = (self.make_run(root, phase, asset) for phase in ("tune", "test"))
+            tune = self.make_run(root, "tune", asset)
+            test = self.make_run(root, "test", asset, tune / "selection.properties")
             report_path = test / "report.json"
             original = report_path.read_text(encoding="utf-8")
             for name in (*sorted(search.SHARED_INPUTS), "replay_source"):
@@ -276,9 +316,90 @@ class AnalysisTest(unittest.TestCase):
                 analysis.analyze(tune, None, None, None, asset)
 
             report = json.loads(original)
-            report["studies"]["tpe"]["best_eligible"] = "tpe_000"
+            report["studies"]["tpe"]["best_trial"] = "tpe_000"
             report_path.write_text(json.dumps(report), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, r"選定結果が一致しません \(tpe\)"):
+                analysis.analyze(tune, None, None, None, asset)
+
+    def test_inventory_assignment_preserves_more_than_39_selected_chunks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            label = "inventory_000"
+            surfaces = {f"あ{chr(code)}" for code in range(ord("あ"), ord("あ") + 40)}
+            path = directory / f"{label}.tsv.gz"
+            write_asset(path, surfaces)
+            params = {
+                **{f"phrase_{surface}": True for surface in surfaces},
+                "inventoryTransitionMinCount": 100_000,
+                "inventoryTransitionScale": 1.0,
+            }
+            trial = optuna.trial.create_trial(
+                value=1.0,
+                params=params,
+                distributions={
+                    key: optuna.distributions.CategoricalDistribution([False, True] if key.startswith("phrase_") else [value])
+                    for key, value in params.items()
+                },
+            )
+            entry = {
+                "action_ratio": 1.0, "trial": {"params": params}, "config": {},
+                "asset": {"path": path.name, "sha256": search.digest(path), "bytes": path.stat().st_size,
+                          "config": params, "chunks": sorted(surfaces)},
+            }
+            search.write_properties(directory / f"{label}.properties", {"asset": path.name})
+            analysis.check_trial(directory, "inventory", label, entry, trial, surfaces)
+
+    def test_archive_checks_trial_count_params_and_objective(self):
+        with tempfile.TemporaryDirectory(prefix="探索 #") as temp:
+            root = Path(temp)
+            asset = root / "C.gz"
+            write_asset(asset)
+            tune = self.make_run(root, "tune", asset)
+            database = tune / "study.sqlite3"
+            digest = search.digest(database)
+            analysis.analyze(tune, None, None, None, asset)
+            self.assertEqual(digest, search.digest(database))
+
+            report_path = tune / "report.json"
+            original = report_path.read_text(encoding="utf-8")
+            report = json.loads(original)
+            report["studies"]["tpe"]["trials"] += 1
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"選定結果が一致しません \(tpe\)"):
+                analysis.analyze(tune, None, None, None, asset)
+
+            report = json.loads(original)
+            report["entries"]["tpe_001"]["trial"]["params"].pop("phrase_あります")
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"設定が一致しません \(tpe_001\)"):
+                analysis.analyze(tune, None, None, None, asset)
+
+            report = json.loads(original)
+            entry = report["entries"]["tpe_000"]
+            entry["action_ratio"] = 1
+            with analysis.optuna_archive(tune) as storage:
+                trial = optuna.load_study(study_name="tpe", storage=storage).trials[0]
+                with self.assertRaisesRegex(ValueError, r"目的値が一致しません \(tpe_000\)"):
+                    analysis.check_trial(tune, "tpe", "tpe_000", entry, trial, SURFACES)
+
+            report = json.loads(original)
+            metadata = report["entries"]["tpe_000"]["asset"]
+            bundle = tune / metadata["path"]
+            write_asset(bundle, {"あります"})
+            metadata.update(sha256=search.digest(bundle), bytes=bundle.stat().st_size)
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"選んだ連語と再生用語彙が一致しません \(tpe_000\)"):
+                analysis.analyze(tune, None, None, None, asset)
+            write_asset(bundle, set())
+            original_report = json.loads(original)
+            original_report["entries"]["tpe_000"]["asset"].update(
+                sha256=search.digest(bundle), bytes=bundle.stat().st_size,
+            )
+            original = json.dumps(original_report)
+
+            report_path.write_text(original, encoding="utf-8")
+            database.unlink()
+            with self.assertRaisesRegex(ValueError, r"study\.sqlite3"):
                 analysis.analyze(tune, None, None, None, asset)
 
 

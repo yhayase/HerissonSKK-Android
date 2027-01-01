@@ -1,10 +1,11 @@
-from collections import Counter
+from datetime import datetime, timedelta
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from threading import local
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -90,6 +91,8 @@ class ReportInputsTest(unittest.TestCase):
                 })
         self.assertEqual(report["inputs"]["ordinary"]["sha256"], search.digest(search.HERE / "ordinary.py"))
         self.assertEqual(report["selection_protocol"], search.SELECTION_PROTOCOL)
+        self.assertEqual(report["deployment_diagnostics"], search.DEPLOYMENT_DIAGNOSTICS)
+        self.assertEqual(report["minutes"], 30)
         self.assertRegex(report["replay_source"]["sha256"], r"^[0-9a-f]{64}$")
 
     def test_source_digest_includes_working_files_without_git(self):
@@ -119,96 +122,166 @@ class ReportInputsTest(unittest.TestCase):
 
 
 class OptunaPipelineTest(unittest.TestCase):
-    def test_parallel_studies_evaluate_and_freeze_the_same_inventory_starts(self):
-        self.check_parallel_studies(retain_baseline=False)
+    SURFACES = tuple(f"連語{i}" for i in range(575))
+    KEYS = {
+        (domain, domain, "1", layout)
+        for domain in ("web", "chat") for layout in ("ten", "qwerty")
+    }
 
-    def test_combined_start_uses_c_only_when_independent_inventory_selects_it(self):
-        self.check_parallel_studies(retain_baseline=True)
+    def test_inventory_suggests_each_surface_as_an_independent_boolean(self):
+        factory = SimpleNamespace(surfaces=self.SURFACES)
+        for selected in ((), self.SURFACES[::3], self.SURFACES):
+            with self.subTest(count=len(selected)):
+                params = {
+                    **{f"phrase_{surface}": surface in selected for surface in self.SURFACES},
+                    "inventoryTransitionMinCount": 100_000,
+                    "inventoryTransitionScale": 0.5,
+                }
+                trial = search.optuna.trial.FixedTrial(params)
+                self.assertEqual(search.inventory_config(trial, factory), params)
+                self.assertEqual(trial.distributions.keys(), params.keys())
+                for surface in self.SURFACES:
+                    self.assertEqual(trial.distributions[f"phrase_{surface}"].choices, (False, True))
 
-    def check_parallel_studies(self, retain_baseline):
-        keys = {(domain, domain, "1", layout) for domain in ("web", "chat") for layout in ("ten", "qwerty")}
-        baseline = dict.fromkeys(keys, ReplayRow(10, 2, "ok"))
+    def run_studies(self, output, *, primary_totals=(7, 8)):
+        keys = self.KEYS
+        ready = set()
 
         class Replay:
             def __init__(self, *_args):
                 pass
 
+            def wait_ready(self):
+                ready.add(self)
+
             def run(self, label, config):
+                if self not in ready:
+                    raise AssertionError("再生サーバーが起動していません")
                 asset = config.get("asset")
                 if isinstance(asset, str):
                     candidate = output / asset
                     if not candidate.is_file() or candidate.name != f"{label}.tsv.gz":
                         raise AssertionError(candidate)
-                improved = isinstance(asset, str) and asset.endswith("_001.tsv.gz")
-                total = 9 if improved and not (retain_baseline and label.startswith("inventory_")) else 10
-                return dict.fromkeys(keys, ReplayRow(total, 12 - total, "ok")), 0.0
+                total = {"tpe_000": 13, "tpe_001": primary_totals[0], "tpe_002": primary_totals[1],
+                         "random_002": 6}.get(label, 10)
+                search.write_properties(output / f"{label}.properties", config)
+                return dict.fromkeys(keys, ReplayRow(total, 14 - total, "ok")), 0.0
 
             def __exit__(self, *_args):
                 pass
 
         class Factory:
-            def __init__(self, *_args):
-                pass
+            surfaces = self.SURFACES
 
             def write(self, path, config):
                 path.write_text(json.dumps(config, sort_keys=True), encoding="utf-8")
                 return {"sha256": search.digest(path)}
 
+        # 実際の Optuna を使い、各スタディが時間制限に達するまで時計を 10 秒ずつ進めます。
+        class StudyClock:
+            ticks = local()
+
+            @classmethod
+            def now(cls):
+                seconds = getattr(cls.ticks, "seconds", 0)
+                cls.ticks.seconds = seconds + 10
+                return datetime(2027, 1, 1) + timedelta(seconds=seconds)
+
+        args = SimpleNamespace(
+            output=output, scenarios=None, dictionary=None, mode="seeded", timeout=1,
+            loaded_pool={"candidates": []}, asset_factory=Factory(), baseline_only=False, fixed_only=False,
+            phase="tune", minutes=1, study_workers=3,
+            prior_asset=search.C_ASSET, learned=search.HERE / "search-learned.json",
+        )
+        report = {"entries": {}, "studies": {}, "selection_sha256": None, "selection_asset_sha256": None}
+        metric = Mock()
+        metric.evaluate.side_effect = lambda label, rows: {"added_actions": 1 if label == "tpe_001" else 0}
+        optimize = search.optuna.study.Study.optimize
+        optimize_calls = []
+
+        def observed_optimize(study, objective, **kwargs):
+            self.assertEqual(len(ready), args.study_workers)
+            optimize_calls.append((study.study_name, kwargs))
+            return optimize(study, objective, **kwargs)
+
+        with (
+            patch.object(search.ordinary, "Ordinary", return_value=metric),
+            patch.object(search, "manual_diagnostics", return_value={}),
+            patch.object(search, "ReplayServer", Replay),
+            patch.object(search.optuna, "create_study", wraps=search.optuna.create_study) as create_study,
+            patch.object(search.optuna.samplers, "RandomSampler", wraps=search.optuna.samplers.RandomSampler) as random_sampler,
+            patch.object(search.optuna.study.Study, "optimize", new=observed_optimize),
+            patch.object(search.optuna.study._optimize, "datetime", SimpleNamespace(datetime=StudyClock)),
+        ):
+            search.measure(args, report, Replay(), keys)
+
+        random_sampler.assert_called_once_with()
+        self.assertEqual(len(create_study.call_args_list), len(search.STUDY_NAMES))
+        for call in create_study.call_args_list:
+            expected = {"storage", "study_name"}
+            if call.kwargs["study_name"] == "random":
+                expected.add("sampler")
+            self.assertEqual(call.args, ())
+            self.assertEqual(call.kwargs.keys(), expected)
+
+        self.assertEqual(dict(optimize_calls), dict.fromkeys(search.STUDY_NAMES, {"timeout": 60}))
+        self.assertEqual(set(report["studies"]), set(search.STUDY_NAMES))
+        self.assertEqual(
+            set(report["entries"]), set("ABCD") | {
+                f"{name}_{index:03d}" for name in search.STUDY_NAMES for index in range(3)
+            },
+        )
+        self.assertTrue(report["complete"])
+        self.assertEqual(json.loads((output / "report.json").read_text(encoding="utf-8")), report)
+        storage = f"sqlite:///{output / 'study.sqlite3'}"
+        for name in search.STUDY_NAMES:
+            study = search.optuna.load_study(storage=storage, study_name=name)
+            self.assertEqual(
+                report["studies"][name],
+                {"trials": 3, "best_trial": f"{name}_{study.best_trial.number:03d}"},
+            )
+            for trial in study.trials:
+                label = f"{name}_{trial.number:03d}"
+                entry = report["entries"][label]
+                self.assertEqual(entry["trial"], {"params": trial.params})
+                self.assertNotIn("fixed_params", trial.system_attrs)
+                self.assertFalse(trial.user_attrs)
+                self.assertEqual(entry["action_ratio"], trial.value)
+                if name in (*search.JOINT_STUDIES, "inventory"):
+                    self.assertEqual(entry["asset"]["config"], {
+                        key: value for key, value in trial.params.items() if key not in entry["config"]
+                    })
+                    self.assertEqual(len(entry["asset"]["config"]), len(self.SURFACES) + 2)
+                    self.assertEqual((output / entry["asset"]["path"]).read_text(encoding="utf-8"),
+                                     json.dumps(entry["asset"]["config"], sort_keys=True))
+                else:
+                    self.assertIsNone(entry["asset"])
+                    self.assertEqual(entry["config"], trial.params)
+        return report
+
+    def test_archives_only_primary_best_even_when_diagnostics_fail_and_random_wins(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)
-            args = SimpleNamespace(
-                output=output, scenarios=None, dictionary=None, mode="fresh", timeout=1,
-                loaded_pool={"candidates": []}, baseline_only=False, fixed_only=False,
-                phase="tune", trials=5, independent_trials=4, study_workers=3,
-                seed=77, prior_asset=search.C_ASSET, learned=search.HERE / "search-learned.json",
-            )
-            report = {"entries": {}, "studies": {}, "selection_sha256": None, "selection_asset_sha256": None}
-            metric = Mock()
-            metric.evaluate.return_value = {"added_actions": 0}
-            with (
-                patch.object(search.ordinary, "Ordinary", return_value=metric),
-                patch.object(search, "manual_diagnostics", return_value={}),
-                patch.object(search, "ReplayServer", Replay),
-                patch.object(search.inventory, "AssetFactory", Factory),
-            ):
-                search.measure(args, report, Replay(), baseline.keys())
-
-            self.assertTrue(report["complete"])
+            report = self.run_studies(output)
             self.assertEqual(report["selected"], "tpe_001")
+            selected = report["entries"][report["selected"]]
+            self.assertFalse(selected["eligible"])
+            self.assertTrue(report["entries"]["tpe_002"]["eligible"])
+            self.assertLess(report["entries"]["random_002"]["action_ratio"], selected["action_ratio"])
             frozen = output / "selection.properties"
-            self.assertEqual(search.frozen_asset(frozen), output / search.SELECTION_ASSET)
+            asset = search.frozen_asset(frozen)
+            self.assertEqual(asset, output / search.SELECTION_ASSET)
+            self.assertEqual(asset.read_bytes(), (output / selected["asset"]["path"]).read_bytes())
             self.assertEqual(report["selection_sha256"], search.digest(frozen))
-            self.assertEqual(report["selection_asset_sha256"], search.digest(search.frozen_asset(frozen)))
-            for name in search.JOINT_STUDIES:
-                trials = [report["entries"][f"{name}_{i:03d}"] for i in range(5)]
-                self.assertEqual([entry["trial"]["start"] for entry in trials], ["C", "narrow", "broad", "independent", None])
-                self.assertEqual(trials[1]["asset"]["config"], search.INVENTORY_STARTS[0])
-                self.assertEqual(trials[2]["asset"]["config"], search.INVENTORY_STARTS[1])
-                self.assertIsNone(trials[0]["asset"])
-                if retain_baseline:
-                    self.assertIsNone(trials[3]["asset"])
-                    self.assertNotIn("inventoryCapBin", trials[3]["trial"]["params"])
-                else:
-                    self.assertEqual(trials[3]["asset"]["config"], search.INVENTORY_STARTS[0])
-                self.assertIsNotNone(trials[4]["asset"])
-                self.assertNotIn("inventoryUseBase", trials[4]["trial"]["params"])
-                self.assertEqual(report["studies"][name]["trials"], 5)
-            for name in search.INDEPENDENT_STUDIES:
-                self.assertEqual(report["studies"][name]["trials"], 4)
-                self.assertEqual(report["entries"][f"{name}_000"]["action_ratio"], 1)
+            self.assertEqual(report["selection_asset_sha256"], search.digest(asset))
 
-    def test_each_inventory_branch_samples_every_cap_uniformly(self):
-        for retain, minimum in ((True, 22), (False, 0)):
-            config = {**search.INVENTORY_STARTS[1], "inventoryRetainC": retain}
-            params = search.inventory_params(config)
-            caps = Counter(
-                search.effective_inventory({**params, "inventoryCapBin": bin_index})["inventoryMaxChunks"]
-                for bin_index in range(search.CAP_BINS)
-            )
-            self.assertEqual(caps, dict.fromkeys(range(minimum, 36), search.CAP_BINS // (36 - minimum)))
-            for cap in range(minimum, 36):
-                expected = {**config, "inventoryMaxChunks": cap}
-                self.assertEqual(search.effective_inventory(search.inventory_params(expected)), expected)
+    def test_archives_primary_best_even_when_it_does_not_improve_baseline(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            report = self.run_studies(output, primary_totals=(11, 12))
+            self.assertEqual(report["selected"], "tpe_001")
+            self.assertEqual(report["entries"][report["selected"]]["action_ratio"], 1.1)
+            self.assertIsNotNone(search.frozen_asset(output / "selection.properties"))
 
 
 class PairedReplayTest(unittest.TestCase):
@@ -275,7 +348,7 @@ class PairedReplayTest(unittest.TestCase):
         }
         self.assertFalse(entries["best"]["eligible"])
         self.assertFalse(entries["C"]["eligible"])
-        self.assertEqual(search.best_entries(entries, entries), ("best", "better"))
+        self.assertTrue(entries["better"]["eligible"])
 
     def test_failures_are_penalized_and_baseline_support_stays_fixed(self):
         failed = self.keys[0]

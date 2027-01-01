@@ -2,12 +2,17 @@
 """完了した再生結果から、基準 C と対にした集計を JSON で出力します。"""
 
 import argparse
+from contextlib import contextmanager
+import gzip
 import json
+import math
 from pathlib import Path
 import re
+import sqlite3
 from tempfile import TemporaryDirectory
 
 import numpy as np
+import optuna
 
 if __package__:
     from . import ordinary, search
@@ -20,8 +25,7 @@ DOMAINS = ("web", "chat")
 LAYOUTS = ("ten", "qwerty")
 CELLS = {f"{domain}/{layout}" for domain in DOMAINS for layout in LAYOUTS}
 MODEL_LABEL = re.compile(
-    r"(?:[ABCD]|inventory_mask|inventory_trim|append_off|promotion_off|ranking_bonus|selected_candidate"
-    r"|(?:tpe|tpe_multivariate|random|inventory|promotion|ranking)_[0-9]+)"
+    rf"(?:[ABCD]|selected_candidate|(?:{'|'.join(search.STUDY_NAMES)})_[0-9]+)"
 )
 DRAWS = 10_000
 SEED = 77
@@ -74,6 +78,8 @@ def load_report(directory, phase):
         raise ValueError("再生済みのモデルまたはその識別子が不正です")
     if report["selection_protocol"] != search.SELECTION_PROTOCOL:
         raise ValueError("報告書の選定条件が一致しません")
+    if report["deployment_diagnostics"] != search.DEPLOYMENT_DIAGNOSTICS:
+        raise ValueError("報告書の配布時の診断条件が一致しません")
     expected_inputs = search.SHARED_INPUTS | {"scenarios"}
     if phase == "test" and "selected_candidate" in report["entries"]:
         expected_inputs |= {"candidate"}
@@ -98,7 +104,7 @@ def checked_input(report, name, override=None):
     return path
 
 
-def summarize(directory, report, scenarios_path, asset, pool_path):
+def summarize(directory, report, scenarios_path, asset, pool_endings):
     scenarios = checked_input(report, "scenarios", scenarios_path)
     asset = checked_input(report, "asset_c", asset)
     checked_input(report, "ordinary", Path(ordinary.__file__))
@@ -109,8 +115,6 @@ def summarize(directory, report, scenarios_path, asset, pool_path):
     paired = search.Paired(baseline)
     if {f"{domain}/{layout}" for domain, layout in paired.support} != CELLS:
         raise ValueError("領域と配列の組が四つそろっていません")
-    pool = search.inventory.load_pool(checked_input(report, "pool", pool_path))
-    pool_endings = {item["surface"] for item in pool["candidates"]}
     ordinary_units = ordinary.Ordinary(scenarios, asset, directory, baseline, pool_endings)
     results = {}
     for label, entry in sorted(report["entries"].items()):
@@ -148,54 +152,56 @@ def summarize(directory, report, scenarios_path, asset, pool_path):
     }
 
 
-def check_trial(directory, report, name, label, index, combined):
-    entry = report["entries"][label]
-    if name in (*search.JOINT_STUDIES, "inventory"):
-        starts = ["C", "narrow", "broad"]
-        if name in search.JOINT_STUDIES and combined is not None:
-            starts.append("independent")
-    else:
-        starts = ["C"]
-    expected_start = starts[index] if index < len(starts) else None
-    params = entry["trial"]["params"]
-    if entry["trial"]["start"] != expected_start:
-        raise ValueError(f"探索の初期試行が一致しません ({label})")
+def read_chunk_keys(asset):
+    with gzip.open(asset, "rt", encoding="utf-8") as stream:
+        if stream.readline().rstrip("\n") != search.inventory.screen.HEADER:
+            raise ValueError(f"語彙資産の形式が不正です ({asset.name})")
+        chunks = set()
+        for line in stream:
+            if line.startswith("L\t"):
+                _, reading, surface, kind, _ = line.split("\t", 4)
+                if kind == "chunk":
+                    chunks.add((reading, surface))
+        return chunks
+
+
+def check_trial(directory, name, label, entry, trial, surfaces):
+    if (trial.state != optuna.trial.TrialState.COMPLETE or trial.datetime_start is None
+            or trial.datetime_complete is None or trial.datetime_complete < trial.datetime_start
+            or entry["trial"] != {"params": trial.params}):
+        raise ValueError(f"保存した試行の状態、時刻または設定が一致しません ({label})")
+    params = trial.params
     runtime_keys = set()
     if name in (*search.JOINT_STUDIES, "promotion"):
         runtime_keys.update(search.C_PROMOTION)
     if name in (*search.JOINT_STUDIES, "ranking"):
         runtime_keys.update(search.C_RANKING)
+    inventory_keys = set()
     has_inventory = name in (*search.JOINT_STUDIES, "inventory")
-    use_base = expected_start == "C" or (expected_start == "independent" and combined is not None and
-                                         "inventoryCapBin" not in combined)
-    param_keys = runtime_keys.copy()
-    if has_inventory and not use_base:
-        param_keys.update(search.inventory_params(search.INVENTORY_STARTS[0]))
-    if params.keys() != param_keys or entry["config"] != {key: params[key] for key in runtime_keys}:
+    if has_inventory:
+        switches = {f"phrase_{surface}" for surface in surfaces}
+        inventory_keys = switches | {"inventoryTransitionMinCount", "inventoryTransitionScale"}
+        expected_distribution = optuna.distributions.CategoricalDistribution([False, True])
+        if any(type(params.get(key)) is not bool or trial.distributions[key] != expected_distribution
+               for key in switches):
+            raise ValueError(f"試行の連語の選択が不正です ({label})")
+    runtime_config = {key: params[key] for key in runtime_keys}
+    if params.keys() != runtime_keys | inventory_keys or entry["config"] != runtime_config:
         raise ValueError(f"試行の設定が一致しません ({label})")
-    expected_params = None
-    if expected_start == "C":
-        defaults = search.C_PROMOTION | search.C_RANKING
-        expected_params = {key: defaults[key] for key in runtime_keys}
-        prior = report["entries"]["C"]
-        if any(entry[key] != prior[key] for key in ("action_ratio", "new_failures", "ordinary_units")):
-            raise ValueError(f"基準 C の設定を再生した試行の集計が一致しません ({label})")
-    if expected_start in ("narrow", "broad"):
-        defaults = search.C_PROMOTION | search.C_RANKING
-        expected_params = {key: defaults[key] for key in runtime_keys}
-        expected_params.update(search.inventory_params(search.INVENTORY_STARTS[0 if expected_start == "narrow" else 1]))
-    if expected_start == "independent":
-        expected_params = combined
-    if expected_params is not None and params != expected_params:
-        raise ValueError(f"探索の初期試行の設定が一致しません ({label})")
     asset = entry["asset"]
-    replay_config = entry["config"].copy()
-    if has_inventory and not use_base:
+    if trial.value != entry["action_ratio"] or trial.value is None or not math.isfinite(trial.value):
+        raise ValueError(f"保存した試行の目的値が一致しません ({label})")
+    replay_config = runtime_config
+    if has_inventory:
         path = directory / f"{label}.tsv.gz"
-        if asset is None or asset["path"] != path.name or asset["sha256"] != search.digest(path) or asset["bytes"] != path.stat().st_size:
+        if (asset is None or asset["path"] != path.name or asset["sha256"] != search.digest(path)
+                or asset["bytes"] != path.stat().st_size):
             raise ValueError(f"試行の語彙の SHA-256 またはサイズが一致しません ({label})")
-        if asset["config"] != search.effective_inventory(params):
+        if asset["config"] != {key: params[key] for key in inventory_keys}:
             raise ValueError(f"試行の語彙の生成設定が一致しません ({label})")
+        chosen = {surface for surface in surfaces if params[f"phrase_{surface}"]}
+        if asset["chunks"] != sorted(chosen) or read_chunk_keys(path) != {(surface, surface) for surface in chosen}:
+            raise ValueError(f"試行で選んだ連語と再生用語彙が一致しません ({label})")
         replay_config["asset"] = path.name
     elif asset is not None:
         raise ValueError(f"基準語彙を使う試行の語彙設定が不正です ({label})")
@@ -206,57 +212,73 @@ def check_trial(directory, report, name, label, index, combined):
             raise ValueError(f"試行の実行設定の SHA-256 が一致しません ({label})")
 
 
-def check_tune_selection(directory, report):
+@contextmanager
+def optuna_archive(directory):
+    path = directory / "study.sqlite3"
+    if not path.is_file():
+        raise ValueError(f"Optuna の保存ファイルがありません ({path.name})")
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    try:
+        storage = optuna.storages.RDBStorage(
+            "sqlite://", engine_kwargs={"creator": lambda: sqlite3.connect(uri, uri=True)},
+            skip_table_creation=True,
+        )
+    except optuna.exceptions.StorageInternalError as error:
+        raise ValueError(f"Optuna の保存ファイルを読み出せません ({path.name})") from error
+    try:
+        yield storage
+    finally:
+        storage.remove_session()
+        storage.engine.dispose()
+
+
+def check_tune_selection(directory, report, surfaces):
     entries = report["entries"]
-    joint = report["budget_per_sampler"]
-    independent = report["independent_budget"]
-    if (type(joint) is not int or type(independent) is not int or
-            joint < (5 if independent else 4) or independent != 0 and independent < 4):
-        raise ValueError("tune の試行数が不正です")
-    budgets = search.study_budgets(joint, independent)
-    if report["studies"].keys() != budgets.keys():
+    minutes = report["minutes"]
+    if type(minutes) not in (int, float) or not math.isfinite(minutes) or minutes <= 0:
+        raise ValueError("tune の探索時間が不正です")
+    if report["studies"].keys() != set(search.STUDY_NAMES):
         raise ValueError("tune の探索の種類が一致しません")
-    searched = []
-    for name, budget in budgets.items():
-        labels = [f"{name}_{i:03d}" for i in range(budget)]
-        if any(label not in entries for label in labels):
-            raise ValueError(f"tune の試行結果がそろっていません ({name})")
-        unconstrained, eligible = search.best_entries(entries, labels)
-        if report["studies"][name] != {
-            "trials": budget, "best_unconstrained": unconstrained, "best_eligible": eligible,
-        }:
-            raise ValueError(f"tune の探索別の選定結果が一致しません ({name})")
-        searched.extend(labels)
-    combined = search.combined_params(entries, report["studies"]) if independent else None
-    for name, budget in budgets.items():
-        for i in range(budget):
-            check_trial(directory, report, name, f"{name}_{i:03d}", i, combined)
-    if entries.keys() != set("ABCD") | search.one_factor_configs().keys() | set(searched):
+    searched = set()
+    with optuna_archive(directory) as storage:
+        summaries = optuna.study.get_all_study_summaries(storage, include_best_trial=False)
+        if {summary.study_name for summary in summaries} != set(search.STUDY_NAMES):
+            raise ValueError("保存した Optuna の探索の種類が一致しません")
+        for name in search.STUDY_NAMES:
+            study = optuna.load_study(study_name=name, storage=storage)
+            if study.directions != [optuna.study.StudyDirection.MINIMIZE]:
+                raise ValueError(f"保存した探索の目的値の方向が一致しません ({name})")
+            trials = study.get_trials(deepcopy=False)
+            for index, trial in enumerate(trials):
+                label = f"{name}_{index:03d}"
+                if trial.number != index or label not in entries:
+                    raise ValueError(f"tune の試行結果がそろっていません ({name})")
+                check_trial(directory, name, label, entries[label], trial, surfaces)
+                searched.add(label)
+            if not trials or report["studies"][name] != {
+                "trials": len(trials), "best_trial": f"{name}_{study.best_trial.number:03d}",
+            }:
+                raise ValueError(f"tune の探索別の選定結果が一致しません ({name})")
+    if entries.keys() != set("ABCD") | searched:
         raise ValueError("tune の計測済みモデルが一致しません")
-    unconstrained, selected = search.best_entries(entries, searched)
-    if (report["best_unconstrained"], report["selected"]) != (unconstrained, selected):
-        raise ValueError("tune の選定結果が一致しません")
+    selected = report["studies"][search.PRIMARY_STUDY]["best_trial"]
+    if report["selected"] != selected:
+        raise ValueError("tune の選定結果が一次探索の最良試行と一致しません")
     frozen = directory / "selection.properties"
     selected_asset = directory / search.SELECTION_ASSET
-    if selected is None:
-        if report["selection_sha256"] is not None or report["selection_asset_sha256"] is not None or frozen.exists() or selected_asset.exists():
-            raise ValueError("基準 C を維持する tune に選定設定が含まれます")
-        return "C", unconstrained
+    entry = entries[selected]
     with TemporaryDirectory() as temp:
         canonical = Path(temp) / "selection.properties"
-        search.write_properties(canonical, search.selection_config(entries[selected]))
+        search.write_properties(canonical, search.selection_config(entry))
         if not search.digest(frozen) == report["selection_sha256"] == search.digest(canonical):
             raise ValueError("tune で固定した設定の SHA-256 が一致しません (candidate)")
-    asset = entries[selected]["asset"]
-    if asset is not None:
-        if search.frozen_asset(frozen) != selected_asset or report["selection_asset_sha256"] != asset["sha256"]:
-            raise ValueError("tune の選定語彙の SHA-256 が一致しません (candidate_asset)")
-    elif report["selection_asset_sha256"] is not None or selected_asset.exists():
-        raise ValueError("tune の選定設定に余分な語彙が含まれます")
-    return selected, unconstrained
+    if (search.frozen_asset(frozen) != selected_asset
+            or report["selection_asset_sha256"] != entry["asset"]["sha256"]):
+        raise ValueError("tune の選定語彙の SHA-256 が一致しません (candidate_asset)")
+    return selected
 
 
-def check_test(directory, tune_report, test_report, selected):
+def check_test(directory, tune_report, test_report):
     if tune_report["mode"] != test_report["mode"]:
         raise ValueError("tune と test の再生モードが一致しません")
     if tune_report["replay_source"]["sha256"] != test_report["replay_source"]["sha256"]:
@@ -264,36 +286,38 @@ def check_test(directory, tune_report, test_report, selected):
     for name in sorted(search.SHARED_INPUTS):
         if tune_report["inputs"][name]["sha256"] != test_report["inputs"][name]["sha256"]:
             raise ValueError(f"tune と test の入力の SHA-256 が一致しません ({name})")
-    test_label = "C" if selected == "C" else "selected_candidate"
+    test_label = "selected_candidate"
     if test_report["entries"].keys() != set("ABCD") | {test_label}:
         raise ValueError("test で計測したモデルが tune の選定結果と一致しません")
     if (test_report["studies"] or test_report["selected"] is not None or
             test_report["selection_sha256"] is not None or test_report["selection_asset_sha256"] is not None):
         raise ValueError("test の報告書に探索または選定結果が含まれます")
-    if selected != "C":
-        config_path = checked_input(test_report, "candidate", directory / "selected_candidate.properties")
-        if test_report["inputs"]["candidate"]["sha256"] != tune_report["selection_sha256"]:
-            raise ValueError("tune と test の設定の SHA-256 が一致しません (candidate)")
-        asset = search.frozen_asset(config_path)
-        if asset is not None:
-            checked_input(test_report, "candidate_asset", asset)
-            if test_report["inputs"]["candidate_asset"]["sha256"] != tune_report["selection_asset_sha256"]:
-                raise ValueError("tune と test の語彙の SHA-256 が一致しません (candidate_asset)")
-        elif "candidate_asset" in test_report["inputs"] or tune_report["selection_asset_sha256"] is not None:
-            raise ValueError("test の選定語彙が tune の選定結果と一致しません")
+    config_path = checked_input(test_report, "candidate", directory / "selected_candidate.properties")
+    if test_report["inputs"]["candidate"]["sha256"] != tune_report["selection_sha256"]:
+        raise ValueError("tune と test の設定の SHA-256 が一致しません (candidate)")
+    asset = search.frozen_asset(config_path)
+    if asset is None:
+        raise ValueError("test の選定語彙が tune の選定結果と一致しません")
+    checked_input(test_report, "candidate_asset", asset)
+    if test_report["inputs"]["candidate_asset"]["sha256"] != tune_report["selection_asset_sha256"]:
+        raise ValueError("tune と test の語彙の SHA-256 が一致しません (candidate_asset)")
     return test_label
 
 
 def analyze(tune, test, tune_scenarios, test_scenarios, asset, pool_path=None):
     tune_report = load_report(tune, "tune")
-    tune_summary = summarize(tune, tune_report, tune_scenarios, asset, pool_path)
-    selected, unconstrained = check_tune_selection(tune, tune_report)
+    baseline_asset = checked_input(tune_report, "asset_c", asset)
+    pool = search.inventory.load_pool(checked_input(tune_report, "pool", pool_path))
+    pool_endings = {item["surface"] for item in pool["candidates"]}
+    surfaces = pool_endings | {surface for _, surface in read_chunk_keys(baseline_asset)}
+    tune_summary = summarize(tune, tune_report, tune_scenarios, baseline_asset, pool_endings)
+    selected = check_tune_selection(tune, tune_report, surfaces)
     output = {
         "selected_on_tune": selected,
-        "best_unconstrained_on_tune": unconstrained,
         "selection_protocol": search.SELECTION_PROTOCOL,
+        "deployment_diagnostics": search.DEPLOYMENT_DIAGNOSTICS,
         "tune_search": {name: tune_report[name] for name in
-                        ("seed", "budget_per_sampler", "independent_budget", "optuna_version", "studies",
+                        ("minutes", "optuna_version", "studies",
                          "selection_sha256", "selection_asset_sha256")},
         "bootstrap": {"draws": DRAWS, "seed": SEED, "level": 0.95},
         "methods": {
@@ -309,8 +333,8 @@ def analyze(tune, test, tune_scenarios, test_scenarios, asset, pool_path=None):
     }
     if test is not None:
         test_report = load_report(test, "test")
-        output["selected_test_model"] = check_test(test, tune_report, test_report, selected)
-        output["test"] = summarize(test, test_report, test_scenarios, asset, pool_path)
+        output["selected_test_model"] = check_test(test, tune_report, test_report)
+        output["test"] = summarize(test, test_report, test_scenarios, baseline_asset, pool_endings)
     return output
 
 

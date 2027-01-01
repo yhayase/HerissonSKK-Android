@@ -37,8 +37,12 @@ REPLAY_BUILD_FILES = (
     "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties",
 )
 FIELDS = ["model", "domain", "doc", "sentence", "layout", "total", "saved", "status"]
+PRIMARY_STUDY = "tpe"
 SELECTION_PROTOCOL = {
+    "study": PRIMARY_STUDY,
     "objective": "equal_cell_mean_action_ratio_vs_c",
+}
+DEPLOYMENT_DIAGNOSTICS = {
     "require_improvement": True,
     "max_new_failures": 0,
     "max_pooled_ordinary_added_actions": 0,
@@ -47,28 +51,10 @@ SHARED_INPUTS = frozenset({
     "dictionary", "asset_c", "asset_a", "learned", "ranker_patch", "search", "ordinary",
     "replay_script", "replay", "replay_driver", "personal_dictionary", "replay_init", "inventory", "pool",
 })
-JOINT_STUDIES = ("tpe", "tpe_multivariate", "random")
+JOINT_STUDIES = (PRIMARY_STUDY, "random")
+INDEPENDENT_STUDIES = ("inventory", "promotion", "ranking")
+STUDY_NAMES = (*JOINT_STUDIES, *INDEPENDENT_STUDIES)
 SELECTION_ASSET = "selection.tsv.gz"
-C_CHUNKS = 21
-MAX_CHUNKS = 35
-# 語彙数の候補が 14 通りと 36 通りのどちらでも、各値に同数の区間を割り当てます。
-CAP_BINS = math.lcm(MAX_CHUNKS - C_CHUNKS, MAX_CHUNKS + 1)
-INVENTORY_DEFAULTS = {
-    "inventoryMinDocuments": 0, "inventorySupportWeight": 0.0,
-    "inventoryTransitionMinCount": 100_000, "inventoryTransitionScale": 1.0,
-}
-INVENTORY_STARTS = (
-    {
-        "inventoryMinCount": 8_000_000, "inventoryMinAssociation": 0.02,
-        "inventoryMaxParts": 2, "inventoryMaxLength": 4, "inventoryMaxChunks": 8,
-        "inventoryRetainC": False, **INVENTORY_DEFAULTS,
-    },
-    {
-        "inventoryMinCount": 25_000, "inventoryMinAssociation": 0.001,
-        "inventoryMaxParts": 3, "inventoryMaxLength": 6, "inventoryMaxChunks": 35,
-        "inventoryRetainC": True, **INVENTORY_DEFAULTS,
-    },
-)
 C_PROMOTION = {
     "weakSlots": 1, "strongSlots": 3, "weakCount": 8, "strongCount": 2,
     "minContextLength": 1, "strongMinLength": 2, "weakShare": 0.0, "strongShare": 0.0,
@@ -79,7 +65,6 @@ C_RANKING = {
     "recentWeight": 0.25, "skkOrderWeight": 0.0, "keysWeight": 0.0,
     "chunkBonus": 0.0, "lengthBonus": 0.0,
 }
-INDEPENDENT_STUDIES = ("inventory", "promotion", "ranking")
 SCENARIO_FIELDS = ["split", "domain", "doc", "sentence", "surface", "reading"]
 BASELINE_NAMES = {
     "A": "e62b934 の語彙と #77 の再生経路。直接追記と連語昇格を無効化",
@@ -254,11 +239,6 @@ def evaluate_model(paired, ordinary_units, label, rows):
     return result
 
 
-def best_entries(entries, labels):
-    ranked = sorted(labels, key=lambda label: entries[label]["action_ratio"])
-    return ranked[0], next((label for label in ranked if entries[label]["eligible"]), None)
-
-
 def manual_diagnostics(path, baseline):
     cells = {}
     seen = set()
@@ -333,6 +313,19 @@ class ReplayServer:
             self.log.close()
             raise
 
+    def _wait_for(self, path, operation):
+        start = time.monotonic()
+        while not path.is_file():
+            if self.process.poll() is not None:
+                raise RuntimeError(f"再生サーバーが終了しました ({self.process.returncode}) {self.log.name}")
+            if time.monotonic() - start > self.timeout:
+                raise TimeoutError(f"{operation}が制限時間を超えました {self.log.name}")
+            time.sleep(0.15)
+        return start
+
+    def wait_ready(self):
+        self._wait_for(self.requests / "ready", "再生サーバーの起動")
+
     def run(self, label, config):
         output = self.output / f"{label}.tsv"
         request = self.requests / f"{label}.request.tsv"
@@ -346,18 +339,11 @@ class ReplayServer:
         if any(character in str(self.output) for character in "\r\n\t"):
             raise ValueError("出力パスには改行やタブを使えません")
         atomic_write(request, f"{config_path}\t{output}\n")
-        start = time.monotonic()
-        while True:
-            if ack.is_file():
-                status = ack.read_text(encoding="utf-8").rstrip("\r\n")
-                if status != "OK":
-                    raise RuntimeError(f"{label} の再生に失敗しました [{status}] {self.log.name}")
-                return read_rows(output, label), time.monotonic() - start
-            if self.process.poll() is not None:
-                raise RuntimeError(f"再生サーバーが終了しました ({self.process.returncode}) {self.log.name}")
-            if time.monotonic() - start > self.timeout:
-                raise TimeoutError(f"{label} の再生が制限時間を超えました {self.log.name}")
-            time.sleep(0.15)
+        start = self._wait_for(ack, f"{label} の再生")
+        status = ack.read_text(encoding="utf-8").rstrip("\r\n")
+        if status != "OK":
+            raise RuntimeError(f"{label} の再生に失敗しました [{status}] {self.log.name}")
+        return read_rows(output, label), time.monotonic() - start
 
     def __exit__(self, exc_type, _exc_value, _traceback):
         self.close(early=exc_type is not None)
@@ -427,54 +413,15 @@ def fixed_configs(args):
     return configs
 
 
-def one_factor_configs():
+def inventory_config(trial, factory):
     return {
-        "inventory_mask": {"chunkMinFrequency": 800},
-        "inventory_trim": {"chunkMinFrequency": 800, "keepLowFrequencyWords": False},
-        "append_off": {"append": False},
-        "promotion_off": {"promotion": False},
-        "ranking_bonus": {"chunkBonus": 0.75},
-    }
-
-
-def inventory_config(trial):
-    return {
-        "inventoryMinCount": trial.suggest_int("inventoryMinCount", 25_000, 8_000_000, log=True),
-        "inventoryMinAssociation": trial.suggest_categorical("inventoryMinAssociation", [0.0, 0.001, 0.005, 0.02, 0.05]),
-        "inventoryMaxParts": trial.suggest_int("inventoryMaxParts", 2, 3),
-        "inventoryMaxLength": trial.suggest_int("inventoryMaxLength", 3, 6),
-        "inventoryCapBin": trial.suggest_int("inventoryCapBin", 0, CAP_BINS - 1),
-        "inventoryRetainC": trial.suggest_categorical("inventoryRetainC", [False, True]),
-        "inventoryMinDocuments": trial.suggest_categorical("inventoryMinDocuments", [0, 2, 8, 24]),
-        "inventorySupportWeight": trial.suggest_float("inventorySupportWeight", 0.0, 1.0, step=0.25),
+        **{
+            name: trial.suggest_categorical(name, [False, True])
+            for name in (f"phrase_{surface}" for surface in factory.surfaces)
+        },
         "inventoryTransitionMinCount": trial.suggest_categorical("inventoryTransitionMinCount", [100_000, 250_000, 1_000_000]),
         "inventoryTransitionScale": trial.suggest_categorical("inventoryTransitionScale", [0.0, 0.5, 1.0, 2.0]),
     }
-
-
-def cap_range(retain_c):
-    minimum = C_CHUNKS + 1 if retain_c else 0
-    return minimum, CAP_BINS // (MAX_CHUNKS - minimum + 1)
-
-
-def inventory_params(config):
-    params = dict(config)
-    cap = params.pop("inventoryMaxChunks")
-    minimum, width = cap_range(params["inventoryRetainC"])
-    if not minimum <= cap <= MAX_CHUNKS:
-        raise ValueError("連語数の上限が設定範囲外です")
-    params["inventoryCapBin"] = (cap - minimum) * width + width // 2
-    return params
-
-
-def effective_inventory(params):
-    config = {key: params[key] for key in INVENTORY_STARTS[0] if key != "inventoryMaxChunks"}
-    cap_bin = params["inventoryCapBin"]
-    if type(cap_bin) is not int or not 0 <= cap_bin < CAP_BINS:
-        raise ValueError("連語数の区間が設定範囲外です")
-    minimum, width = cap_range(config["inventoryRetainC"])
-    config["inventoryMaxChunks"] = minimum + cap_bin // width
-    return config
 
 
 def promotion_config(trial):
@@ -507,31 +454,6 @@ def ranking_config(trial):
     }
 
 
-def study_budgets(joint, independent):
-    budgets = dict.fromkeys(JOINT_STUDIES, joint)
-    if independent:
-        budgets.update(dict.fromkeys(INDEPENDENT_STUDIES, independent))
-    return budgets
-
-
-def enqueue_starts(study, name):
-    promotion = C_PROMOTION if name in (*JOINT_STUDIES, "promotion") else {}
-    ranking = C_RANKING if name in (*JOINT_STUDIES, "ranking") else {}
-    study.enqueue_trial({**promotion, **ranking}, user_attrs={"start": "C"})
-    if name in (*JOINT_STUDIES, "inventory"):
-        for label, config in zip(("narrow", "broad"), INVENTORY_STARTS):
-            study.enqueue_trial({**inventory_params(config), **promotion, **ranking}, user_attrs={"start": label})
-
-
-def combined_params(entries, independent):
-    combined = {}
-    for name in INDEPENDENT_STUDIES:
-        summary = independent[name]
-        label = summary["best_eligible"] or summary["best_unconstrained"]
-        combined.update(entries[label]["trial"]["params"])
-    return combined
-
-
 def selection_config(entry):
     config = entry["config"].copy()
     if entry.get("asset") is not None:
@@ -561,6 +483,7 @@ def measure(args, report, server, expected):
     def save():
         atomic_write(report_path, json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
 
+    server.wait_ready()
     baseline, baseline_time = server.run("C", {})
     if baseline.keys() != expected:
         raise ValueError("再生入力と基準 C の文・配列の組が一致しません")
@@ -580,11 +503,9 @@ def measure(args, report, server, expected):
         if asset is not None:
             replay_config = dict(config, asset=asset["path"])
         rows, seconds = replay.run(label, replay_config)
+        if rows.keys() != expected:
+            raise ValueError(f"再生入力と再生結果の文・配列の組が一致しません ({label})")
         result = evaluate_model(paired, ordinary_units, label, rows)
-        if trial_record is not None and trial_record["start"] == "C" and (
-            rows != baseline or result["ordinary_units"] != entries["C"]["ordinary_units"]
-        ):
-            raise ValueError(f"基準 C の設定を再生した試行の結果が一致しません ({label})")
         recorded_config = ({key: str(value) if isinstance(value, Path) else value for key, value in config.items()}
                            if isinstance(config, dict) else str(config))
         entry = {"seconds": seconds, "config": recorded_config, **result}
@@ -592,7 +513,6 @@ def measure(args, report, server, expected):
             entry.update(trial=trial_record, asset=asset)
         with report_lock:
             entries[label] = entry
-            save()
         print(f"{label}: {result['action_ratio']:.7f} losses={sum(cell['losses'] for cell in result['cells'].values())}"
               f" ordinary_added_actions={result['ordinary_units']['added_actions']}"
               f" failures={result['new_failures']} elapsed={seconds:.1f}s", flush=True)
@@ -620,82 +540,70 @@ def measure(args, report, server, expected):
         report["complete"] = True
         save()
         return
-    for label, config in one_factor_configs().items():
-        evaluate(label, config)
     if args.fixed_only:
         report["complete"] = True
         save()
         return
 
     storage = optuna.storages.RDBStorage("sqlite:///" + str(args.output / "study.sqlite3"))
-    budgets = study_budgets(args.trials, args.independent_trials)
     studies = {}
-    for name, budget in budgets.items():
-        if name == "random":
-            sampler = optuna.samplers.RandomSampler(seed=args.seed)
-        else:
-            sampler = optuna.samplers.TPESampler(
-                seed=args.seed, n_startup_trials=min(5, budget - 1),
-                multivariate=name == "tpe_multivariate", group=name == "tpe_multivariate",
-            )
-        study = optuna.create_study(direction="minimize", sampler=sampler, storage=storage, study_name=name)
-        enqueue_starts(study, name)
-        studies[name] = study
+    for name in STUDY_NAMES:
+        sampler = {"sampler": optuna.samplers.RandomSampler()} if name == "random" else {}
+        studies[name] = optuna.create_study(storage=storage, study_name=name, **sampler)
 
     def optimize(name, replay):
         study = studies[name]
         has_inventory = name in (*JOINT_STUDIES, "inventory")
-        factory = inventory.AssetFactory(C_ASSET, args.loaded_pool) if has_inventory else None
-        completed = []
+        factory = args.asset_factory
 
         def objective(trial):
             label = f"{name}_{trial.number:03d}"
-            start = trial.user_attrs.get("start")
-            use_base = start == "C" or (start == "independent" and combined is not None and
-                                        "inventoryCapBin" not in combined)
-            inventory_parameters = inventory_config(trial) if has_inventory and not use_base else {}
+            inventory_parameters = inventory_config(trial, factory) if has_inventory else {}
             config = {}
             if name in (*JOINT_STUDIES, "promotion"):
                 config.update(promotion_config(trial))
             if name in (*JOINT_STUDIES, "ranking"):
                 config.update(ranking_config(trial))
+            trial_record = {"params": trial.params}
             asset = None
-            if inventory_parameters:
+            if has_inventory:
                 path = args.output / f"{label}.tsv.gz"
-                effective = effective_inventory(inventory_parameters)
-                asset = {"path": path.name, "config": effective, **factory.write(path, effective)}
+                stats = factory.write(path, inventory_parameters)
+                asset = {"path": path.name, "config": inventory_parameters, **stats}
                 if asset["sha256"] != digest(path):
                     raise ValueError(f"生成した語彙の SHA-256 が一致しません ({label})")
-            result = evaluate(label, config, replay=replay, asset=asset,
-                              trial_record={"start": start, "params": trial.params})
-            completed.append(label)
-            trial.set_user_attr("entry", label)
-            trial.set_user_attr("eligible", result["eligible"])
-            trial.set_user_attr("new_failures", result["new_failures"])
-            trial.set_user_attr("ordinary_added_actions", result["ordinary_units"]["added_actions"])
-            if asset is not None:
-                trial.set_user_attr("asset_sha256", asset["sha256"])
+            result = evaluate(label, config, replay=replay, asset=asset, trial_record=trial_record)
             return result["action_ratio"]
 
-        study.optimize(objective, n_trials=budgets[name], n_jobs=1)
-        unconstrained, eligible = best_entries(entries, completed)
+        study.optimize(objective, timeout=args.minutes * 60)
+        best = f"{name}_{study.best_trial.number:03d}"
         with report_lock:
-            report["studies"][name] = {
-                "trials": len(completed), "best_unconstrained": unconstrained, "best_eligible": eligible,
-            }
+            report["studies"][name] = {"trials": len(study.trials), "best_trial": best}
+            if name == PRIMARY_STUDY:
+                report["selected"] = best
+                entry = entries[best]
+                frozen = args.output / "selection.properties"
+                shutil.copyfile(args.output / entry["asset"]["path"], args.output / SELECTION_ASSET)
+                write_properties(frozen, selection_config(entry))
+                frozen_asset(frozen)
+                report["selection_asset_sha256"] = entry["asset"]["sha256"]
+                report["selection_sha256"] = digest(frozen)
             save()
-        return completed
 
     # 各 JVM の設定は逐次切り替え、相互に独立した探索だけを並行します。
-    workers = min(args.study_workers, max(len(JOINT_STUDIES), len(INDEPENDENT_STUDIES)))
+    workers = min(args.study_workers, len(INDEPENDENT_STUDIES))
     available = SimpleQueue()
     available.put(server)
     with ExitStack() as stack:
+        replays = []
         for index in range(1, workers):
             worker_dir = args.output / f"replay-worker-{index}"
             worker_dir.mkdir()
             worker = ReplayServer(args.scenarios, args.dictionary, worker_dir, args.mode, args.timeout, args.output)
             stack.push(worker.__exit__)
+            replays.append(worker)
+        for worker in replays:
+            worker.wait_ready()
             available.put(worker)
         executor = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
 
@@ -706,29 +614,10 @@ def measure(args, report, server, expected):
             finally:
                 available.put(replay)
 
-        def run_wave(names):
-            jobs = {name: executor.submit(run_study, name) for name in names}
-            return {name: job.result() for name, job in jobs.items()}
-
-        combined = None
-        independent = run_wave(name for name in INDEPENDENT_STUDIES if name in studies)
-        if independent:
-            combined = combined_params(entries, report["studies"])
-            for name in JOINT_STUDIES:
-                studies[name].enqueue_trial(combined, user_attrs={"start": "independent"})
-
-        joint = run_wave(JOINT_STUDIES)
-    searched = [label for labels in (*joint.values(), *independent.values()) for label in labels]
-    report["best_unconstrained"], report["selected"] = best_entries(entries, searched)
-    if report["selected"] is not None:
-        frozen = args.output / "selection.properties"
-        entry = entries[report["selected"]]
-        if entry["asset"] is not None:
-            shutil.copyfile(args.output / entry["asset"]["path"], args.output / SELECTION_ASSET)
-            report["selection_asset_sha256"] = entry["asset"]["sha256"]
-        write_properties(frozen, selection_config(entry))
-        frozen_asset(frozen)
-        report["selection_sha256"] = digest(frozen)
+        for names in (INDEPENDENT_STUDIES, JOINT_STUDIES):
+            jobs = [executor.submit(run_study, name) for name in names]
+            for job in jobs:
+                job.result()
     report["complete"] = True
     save()
 
@@ -740,10 +629,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--phase", choices=("tune", "test"), default="tune")
     parser.add_argument("--mode", choices=("fresh", "seeded", "learning"), default="fresh")
-    parser.add_argument("--trials", type=int, default=12, help="各サンプラーに共通する試行数")
-    parser.add_argument("--independent-trials", type=int, default=4, help="単一要因ごとの試行数。0 で省略します")
+    parser.add_argument("--minutes", type=float, default=30, help="各 Optuna スタディの制限時間（分）")
     parser.add_argument("--study-workers", type=int, default=1, help="同時に稼働させる再生 JVM の数")
-    parser.add_argument("--seed", type=int, default=77)
     parser.add_argument("--timeout", type=float, default=1800, help="リプレイの要求ごとの制限時間（秒）")
     parser.add_argument("--pool", type=Path, help="探索対象の固定した広い連語候補集合")
     parser.add_argument("--prior-asset", type=Path, help="e62b934 の同梱資産")
@@ -751,15 +638,12 @@ def main():
     parser.add_argument("--candidate", type=Path, help="選定済みの設定ファイル（test 専用）")
     quick = parser.add_mutually_exclusive_group()
     quick.add_argument("--baseline-only", action="store_true", help="基準 C だけを測ります")
-    quick.add_argument("--fixed-only", action="store_true", help="A/B/C/D と単一要因の違いを測ります")
+    quick.add_argument("--fixed-only", action="store_true", help="A/B/C/D を測ります")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0 or args.study_workers < 1:
         parser.error("--timeout は正の有限数、--study-workers は 1 以上にします")
-    if args.phase == "tune" and not args.baseline_only and not args.fixed_only:
-        if args.independent_trials != 0 and args.independent_trials < 4:
-            parser.error("--independent-trials は 0 または 4 以上にします")
-        if args.trials < (5 if args.independent_trials else 4):
-            parser.error("--trials は 4 以上、独立探索を使う場合は 5 以上にします")
+    if args.minutes <= 0 or not math.isfinite(args.minutes * 60):
+        parser.error("--minutes は秒に換算できる正の有限数にします")
     if not args.baseline_only and args.prior_asset is None:
         parser.error("A の計測には --prior-asset が必要です")
     if args.candidate and (args.phase != "test" or args.baseline_only):
@@ -781,8 +665,8 @@ def main():
     try:
         args.loaded_pool = inventory.load_pool(args.pool) if args.pool is not None else None
         args.candidate_asset = frozen_asset(args.candidate) if args.candidate is not None else None
-        if args.loaded_pool is not None:
-            inventory.AssetFactory(C_ASSET, args.loaded_pool)
+        if args.phase == "tune" and not args.baseline_only and not args.fixed_only:
+            args.asset_factory = inventory.AssetFactory(C_ASSET, args.loaded_pool, prior_path=args.prior_asset)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     args.output = args.output.resolve()
@@ -809,8 +693,7 @@ def main():
     }.items():
         input_digests[name] = {"path": path.as_posix(), "sha256": digest(ROOT / path)}
     report = {
-        "phase": args.phase, "mode": args.mode, "seed": args.seed, "budget_per_sampler": args.trials,
-        "independent_budget": args.independent_trials,
+        "phase": args.phase, "mode": args.mode, "minutes": args.minutes,
         "study_workers": args.study_workers,
         "optuna_version": optuna.__version__,
         "baselines": BASELINE_NAMES,
@@ -821,6 +704,7 @@ def main():
         },
         "inputs": input_digests, "replay_source": replay_source(ROOT),
         "selection_protocol": SELECTION_PROTOCOL,
+        "deployment_diagnostics": DEPLOYMENT_DIAGNOSTICS,
         "entries": {}, "studies": {}, "selected": None, "selection_sha256": None,
         "selection_asset_sha256": None, "complete": False,
     }
