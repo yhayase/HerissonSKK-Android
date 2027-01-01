@@ -17,6 +17,7 @@ manual_diagnostics, read_rows = search.manual_diagnostics, search.read_rows
 class ScenarioSplitTest(unittest.TestCase):
     HEADER = "split\tdomain\tdoc\tsentence\tsurface\treading\n"
     TUNE_ROW = "tune\tweb\tw1\t1\t空\tそら\n"
+    CHAT_ROW = "tune\tchat\tc1\t1\t雲\tくも\n"
     TEST_ROW = "test\tweb\tw2\t2\t海\tうみ\n"
 
     def test_matching_phase_keeps_both_layouts_for_each_sentence(self):
@@ -28,12 +29,15 @@ class ScenarioSplitTest(unittest.TestCase):
                 {("web", "w2", "2", "ten"), ("web", "w2", "2", "qwerty")},
             )
 
-    def test_cli_rejects_wrong_mixed_and_empty_splits_before_creating_output(self):
+    def test_cli_rejects_invalid_scenarios_before_creating_output(self):
         cases = (
             ("wrong", self.HEADER + self.TEST_ROW, "'test' が計測フェーズ 'tune' と一致しません"),
             ("mixed", self.HEADER + self.TUNE_ROW + self.TEST_ROW, "scenarios.tsv:3"),
             ("empty", "", "再生入力が空です"),
             ("header_only", self.HEADER, "再生入力に文がありません"),
+            ("missing_domain", self.HEADER + self.TUNE_ROW, "再生入力の領域"),
+            ("extra_domain", self.HEADER + self.TUNE_ROW + self.CHAT_ROW + "tune\tnews\tn1\t1\t雪\tゆき\n",
+             "再生入力の領域"),
         )
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
@@ -130,11 +134,15 @@ class PairedReplayTest(unittest.TestCase):
         return result
 
     def test_uses_all_cells_with_equal_weight(self):
-        alternative = {
+        baseline = {
             key: ReplayRow(100 if key[0] == "chat" else 200, 20, "ok")
             for key in self.keys
         }
-        result = self.evaluate(alternative)
+        alternative = {
+            key: ReplayRow(50 if key[0] == "chat" else 200, 20, "ok")
+            for key in self.keys
+        }
+        result = self.evaluate(alternative, paired=Paired(baseline))
         self.assertAlmostEqual(result["action_ratio"], 0.75)
         self.assertTrue(result["eligible"])
         self.assertEqual(result["cells"]["chat/ten"]["wins"], 100)

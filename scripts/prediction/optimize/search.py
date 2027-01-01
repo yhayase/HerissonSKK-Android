@@ -567,6 +567,8 @@ def main():
         expected = expected_pairs(args.scenarios, args.phase)
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    if not args.baseline_only and {domain for domain, *_ in expected} != {"web", "chat"}:
+        parser.error(f"再生入力の領域は web と chat の2種類にします {args.scenarios}")
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     if next(args.output.iterdir(), None) is not None:
