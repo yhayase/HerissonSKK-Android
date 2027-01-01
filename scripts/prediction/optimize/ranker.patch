@@ -334,7 +334,7 @@
              }
              GZIPInputStream(source).bufferedReader(Charsets.UTF_8).use { reader ->
                  checkAsset(reader.readLine() == "screen-prediction\t1")
-@@ -386,7 +451,7 @@
+@@ -386,10 +451,10 @@
                      val fields = line.split('\t')
                      when (fields.first()) {
                          "L" -> {
@@ -343,6 +343,10 @@
                              val term = HistoryTerm(fields[1], fields[2])
                              checkAsset(fields[3] in kinds &&
                                  (words.isEmpty() || termOrder.compare(words.last().term, term) < 0))
+                             val chunk = fields[3] == "chunk"
+-                            if (chunk) checkAsset(term.reading == term.surface && term.reading.length in 2..6 &&
++                            if (chunk) checkAsset(term.reading == term.surface && term.reading.isNotEmpty() &&
+                                 term.reading.all { it in 'ぁ'..'ゖ' })
 @@ -402,10 +467,11 @@
                                  finishContext()
                                  key = fields[1]

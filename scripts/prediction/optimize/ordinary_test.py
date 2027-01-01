@@ -92,6 +92,29 @@ class OrdinaryTest(unittest.TestCase):
         self.assertEqual(result["cells"]["web/ten"]["added_actions"], 0)
         self.assertTrue(metric.intents[self.TEN][2])
 
+    def test_counts_one_prediction_covering_multiple_units_with_a_single_action_cost(self):
+        metric = ordinary.Ordinary(self.scenarios, self.asset, self.path, self.baseline)
+        grouped = [(4, 4, 1), (8, 0, 1), (6, 0, 1), *self.BASE_UNITS[3:]]
+        trial = self.write_results("trial", {**self.baseline_units, self.TEN: grouped})
+
+        cell = metric.evaluate("trial", trial)["cells"]["web/ten"]
+        self.assertEqual((cell["gained"], cell["retained"]), (1, 2))
+        self.assertEqual(cell["added_actions"], -4)
+
+    def test_rejects_a_covered_unit_without_a_prior_tap_and_a_group_without_savings(self):
+        metric = ordinary.Ordinary(self.scenarios, self.asset, self.path, self.baseline)
+        for first_units, message in (
+            ([(4, 0, 1), (8, 2, 1)], "先行する候補選択がありません"),
+            ([(4, 4, 0), (8, 0, 1)], "先行する候補選択がありません"),
+            ([(4, 12, 1), (8, 0, 1)], "選択で操作数が減っていません"),
+        ):
+            with self.subTest(first_units=first_units):
+                trial = self.write_results(
+                    "trial", {**self.baseline_units, self.TEN: first_units + self.BASE_UNITS[2:]},
+                )
+                with self.assertRaisesRegex(ValueError, message):
+                    metric.evaluate("trial", trial)
+
     def test_failed_and_missing_pairs_explicitly_remove_units_from_matched_costs(self):
         metric = ordinary.Ordinary(self.scenarios, self.asset, self.path, self.baseline)
         trial = self.write_results("trial", {self.QWERTY: self.BASE_UNITS})

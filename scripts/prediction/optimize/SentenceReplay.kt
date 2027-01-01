@@ -36,7 +36,9 @@ private val alphaFlicks = TenKeyController.ALPHA.flatten().toSet()
 private val numberFlicks = TenKeyController.NUMBER.flatten().filter(String::isNotEmpty).toSet()
 
 internal data class ReplayKey(val split: String, val domain: String, val doc: String, val sentence: String)
-internal data class ReplayIntent(val surface: String, val reading: String)
+internal data class ReplayIntent(val surface: String, val reading: String) {
+    val directHiragana get() = surface == reading && surface.isNotEmpty() && surface.all { it in 'ぁ'..'ゖ' }
+}
 internal data class ReplaySentence(val key: ReplayKey, val intents: List<ReplayIntent>)
 
 internal fun readReplaySentences(input: File): List<ReplaySentence> {
@@ -223,32 +225,38 @@ private class ReplayEditor(
         }
     }
 
-    private fun visible(intent: Int, step: String, surface: String, remaining: Int): Boolean {
-        if (!predictions) return false
-        val menu = session.view.prediction ?: return false
+    private fun visible(intent: Int, step: String, match: (String) -> Int?): Int? {
+        if (!predictions) return null
+        val menu = session.view.prediction ?: return null
         val items = menu.items.drop(menu.pageStart).take(minOf(menu.pageSize, PAGE_SIZE))
         val edited = connection.editable.toString()
         val pending = session.engine.state.pendingRomaji
         val committed = if (pending.isNotEmpty() && edited.endsWith(pending)) edited.dropLast(pending.length) else edited
-        val wanted = expected + surface
-        val chosen = if (remaining <= 1) -1 else items.indexOfFirst { item ->
-            when (menu.phase) {
-                PredictionPhase.READING -> edited.startsWith(expected) && item.committedText == surface
+        var selectedEnd: Int? = null
+        var selectedText = ""
+        val chosen = items.indexOfFirst { item ->
+            val completed = when (menu.phase) {
+                PredictionPhase.READING ->
+                    if (edited.startsWith(expected)) expected + item.committedText else null
                 PredictionPhase.DIRECT -> {
                     val replacement = item.replaceLength
-                    committed.startsWith(expected) && replacement != null &&
-                        replacement in 0..(committed.length - expected.length) &&
-                        committed.dropLast(replacement) + item.committedText == wanted
+                    if (committed.startsWith(expected) && replacement != null &&
+                        replacement in 0..(committed.length - expected.length)
+                    ) committed.dropLast(replacement) + item.committedText else null
                 }
-                PredictionPhase.CONTINUATION -> edited == expected && item.committedText == surface
+                PredictionPhase.CONTINUATION -> if (edited == expected) expected + item.committedText else null
             }
+            if (completed == null) return@indexOfFirst false
+            selectedEnd = match(completed)
+            selectedText = completed
+            selectedEnd != null
         }
         trace(intent, step, menu.phase.name, items, chosen.takeIf { it >= 0 }?.plus(1), menu.failure?.name.orEmpty())
-        if (chosen < 0) return false
+        if (chosen < 0) return null
         touch(BasicSkkAction.CommitPrediction(menu.pageStart + chosen, items[chosen], menu))
-        if (connection.editable.toString() != wanted || session.engine.state.phase != InputPhase.IDLE ||
+        if (connection.editable.toString() != selectedText || session.engine.state.phase != InputPhase.IDLE ||
             session.engine.state.pendingRomaji.isNotEmpty()) throw IntentFailure("prediction_text")
-        return true
+        return selectedEnd
     }
 
     private fun manual(intent: ReplayIntent, visit: (String) -> Boolean) {
@@ -355,17 +363,42 @@ private class ReplayEditor(
 
     fun run(sentence: ReplaySentence, manualCosts: List<IntentResult>?): ReplayOutcome {
         try {
-            val costs = sentence.intents.mapIndexed { index, intent ->
+            val intents = sentence.intents
+            val target = intents.joinToString("") { it.surface }
+            val offsets = intents.runningFold(0) { offset, intent -> offset + intent.surface.length }
+            val baseline = manualCosts?.runningFold(0) { total, result -> total + result.cost }
+            val predictableEnds = IntArray(intents.size)
+            for (index in intents.indices.reversed()) {
+                predictableEnds[index] = when {
+                    manualCosts?.get(index)?.failure != null -> index
+                    index + 1 < intents.size && intents[index].directHiragana && intents[index + 1].directHiragana ->
+                        predictableEnds[index + 1]
+                    else -> index + 1
+                }
+            }
+            val costs = mutableListOf<IntentResult>()
+            while (costs.size < intents.size) {
+                val index = costs.size
+                val intent = intents[index]
                 val before = cost
-                val baseline = manualCosts?.get(index)?.takeIf { it.failure == null }?.cost ?: 0
                 var predicted = false
+                var end = index + 1
                 fun predict(step: String): Boolean {
-                    predicted = visible(index, step, intent.surface, baseline - (cost - before))
-                    return predicted
+                    val selected = visible(index, step) { text ->
+                        if (baseline == null || predictableEnds[index] <= index || !target.startsWith(text)) {
+                            null
+                        } else {
+                            val boundary = offsets.binarySearch(text.length, index + 1, predictableEnds[index] + 1)
+                            boundary.takeIf { it > index && baseline[it] - baseline[index] > cost - before + 1 }
+                        }
+                    } ?: return false
+                    end = selected
+                    predicted = true
+                    return true
                 }
                 val failure = try {
                     if (!predict("start")) manual(intent, ::predict)
-                    if (connection.editable.toString() != expected + intent.surface ||
+                    if (connection.editable.toString() != target.substring(0, offsets[end]) ||
                         session.engine.state.phase != InputPhase.IDLE || session.engine.state.pendingRomaji.isNotEmpty()
                     ) throw IntentFailure("editor_text")
                     null
@@ -383,8 +416,10 @@ private class ReplayEditor(
                     trace(index, "fallback", "", emptyList(), null, failure.reason)
                     failure.reason
                 }
-                expected += intent.surface
-                IntentResult(cost - before, failure, predicted)
+                expected = target.substring(0, offsets[end])
+                costs.add(IntentResult(cost - before, failure, predicted))
+                // 先頭の文節に実操作を記録し、同じ候補で確定した後続の文節にも採用を記録します。
+                repeat(end - index - 1) { costs.add(IntentResult(0, predicted = true)) }
             }
             return ReplayOutcome(costs, connection.editable.toString() == expected)
         } finally {
@@ -496,7 +531,10 @@ internal class SentenceReplay(
                     for (layout in layouts) for ((index, sentence) in sentences.withIndex()) {
                         val key = sentence.key
                         val baseline = manual.getValue(layout)[index]
-                        val upperSaved = if (baseline.failure == null) baseline.total - sentence.intents.size else 0
+                        val minimum = sentence.intents.withIndex().count { (index, intent) ->
+                            !intent.directHiragana || index == 0 || !sentence.intents[index - 1].directHiragana
+                        }
+                        val upperSaved = if (baseline.failure == null) baseline.total - minimum else 0
                         bounds.row(listOf(model, key.domain, key.doc, key.sentence, layout, baseline.total,
                             upperSaved, baseline.failure ?: "ok"))
                     }

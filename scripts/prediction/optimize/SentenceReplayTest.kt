@@ -3,8 +3,10 @@ package se.haya.skk.dictionary
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.zip.GZIPOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -63,6 +65,61 @@ class SentenceReplayTest {
                     assertEquals(result[5].toInt(), unit[7].toInt())
                     assertEquals(result[6].toInt(), unit[6].toInt() - unit[7].toInt())
                 }
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun `長いひらがなの候補を選ぶと後続文節まで一度に確定する`() {
+        val load = ScreenPredictionRanker::class.java.methods.firstOrNull {
+            it.name == "loadExperiment" && it.parameterCount == 1
+        }
+        assumeTrue(load != null)
+        val directory = Files.createTempDirectory("prediction-grouped").toFile()
+        try {
+            val parts = listOf("あ", "いう", "えお", "かき", "くけこ")
+            val surface = parts.joinToString("")
+            val asset = directory.resolve("asset.tsv.gz")
+            GZIPOutputStream(asset.outputStream()).bufferedWriter().use { writer ->
+                writer.write("screen-prediction\t1\nL\tあ\tあ\tchunk\t1\t0\n")
+                writer.write("L\t$surface\t$surface\tchunk\t100\t100\n")
+            }
+            val settings = directory.resolve("settings.properties").apply { writeText("asset=${asset.name}\n") }
+            val official = directory.resolve("official").apply {
+                writeText(";; okuri-nasi entries.\nよ /世/\n", charset("EUC-JP"))
+            }
+            val personal = directory.resolve("personal").apply { writeText(";; okuri-nasi entries.\n") }
+            val intents = parts.map { ReplayIntent(it, it) } + ReplayIntent("。", "。")
+            val sentence = ReplaySentence(ReplayKey("tune", "web", "doc", "1"), intents)
+            checkNotNull(load).invoke(null, settings)
+            try {
+                SentenceReplay(RuntimeEnvironment.getApplication(), official, personal).use { replay ->
+                    replay.evaluate(listOf(sentence), "test", "fresh", directory.resolve("results.tsv"),
+                        directory.resolve("trace.tsv"))
+                }
+            } finally {
+                load.invoke(null, null)
+            }
+
+            val results = directory.resolve("results.tsv").readLines().drop(1).map { it.split('\t') }
+            val units = directory.resolve("results.units.tsv").readLines().drop(1).map { it.split('\t') }
+                .groupBy { it[4] }
+            val traces = directory.resolve("trace.tsv").readLines().drop(1).map { it.split('\t') }
+            assertEquals(setOf("ten", "qwerty"), units.keys)
+            for (result in results) {
+                val layout = units.getValue(result[4])
+                assertEquals("ok", result[7])
+                assertEquals((1..intents.size).map(Int::toString), layout.map { it[5] })
+                assertEquals(parts.size, layout.count { it[8] == "1" })
+                assertTrue(layout.first()[7].toInt() in 1..2)
+                assertTrue(layout.drop(1).take(parts.size - 1).all { it[7] == "0" && it[8] == "1" })
+                assertEquals(layout.last()[6], layout.last()[7])
+                assertEquals(result[5].toInt(), layout.sumOf { it[7].toInt() })
+                assertEquals(result[6].toInt(), layout.sumOf { it[6].toInt() - it[7].toInt() })
+                val tap = traces.single { it[4] == result[4] && it[9].isNotEmpty() }
+                assertEquals("1", tap[5])
+                assertTrue(tap[8].split('|')[tap[9].toInt() - 1].startsWith("$surface:"))
             }
         } finally {
             directory.deleteRecursively()

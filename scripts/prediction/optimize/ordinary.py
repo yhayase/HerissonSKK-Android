@@ -31,13 +31,16 @@ def tsv_rows(path, fields):
 
 
 def ordinary_intents(path, phrases):
+    endings = frozenset(phrases)
+    lengths = sorted(set(map(len, endings)))
     groups = {}
     previous = None
     for (_, domain, doc, sentence, surface, _), line in tsv_rows(path, SCENARIO_FIELDS):
         key = domain, doc, sentence
         if key != previous and key in groups:
             raise ValueError(f"文の行が連続していません {path}:{line}")
-        groups.setdefault(key, []).append(not surface.endswith(phrases))
+        matches = any(surface[-length:] in endings for length in lengths if length <= len(surface))
+        groups.setdefault(key, []).append(not matches)
         previous = key
     if not groups:
         raise ValueError(f"再生入力に文がありません {path}")
@@ -61,8 +64,8 @@ def read_units(path, label, rows, intents):
             index, manual, actual = int(intent), int(manual), int(actual)
         except ValueError as error:
             raise ValueError(f"文節番号または操作数が整数ではありません {path}:{line}") from error
-        if (not 1 <= index <= len(intents[key]) or manual < 1 or actual < 1 or predicted not in ("0", "1")
-                or predicted == "1" and actual >= manual):
+        if (not 1 <= index <= len(intents[key]) or manual < 1 or actual < 0 or predicted not in ("0", "1")
+                or actual == 0 and predicted == "0"):
             raise ValueError(f"文節番号、操作数または採用状態が不正です {path}:{line}")
         group = units.setdefault(key, {})
         if index in group:
@@ -77,6 +80,18 @@ def read_units(path, label, rows, intents):
         if len(group) != len(intents[key]):
             raise ValueError(f"成功した再生結果の文節がそろっていません {path}: {key}")
         values = tuple(group[index] for index in range(1, len(group) + 1))
+        for index, unit in enumerate(values):
+            if unit.actual == 0 and (index == 0 or not values[index - 1].predicted):
+                raise ValueError(f"操作数が 0 の文節に先行する候補選択がありません {path}: {key}")
+            if unit.predicted and unit.actual > 0:
+                # まとめて確定した後続文節も含め、候補の選択で操作数が減ったことを確認します。
+                manual = unit.manual
+                next_index = index + 1
+                while next_index < len(values) and values[next_index].actual == 0:
+                    manual += values[next_index].manual
+                    next_index += 1
+                if unit.actual >= manual:
+                    raise ValueError(f"候補の選択で操作数が減っていません {path}: {key}")
         if (sum(unit.actual for unit in values) != replayed.total or
                 sum(unit.manual - unit.actual for unit in values) != replayed.saved):
             raise ValueError(f"文節と文の操作数が一致しません {path}: {key}")
