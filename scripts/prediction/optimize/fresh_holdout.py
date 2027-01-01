@@ -16,7 +16,9 @@ from .corpus import (
 )
 
 EXCLUSIONS = Path(__file__).with_name("corpus-holdout-exclusions.tsv")
-MANIFEST = Path(__file__).with_name("corpus-holdout-fresh.tsv")
+PRIOR_MANIFEST = Path(__file__).with_name("corpus-holdout-fresh.tsv")
+MANIFEST = Path(__file__).with_name("corpus-holdout-direct.tsv")
+DIRECT_COUNTS = {"web": HOLDOUT_COUNT, "chat": 149}
 KOKORO_REVISION = "2e087b64bf21ac7779872e0c4371e10ad1e63f56"
 KOKORO_SHA256 = "f645662c35293b6ae645a7d4f9b493227cc5f61b64524bab23340b04868310e5"
 KOKORO_MEMBER = re.compile(rf"KokoroChat-{KOKORO_REVISION}/kokorochat_dialogues/([1-9][0-9]*)\.json")
@@ -96,7 +98,7 @@ def order(*parts):
     return text_digest(":".join((SAMPLING_SEED, *map(str, parts))))
 
 
-def select_sentences(candidates, previous, count, audit):
+def select_sentences(candidates, previous, counts_by_domain, audit, *, exhaust_chat=False):
     seen = previous_sentence_keys(previous.values())
     previous_speakers = {speaker for document in previous.values() for speaker in document.speakers}
     audit["excluded_documents"] = len(previous)
@@ -107,6 +109,7 @@ def select_sentences(candidates, previous, count, audit):
     selected = {}
     documents = {}
     for domain, pool in candidates.items():
+        count = counts_by_domain[domain]
         counts = audit[f"{domain}_selection"] = Counter()
         grouped = defaultdict(list)
         for document in sorted(pool, key=lambda doc: order(doc.identifier)):
@@ -134,10 +137,10 @@ def select_sentences(candidates, previous, count, audit):
                 break
             else:
                 counts["documents_without_unused_sentence"] += 1
-            if len(selected[domain]) == count:
+            if len(selected[domain]) == count and (domain != "chat" or not exhaust_chat):
                 break
         if len(selected[domain]) != count:
-            raise ValueError(f"独立評価用の {domain} の文が不足しています（必要 {count} 件、確保 {len(selected[domain])} 件）")
+            raise ValueError(f"独立評価用の {domain} の文数が一致しません（必要 {count} 件、確保 {len(selected[domain])} 件）")
     validate_speaker_disjointness(previous.values(), documents.values())
     return documents, selected
 
@@ -149,6 +152,23 @@ def manifest_text(selected):
     )
     return "doc_sha256\tsentence\tbody_sha256\n" + "".join(
         f"{key}\t{ordinal}\t{body_hash}\n" for key, ordinal, body_hash in records
+    )
+
+
+def direct_holdout(candidates, historical, prior_manifest, audit):
+    prior_audit = {}
+    prior_documents, prior_selected = select_sentences(
+        candidates, historical, {"web": HOLDOUT_COUNT, "chat": HOLDOUT_COUNT}, prior_audit,
+    )
+    if prior_audit["prior_body_keys_sha256"] != PRIOR_BODY_KEYS_SHA256:
+        raise ValueError("除外する既存文書の正規化した本文が固定時と一致しません")
+    if manifest_text(prior_selected) != prior_manifest:
+        raise ValueError("前回の独立評価用の文が固定した分割表と一致しません")
+    audit["historical_body_keys_sha256"] = prior_audit["prior_body_keys_sha256"]
+    audit["excluded_prior_holdout_documents"] = len(prior_documents)
+    audit["count_by_domain"] = DIRECT_COUNTS
+    return select_sentences(
+        candidates, historical | prior_documents, DIRECT_COUNTS, audit, exhaust_chat=True,
     )
 
 
@@ -165,18 +185,18 @@ def main():
         hashes = {name: digest(getattr(args, name)) for name in ("kokorochat", "livedoor", "dictionary")}
         if hashes["livedoor"] != LIVEDOOR_SHA256 or hashes["kokorochat"] != KOKORO_SHA256:
             raise ValueError("livedoor または KokoroChat の SHA-256 が一致しません")
-        hashes.update(exclusions=digest(EXCLUSIONS), holdout_manifest=digest(MANIFEST))
+        hashes.update(exclusions=digest(EXCLUSIONS), prior_holdout_manifest=digest(PRIOR_MANIFEST),
+                      holdout_manifest=digest(MANIFEST))
         article_ids = list(livedoor_ids(args.livedoor))
         if len(set(article_ids)) != len(article_ids):
             raise ValueError("livedoor の文書 ID が重複しています")
         web = indexed(read_livedoor(args.livedoor, set(article_ids)), set(article_ids))
         previous = previous_documents(EXCLUSIONS, args.kwdlc, args.chat, web)
-        audit = {"input_sha256": hashes, "count_per_domain": HOLDOUT_COUNT}
-        documents, selected = select_sentences(
-            {"web": web.values(), "chat": read_kokoro(args.kokorochat)}, previous, HOLDOUT_COUNT, audit,
+        kokoro = tuple(read_kokoro(args.kokorochat))
+        audit = {"input_sha256": hashes}
+        documents, selected = direct_holdout(
+            {"web": web.values(), "chat": kokoro}, previous, PRIOR_MANIFEST.read_text(encoding="utf-8"), audit,
         )
-        if audit["prior_body_keys_sha256"] != PRIOR_BODY_KEYS_SHA256:
-            raise ValueError("除外する既存文書の正規化した本文が固定時と一致しません")
         if manifest_text(selected) != MANIFEST.read_text(encoding="utf-8"):
             raise ValueError("独立評価用の文が固定した分割表と一致しません")
         args.output.mkdir(parents=True, exist_ok=True)

@@ -4,8 +4,10 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from .corpus import Document, text_digest
+from . import fresh_holdout
 from .fresh_holdout import KOKORO_REVISION, manifest_text, previous_documents, read_kokoro, select_sentences
 
 
@@ -56,19 +58,57 @@ class FreshHoldoutTest(unittest.TestCase):
             Document("chat-kokoro-3", "相談", ("以前の話題でした。",), ("kokoro:2",)),
             Document("chat-kokoro-4", "相談", ("相談に来ました",), ("kokoro:3",)),
         ]
+        counts = {"web": 1, "chat": 1}
         audit = {}
-        docs, chosen = select_sentences({"web": articles, "chat": dialogues}, previous, 1, audit)
+        docs, chosen = select_sentences({"web": articles, "chat": dialogues}, previous, counts, audit)
         self.assertEqual(set(docs), {"web-livedoor-3", "chat-kokoro-4"})
         self.assertEqual({key: [row.body for row in rows] for key, rows in chosen.items()},
                          {"web": ["新しい話です。"], "chat": ["相談に来ました"]})
         self.assertEqual(audit["web_selection"]["excluded_prior_documents"], 1)
         self.assertEqual(audit["chat_selection"]["excluded_prior_speakers"], 1)
         _, reversed_selection = select_sentences(
-            {"web": reversed(articles), "chat": reversed(dialogues)}, previous, 1, {},
+            {"web": reversed(articles), "chat": reversed(dialogues)}, previous, counts, {},
         )
         self.assertEqual(manifest_text(chosen), manifest_text(reversed_selection))
-        with self.assertRaisesRegex(ValueError, "chat の文が不足"):
-            select_sentences({"web": articles, "chat": dialogues[:-1]}, previous, 1, {})
+        with self.assertRaisesRegex(ValueError, "chat の文数が一致しません"):
+            select_sentences({"web": articles, "chat": dialogues[:-1]}, previous, counts, {})
+
+    def test_direct_holdout_excludes_full_prior_documents_and_both_speakers(self):
+        web_ids = sorted((f"web-livedoor-{n}" for n in range(3)), key=fresh_holdout.order)
+        chat_ids = sorted((f"chat-kokoro-{n}" for n in range(5)), key=fresh_holdout.order)
+        articles = [
+            Document(web_ids[0], "news", ("前回の記事です。", "記事末尾の別の文")),
+            Document(web_ids[1], "news", ("初めての記事です。",)),
+        ]
+        dialogues = [
+            Document(chat_ids[0], "相談", ("前回の相談です。",), ("kokoro:1", "kokoro:2")),
+            Document(chat_ids[1], "相談", ("初めての文です。",), ("kokoro:3", "kokoro:1")),
+            Document(chat_ids[2], "相談", ("また別の文です。",), ("kokoro:2", "kokoro:4")),
+            Document(chat_ids[3], "相談", ("記事末尾の別の文",), ("kokoro:5", "kokoro:6")),
+            Document(chat_ids[4], "相談", ("初めての相談です。",), ("kokoro:7", "kokoro:8")),
+        ]
+        candidates = {"web": articles, "chat": dialogues}
+        counts = {"web": 1, "chat": 1}
+        prior_audit = {}
+        _, selected = select_sentences(candidates, {}, counts, prior_audit)
+        prior_manifest = manifest_text(selected)
+        with (
+            patch.object(fresh_holdout, "HOLDOUT_COUNT", 1),
+            patch.object(fresh_holdout, "DIRECT_COUNTS", counts),
+            patch.object(fresh_holdout, "PRIOR_BODY_KEYS_SHA256", prior_audit["prior_body_keys_sha256"]),
+        ):
+            audit = {}
+            documents, _ = fresh_holdout.direct_holdout(candidates, {}, prior_manifest, audit)
+            self.assertEqual(set(documents), {web_ids[1], chat_ids[4]})
+            self.assertEqual(audit["excluded_prior_holdout_documents"], 2)
+            self.assertEqual(audit["chat_selection"]["excluded_prior_speakers"], 2)
+            self.assertEqual(audit["chat_selection"]["excluded_normalized_body"], 1)
+            with self.assertRaisesRegex(ValueError, "前回の独立評価用の文が固定した分割表と一致しません"):
+                fresh_holdout.direct_holdout(candidates, {}, prior_manifest.replace("\t1\t", "\t2\t"), {})
+            # 追加で確保できる対話があれば、固定の件数で打ち切らずに失敗します。
+            dialogues[3] = Document(chat_ids[3], "相談", ("初めての別の相談です。",), ("kokoro:5", "kokoro:6"))
+            with self.assertRaisesRegex(ValueError, "chat の文数が一致しません"):
+                fresh_holdout.direct_holdout(candidates, {}, prior_manifest, {})
 
     def test_exclusions_fail_if_historical_document_is_missing(self):
         with tempfile.TemporaryDirectory() as temp:
