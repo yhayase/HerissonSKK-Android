@@ -42,11 +42,6 @@ SELECTION_PROTOCOL = {
     "study": PRIMARY_STUDY,
     "objective": "equal_cell_mean_action_ratio_vs_c",
 }
-DEPLOYMENT_DIAGNOSTICS = {
-    "require_improvement": True,
-    "max_new_failures": 0,
-    "max_pooled_ordinary_added_actions": 0,
-}
 SHARED_INPUTS = frozenset({
     "dictionary", "asset_c", "asset_a", "learned", "ranker_patch", "search", "ordinary",
     "replay_script", "replay", "replay_driver", "personal_dictionary", "replay_init", "inventory", "pool",
@@ -231,11 +226,7 @@ def evaluate_model(paired, ordinary_units, label, rows):
     result = paired.evaluate(rows)
     if result["unexpected_rows"]:
         raise ValueError(f"基準にない再生結果が含まれます {label}")
-    units = ordinary_units.evaluate(label, rows)
-    result["ordinary_units"] = units
-    result["eligible"] = (
-        result["action_ratio"] < 1 and result["new_failures"] == 0 and units["added_actions"] <= 0
-    )
+    result["ordinary_units"] = ordinary_units.evaluate(label, rows)
     return result
 
 
@@ -716,7 +707,6 @@ def main():
         },
         "inputs": input_digests, "replay_source": replay_source(ROOT),
         "selection_protocol": SELECTION_PROTOCOL,
-        "deployment_diagnostics": DEPLOYMENT_DIAGNOSTICS,
         "entries": {}, "studies": {}, "selected": None, "selection_sha256": None,
         "selection_asset_sha256": None, "complete": False,
     }

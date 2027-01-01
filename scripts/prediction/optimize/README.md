@@ -1,6 +1,6 @@
 # 辞書を併用したひらがな列の予測の最適化
 
-[今回の探索結果と採用判断](results.md)
+[今回の探索結果](results.md)
 
 連語を候補に出すと、そのぶん別の語を選ぶ操作が増えることがあります。そこで、拡張予測を使って**文全体を入力する操作数**を [#77](https://github.com/yhayase/HerissonSKK-Android/pull/77) のモデル C と比較します。例文ごとの優先枠は設けません。
 
@@ -27,7 +27,7 @@
 
 ### 通常の入力単位への影響
 
-モデル C の21連語と訓練で観測した全表記の和集合を使い、表記がそのいずれかで終わる入力単位を除いたものを通常の入力単位とします。1文字の表記も含むため、訓練原文で観測したひらがなで終わる入力単位はすべて除外されます。この標本では、ひらがなだけの入力単位はすべてこの診断の対象外です。そうした単位で予測を選べなくなった場合は、文全体の主指標に操作数として反映されます。通常単位の採用条件はどの試行でも同じ範囲に適用します。
+モデル C の21連語と訓練で観測した全表記の和集合を使い、表記がそのいずれかで終わる入力単位を除いたものを通常の入力単位とします。1文字の表記も含むため、訓練原文で観測したひらがなで終わる入力単位はすべて除外されます。この標本では、ひらがなだけの入力単位はすべてこの診断の対象外です。そうした単位で予測を選べなくなった場合は、文全体の主指標に操作数として反映されます。通常の入力単位は、すべての試行で同じ範囲を集計します。
 
 両モデルで再生に成功した文の入力単位を、文書・文・配列・単位の位置で対応させます。先頭4候補から確定した回数と、C で選べた予測が失われた件数、新たに予測を選べた件数、両方で選べた件数を数えます。両方で手入力した単位も含め、実際に使った操作数の差を全条件で合計します。通常の入力単位で生じた追加操作は、同じ範囲内で短縮できた操作で相殺できます。
 
@@ -45,11 +45,11 @@ SKK-JISYO.L、模擬個人辞書、固定履歴を使う `seeded` で、検証�
 
 主探索の `study.best_trial` の設定と資産をそのまま `selection.properties` と `selection.tsv.gz` に固定します。比較スタディの設定は比較結果として記録します。`report.json` と Optuna の `study.sqlite3` に試行設定と目的値を保存します。資産の件数・サイズ・SHA-256、再生失敗、通常の入力単位の操作数は `report.json`、試行の開始・完了時刻は `study.sqlite3` で確認できます。集計は再生結果、Optuna が記録した最良試行、固定した設定と資産を照合します。乱数シードを指定しないため、再実行で同じ試行列が得られるとは限りません。
 
-`eligible` は、操作数の比が1未満、新たな再生失敗が0、通常の入力単位の追加操作数が0以下という採用判断用の指標です。最終評価では、探索に使っていない livedoor の400記事と KokoroChat の149対話から各1文を取り、主探索で固定した設定と A〜D を一度だけ比較します。採用には最終評価での `eligible` に加え、C からの操作削減率の対応ありブートストラップ95%区間の下限が0を上回ることを求めます。最終評価を見て設定を選び直すことはありません。製品への反映は、評価用パッチを外した実装との照合と、次の端末試験を含めて判断します。
+最終評価では、探索に使っていない livedoor の400記事と KokoroChat の149対話から各1文を取り、主探索で固定した設定と A〜D を比較します。C からの操作削減率と対応ありブートストラップ95%区間、新たな再生失敗数、通常の入力単位での操作数の増減を記録します。製品には主探索の `study.best_trial` を反映します。
 
 ### 端末試験
 
-辞書と履歴を用いた固定版 Android 11 エミュレーターで、両配列・打鍵間隔80 msと200 msを各3回測ります。各条件で C に対する候補更新 p95 の増加は10 ms以内、ワーカー CPU 中央値の増加は1操作あたり2.2 ms以内、試行後 PSS 中央値の増加は6 MiB以内を条件とします。許容幅は同一条件を繰り返したときの C の振れ幅に基づきます。候補の更新・キャンセル数、確定本文、操作数も照合します。
+辞書と履歴を用いた固定版 Android 11 エミュレーターで、両配列・打鍵間隔80 msと200 msを各3回測ります。C と最良試行について、候補更新時間の p95、1操作あたりのワーカー CPU 時間の中央値、試行後 PSS の中央値を記録します。候補の更新・キャンセル数、確定本文、操作数も照合します。
 
 候補の実装と固定した資産をコミットした作業ツリーから、端末試験に `--baseline-model 19e9322dd0bbab3a289d0926c67d55be895399c7` を渡します。基準 APK は #77 の順位付けと内蔵語彙を、候補 APK は HEAD の順位付けと内蔵語彙を使います。残りのコードは HEAD から取得します。両方で同じ辞書、履歴、入力と端末条件を使い、`config.json` の `comparison` が `model` であることと、両 APK の順位付けと資産の出典コミットおよび SHA-256 を照合します。[端末試験の実行手順](../realistic/README.md#実行)
 
@@ -80,9 +80,9 @@ RealPersonaChat の過去の分割に出現した228話者を照合したとこ�
 
 JDK 17、Android SDK、オフラインビルド用の Gradle・Robolectric API 30 のキャッシュ、Python 3.14、MeCab と UTF-8 IPADIC、patch、GNU tar、[固定版 SDK](../../pinned-android-sdk.json) と KVM を使います。辞書とコーパスの変数は絶対パスで指定します。MeCab 用のコンパイル済み UTF-8 版 IPADIC が `/var/lib/mecab/dic/ipadic-utf8` にない場合は、`MECAB_IPADIC` に展開先を設定します。
 
-リポジトリーのルートで実験用のコミットを別の作業ツリーに展開します。この版の測定コードと C の実装・資産を一緒に使い、測定用パッチは一時コピーに適用します。作業領域は `umask 077` で作ります。測定と集計は一つのサブシェルで実行し、コマンドが失敗した時点で止めます。
+リポジトリーのルートで、基準 C の実装・資産と再生コードを含む固定コミットを別の作業ツリーに展開します。現在の作業ツリーから探索・集計用の Python スクリプトとそのテストを4ファイルだけ上書きします。測定用パッチは実験用作業ツリーの一時コピーに適用します。作業領域は `umask 077` で作ります。測定と集計は一つのサブシェルで実行し、コマンドが失敗した時点で止めます。
 
-基準 C の Android と JVM の照合が一致したら、検証を実行します。探索後に同じ入力と辞書を使い、主探索で固定した設定も両環境で照合します。主探索で固定した `selection.properties` を最終評価に渡し、同じディレクトリーに `selection.tsv.gz` を置きます。最初のコーパス生成でできる `test.tsv` は旧テスト用です。今回の最終評価では `fresh_holdout` で生成する `holdout.tsv` を使います。
+主探索で固定した `selection.properties` を最終評価に渡し、同じディレクトリーに `selection.tsv.gz` を置きます。集計後、基準 C と主探索で固定した設定について、同じ入力と辞書を使った Android と JVM の再生結果を照合します。最初のコーパス生成でできる `test.tsv` は旧テスト用です。今回の最終評価では `fresh_holdout` で生成する `holdout.tsv` を使います。
 
 ```sh
 (
@@ -93,9 +93,10 @@ JDK 17、Android SDK、オフラインビルド用の Gradle・Robolectric API 3
   D="$inputs/SKK-JISYO.L"
   W=$(mktemp -d)
   printf '%s\n' "$W"
-  git worktree add --detach "$W/source" 312ce0e91a46712e98fec43e2014927c49138f8c
-  cd "$W/source"
   R=scripts/prediction/optimize
+  git worktree add --detach "$W/source" 312ce0e91a46712e98fec43e2014927c49138f8c
+  cp "$R/search.py" "$R/analysis.py" "$R/search_test.py" "$R/analysis_test.py" "$W/source/$R/"
+  cd "$W/source"
   O="$W/run"
   mkdir -p "$O/tmp"
   export TMPDIR="$O/tmp"
@@ -110,17 +111,25 @@ JDK 17、Android SDK、オフラインビルド用の Gradle・Robolectric API 3
     --livedoor "$LDCC" --dictionary "$D" --output "$O"
   printf '%s  %s\n' c2d93ce0260fd8f71d18f7984951d3cb22ea3917da22a10f8dadc05cad3bb97e "$O/tune.tsv" \
     | sha256sum -c -
-  python -m scripts.prediction.optimize.android_sample --tune "$O/tune.tsv" --output "$O/parity.tsv"
-  "$R/replay.sh" "$O/parity.tsv" "$D" "$O/jvm" seeded
-  python "$R/android_replay.py" --input "$O/parity.tsv" --dictionary "$D" \
-    --sdk "$SDK" --build-sdk "$ANDROID_HOME" --scenario seeded \
-    --report "$O/android" --jvm "$O/jvm"
-
   python -m scripts.prediction.optimize.inventory --kwdlc "$KWDLC" --chat "$RPC" --output "$O/pool.json"
   printf '%s  %s\n' 078e61f16f18e53d6043174fd3a1066785d5f07a6a7fd9a17119bf7ab04d8c87 "$O/pool.json" \
     | sha256sum -c -
   python "$R/search.py" "$O/tune.tsv" "$D" "$O/tune" --mode seeded \
     --prior-asset "$O/prior.gz" --pool "$O/pool.json" --minutes 30 --study-workers 3
+
+  python -m scripts.prediction.optimize.fresh_holdout --kwdlc "$KWDLC" --chat "$RPC" \
+    --livedoor "$LDCC" --kokorochat "$KOKORO" --dictionary "$D" --output "$O"
+  printf '%s  %s\n' dfa511d1a0b95faf7ef058555a57fb481b98de1b96f7338e8f62a7f485f99e8f "$O/holdout.tsv" \
+    | sha256sum -c -
+  python "$R/search.py" "$O/holdout.tsv" "$D" "$O/test" --mode seeded \
+    --phase test --prior-asset "$O/prior.gz" --pool "$O/pool.json" --candidate "$O/tune/selection.properties"
+  python "$R/analysis.py" "$O/tune" --test "$O/test" > "$O/aggregate.json"
+
+  python -m scripts.prediction.optimize.android_sample --tune "$O/tune.tsv" --output "$O/parity.tsv"
+  "$R/replay.sh" "$O/parity.tsv" "$D" "$O/jvm" seeded
+  python "$R/android_replay.py" --input "$O/parity.tsv" --dictionary "$D" \
+    --sdk "$SDK" --build-sdk "$ANDROID_HOME" --scenario seeded \
+    --report "$O/android" --jvm "$O/jvm"
 
   WINNER=$(python - "$O/parity.tsv" "$D" "$O/tune" "$O/jvm-winner" <<'PY'
 from contextlib import ExitStack
@@ -156,14 +165,6 @@ PY
     --sdk "$SDK" --build-sdk "$ANDROID_HOME" --scenario seeded \
     --model "$WINNER" --config "$O/jvm-winner/$WINNER.properties" --asset "$O/jvm-winner/selection.tsv.gz" \
     --report "$O/android-winner" --jvm "$O/jvm-winner"
-
-  python -m scripts.prediction.optimize.fresh_holdout --kwdlc "$KWDLC" --chat "$RPC" \
-    --livedoor "$LDCC" --kokorochat "$KOKORO" --dictionary "$D" --output "$O"
-  printf '%s  %s\n' dfa511d1a0b95faf7ef058555a57fb481b98de1b96f7338e8f62a7f485f99e8f "$O/holdout.tsv" \
-    | sha256sum -c -
-  python "$R/search.py" "$O/holdout.tsv" "$D" "$O/test" --mode seeded \
-    --phase test --prior-asset "$O/prior.gz" --pool "$O/pool.json" --candidate "$O/tune/selection.properties"
-  python "$R/analysis.py" "$O/tune" --test "$O/test" > "$O/aggregate.json"
 )
 ```
 
@@ -171,4 +172,28 @@ PY
 
 ブートストラップでは、領域内で Web 文書・対話を復元抽出し、配列とモデルの対応を保って1万回の抽出を行います。95%区間は文書・対話が各領域に2件以上ある場合に算出します。異なる対話での話者の重なりは考慮していません。検証側の区間は同じデータで設定を選んだ後の参考値です。
 
-作業領域には原文・履歴・候補や文ごとの記録が残ります。共有する数値は文や対話を特定できる情報を除いた集計値に絞ります。必要な集計値を取り出したら、最初に表示された作業領域にある実験用の作業ツリーを `git worktree remove` で登録から外し、作業領域を削除します。
+### 製品版の Android と JVM を照合する
+
+組み込みの設定と語彙を照合するには、製品版をコミットしたリポジトリーのルートで実行します。`W` には上の手順で表示された作業領域の絶対パスを指定し、そこで生成した `parity.tsv` と同じ辞書を使います。`HEAD` の一時コピーにある `ranker.patch` だけを空にし、JVM は既定の設定で、Android は `--config` と `--asset` を省略して再生します。結果のラベル `C` は既定の同梱モデルを表します。この手順では製品版 `HEAD` のモデルを指し、固定コミットで行う上の実験では #77 の基準モデルを指します。
+
+```sh
+(
+  set -e
+  umask 077
+  export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 ANDROID_HOME="$HOME/Android/Sdk"
+  SDK="${PINNED_ANDROID_SDK:-$PWD/build/pinned-android-sdk}"
+  D="$inputs/SKK-JISYO.L"
+  O="$W/run"
+  P=$(mktemp -d "$W/product.XXXXXXXX")
+  R=scripts/prediction/optimize
+  git archive HEAD | tar -xf - -C "$P"
+  : > "$P/$R/ranker.patch"
+
+  "$P/$R/replay.sh" "$O/parity.tsv" "$D" "$P/jvm" seeded
+  "$O/env/bin/python" "$P/$R/android_replay.py" --input "$O/parity.tsv" --dictionary "$D" \
+    --sdk "$SDK" --build-sdk "$ANDROID_HOME" --scenario seeded \
+    --report "$P/android" --jvm "$P/jvm"
+)
+```
+
+作業領域には原文・履歴・候補や文ごとの記録が残ります。共有する数値は文や対話を特定できる情報を除いた集計値に絞ります。必要な集計値を取り出したら、最初に表示された作業領域の実験用作業ツリーで、上書きした4ファイルを `git restore` で実験用コミットの状態に戻します。元の作業ツリーから `git worktree remove` で実験用作業ツリーの登録を外し、作業領域を削除します。

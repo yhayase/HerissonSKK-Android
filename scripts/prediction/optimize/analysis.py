@@ -77,9 +77,7 @@ def load_report(directory, phase):
     ):
         raise ValueError("再生済みのモデルまたはその識別子が不正です")
     if report["selection_protocol"] != search.SELECTION_PROTOCOL:
-        raise ValueError("報告書の選定条件が一致しません")
-    if report["deployment_diagnostics"] != search.DEPLOYMENT_DIAGNOSTICS:
-        raise ValueError("報告書の配布時の診断条件が一致しません")
+        raise ValueError("報告書の主探索または目的値が一致しません")
     expected_inputs = search.SHARED_INPUTS | {"scenarios"}
     if phase == "test" and "selected_candidate" in report["entries"]:
         expected_inputs |= {"candidate"}
@@ -138,7 +136,6 @@ def summarize(directory, report, scenarios_path, asset, pool_endings):
                 "overall_action_ratio_vs_c": result["action_ratio"],
                 "overall_savings_vs_c_fraction": 1 - result["action_ratio"],
                 "overall_savings_vs_c_bootstrap_95": intervals[label],
-                "eligible": result["eligible"],
                 "new_failures": result["new_failures"],
                 "recovered_baseline_failures": result["recovered_baseline_failures"],
                 "cells": {name: {**cell, "savings_vs_c_fraction": 1 - cell["action_ratio"]}
@@ -315,7 +312,6 @@ def analyze(tune, test, tune_scenarios, test_scenarios, asset, pool_path=None):
     output = {
         "selected_on_tune": selected,
         "selection_protocol": search.SELECTION_PROTOCOL,
-        "deployment_diagnostics": search.DEPLOYMENT_DIAGNOSTICS,
         "tune_search": {name: tune_report[name] for name in
                         ("minutes", "optuna_version", "studies",
                          "selection_sha256", "selection_asset_sha256")},

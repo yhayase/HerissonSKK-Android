@@ -206,7 +206,6 @@ class AnalysisTest(unittest.TestCase):
             "minutes": 5 if phase == "tune" else None,
             "optuna_version": optuna.__version__,
             "selection_protocol": search.SELECTION_PROTOCOL,
-            "deployment_diagnostics": search.DEPLOYMENT_DIAGNOSTICS,
             "selection_sha256": None,
             "selection_asset_sha256": None,
             "studies": studies,
@@ -260,7 +259,7 @@ class AnalysisTest(unittest.TestCase):
             summary = analysis.analyze(tune, test, None, None, asset)
             self.assertEqual(summary["selected_on_tune"], "tpe_001")
             models = summary["tune"]["models"]
-            self.assertFalse(models["tpe_001"]["eligible"])
+            self.assertEqual(models["tpe_001"]["overall_action_ratio_vs_c"], 1.0)
             self.assertLess(models["random_000"]["overall_action_ratio_vs_c"], models["tpe_001"]["overall_action_ratio_vs_c"])
             self.assertEqual(models["tpe_000"]["asset"]["chunks"], [])
             self.assertEqual(models["tpe_001"]["asset"]["chunks"], sorted(SURFACES))

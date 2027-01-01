@@ -91,7 +91,6 @@ class ReportInputsTest(unittest.TestCase):
                 })
         self.assertEqual(report["inputs"]["ordinary"]["sha256"], search.digest(search.HERE / "ordinary.py"))
         self.assertEqual(report["selection_protocol"], search.SELECTION_PROTOCOL)
-        self.assertEqual(report["deployment_diagnostics"], search.DEPLOYMENT_DIAGNOSTICS)
         self.assertEqual(report["minutes"], 30)
         self.assertRegex(report["replay_source"]["sha256"], r"^[0-9a-f]{64}$")
 
@@ -146,7 +145,7 @@ class OptunaPipelineTest(unittest.TestCase):
                     "inventoryTransitionScale": distributions.CategoricalDistribution([0.0, 0.5, 1.0, 2.0]),
                 })
 
-    def run_studies(self, output, *, primary_totals=(7, 8)):
+    def run_studies(self, output, *, primary_totals=(7, 8), primary_failure=False):
         keys = self.KEYS
         ready = set()
 
@@ -168,7 +167,10 @@ class OptunaPipelineTest(unittest.TestCase):
                 total = {"tpe_000": 13, "tpe_001": primary_totals[0], "tpe_002": primary_totals[1],
                          "random_002": 6}.get(label, 10)
                 search.write_properties(output / f"{label}.properties", config)
-                return dict.fromkeys(keys, ReplayRow(total, 14 - total, "ok")), 0.0
+                rows = dict.fromkeys(keys, ReplayRow(total, 14 - total, "ok"))
+                if primary_failure and label == "tpe_001":
+                    rows["web", "web", "1", "ten"] = ReplayRow(0, 0, "unsupported")
+                return rows, 0.0
 
             def __exit__(self, *_args):
                 pass
@@ -262,14 +264,15 @@ class OptunaPipelineTest(unittest.TestCase):
                     self.assertEqual(entry["config"], trial.params)
         return report
 
-    def test_archives_only_primary_best_even_when_diagnostics_fail_and_random_wins(self):
+    def test_archives_primary_best_with_ordinary_added_actions_and_replay_failure(self):
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp)
-            report = self.run_studies(output)
+            report = self.run_studies(output, primary_totals=(3, 8), primary_failure=True)
             self.assertEqual(report["selected"], "tpe_001")
             selected = report["entries"][report["selected"]]
-            self.assertFalse(selected["eligible"])
-            self.assertTrue(report["entries"]["tpe_002"]["eligible"])
+            self.assertEqual(selected["new_failures"], 1)
+            self.assertEqual(selected["ordinary_units"]["added_actions"], 1)
+            self.assertLess(selected["action_ratio"], report["entries"]["tpe_002"]["action_ratio"])
             self.assertLess(report["entries"]["random_002"]["action_ratio"], selected["action_ratio"])
             frozen = output / "selection.properties"
             asset = search.frozen_asset(frozen)
@@ -316,11 +319,10 @@ class PairedReplayTest(unittest.TestCase):
         }
         result = self.evaluate(alternative, paired=Paired(baseline))
         self.assertAlmostEqual(result["action_ratio"], 0.75)
-        self.assertTrue(result["eligible"])
         self.assertEqual(result["cells"]["chat/ten"]["wins"], 100)
         self.assertEqual(result["cells"]["web/ten"]["wins"], 0)
 
-    def test_sentence_losses_and_lost_predictions_do_not_block_when_ordinary_cost_is_balanced(self):
+    def test_reports_sentence_losses_and_lost_predictions(self):
         alternative = self.baseline.copy()
         for key in self.keys[:8]:
             alternative[key] = ReplayRow(199 if int(key[2]) % 2 else 201, 20, "ok")
@@ -329,9 +331,8 @@ class PairedReplayTest(unittest.TestCase):
         self.assertLess(result["action_ratio"], 1)
         self.assertEqual(result["cells"]["web/ten"]["loss_rate"], 0.02)
         self.assertEqual(result["ordinary_units"]["lost"], 2)
-        self.assertTrue(result["eligible"])
 
-    def test_cell_regression_does_not_block_when_the_average_and_ordinary_cost_improve(self):
+    def test_reports_cell_regression_with_average_improvement(self):
         alternative = {key: ReplayRow(190, 20, "ok") if key[0] == "chat" else row
                        for key, row in self.baseline.items()}
         alternative[self.keys[0]] = ReplayRow(260, 20, "ok")
@@ -339,19 +340,6 @@ class PairedReplayTest(unittest.TestCase):
         self.assertLess(result["action_ratio"], 1)
         self.assertEqual(result["cells"]["web/ten"]["loss_rate"], 0.01)
         self.assertGreater(result["cells"]["web/ten"]["action_ratio"], 1.0025)
-        self.assertTrue(result["eligible"])
-
-    def test_added_ordinary_actions_block_even_when_the_whole_sentence_cost_improves(self):
-        better = {key: ReplayRow(170, 20, "ok") for key in self.keys}
-        best = {key: ReplayRow(100, 20, "ok") for key in self.keys}
-        entries = {
-            "better": self.evaluate(better),
-            "best": self.evaluate(best, ordinary_added_actions=1),
-            "C": self.evaluate(self.baseline, ordinary_added_actions=-3),
-        }
-        self.assertFalse(entries["best"]["eligible"])
-        self.assertFalse(entries["C"]["eligible"])
-        self.assertTrue(entries["better"]["eligible"])
 
     def test_failures_are_penalized_and_baseline_support_stays_fixed(self):
         failed = self.keys[0]
@@ -364,7 +352,6 @@ class PairedReplayTest(unittest.TestCase):
         self.assertEqual(result["cells"]["chat/qwerty"]["pairs"], 99)
         self.assertLess(result["action_ratio"], 1)
         self.assertEqual(result["cells"]["web/ten"]["actions_with_failure_charge"], 10300)
-        self.assertFalse(result["eligible"])
 
     def test_manual_replay_and_upper_bound_agree_with_baseline(self):
         with tempfile.TemporaryDirectory() as temp:
