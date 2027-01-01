@@ -53,7 +53,7 @@ NWC2010 の2・3-gram と IPADIC の品詞・活用から、助動詞の活用�
 
 最良試行 `tpe_027` の設定をそのまま使います。文字列の出現回数は3回以上、先頭の1文字の出現回数で割った割合は `0.0028944164407784224` 以上です。条件を満たす文字列を、短いかな連接を追加する前の基準 A に重ねます。対応する文脈の遷移は出現回数1回以上を対象にし、回数に `0.5` を掛けて最も近い整数に丸めた重みが正のものを収録します。ちょうど中間の値は偶数に丸めます。[探索手順](../scripts/prediction/optimize/README.md)
 
-元の記事・発話の全文、文書ID、話者情報、本文中の出現順は配布資産に含めません。配布するのは候補となる文字列と集計した回数・遷移です。KWDLC の配布元は収録記事の著作権者から許諾を取得していないことを明記しています。RealPersonaChat は著者の山下紗苗、井上昂治、郭傲、望月翔太、河原達也、東中竜一郎が公開した CC BY-SA 4.0 のコーパスです。[KWDLC の利用上の注意](https://github.com/ku-nlp/KWDLC/blob/c6ae49d29eca4e1134c6676d682adf5ed6a25f5a/README.md#notes) [RealPersonaChat の論文](https://aclanthology.org/2023.paclic-1.85/) [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.ja)
+配布するのは候補となる文字列と集計した回数・遷移です。収録した文字列には、元の短い発話全体と一致するものがあります。元の記事や対話を文書単位で収録する項目はなく、元の出現順、文書や発話の ID、話者との対応も記録していません。KWDLC の配布元は収録記事の著作権者から許諾を取得していないことを明記しています。RealPersonaChat は著者の山下紗苗、井上昂治、郭傲、望月翔太、河原達也、東中竜一郎が公開した CC BY-SA 4.0 のコーパスです。[KWDLC の利用上の注意](https://github.com/ku-nlp/KWDLC/blob/c6ae49d29eca4e1134c6676d682adf5ed6a25f5a/README.md#notes) [RealPersonaChat の論文](https://aclanthology.org/2023.paclic-1.85/) [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.ja)
 
 ## 形式
 
