@@ -168,6 +168,7 @@ private class ReplayEditor(
         val options = if (predictions) PredictionOptions.EXTENDED else PredictionOptions(learning = learning, katakana = learning)
         return EditorSession(1, connection, false, learning, at, at, manager,
             screenPredictionEnabled = predictions, touchPredictionOptions = options,
+            predictionQwerty = { qwerty },
             candidatePageSizeProvider = { PAGE_SIZE }, dictionaryExecutor = worker, callbackExecutor = callbacks,
             candidateLearner = if (!learning) null else { request, complete ->
                 manager.savePersonalCandidate(request.query.readingKey,

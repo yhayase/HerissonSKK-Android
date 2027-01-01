@@ -18,6 +18,27 @@ import se.haya.skk.core.romaji.RomanRuleSet
 import se.haya.skk.core.romaji.RomajiRule
 
 class ScreenPredictionRankerTest {
+    @Test fun `配列を切り替えると同じ読みでも推定キー数に応じて候補順が変わる`() {
+        val model = model(
+            "L\tあいう\tあいう\thira\t8\t0",
+            "L\tあか\t赤\tkanji\t8\t0",
+        )
+        val dictionary = QueryRecorder(model)
+        var qwerty = false
+        val engine = BasicSkkEngine(dictionary, RegistrationPolicy(), predictionQwerty = { qwerty })
+        engine.dispatch(BasicSkkAction.SetTouchPrediction(true))
+        val context = ScreenPredictionContext()
+        engine.configureScreenPrediction(context, ScreenPredictionQuery(context, "あ", direct = true))
+
+        fun suggestions() = engine.dispatch(BasicSkkAction.RefreshPrediction).view.prediction!!
+            .items.map { it.committedText }
+
+        assertEquals(listOf("赤", "あいう"), suggestions())
+        qwerty = true
+        assertEquals(listOf("あいう", "赤"), suggestions())
+        assertEquals(listOf(false, true), dictionary.queries.map { it.qwerty })
+    }
+
     @Test fun `追記だけが参照する接尾辞の履歴で既存の補完順を変えない`() {
         val model = model(
             "L\tか\t仮\tkanji\t1\t0",
@@ -43,9 +64,11 @@ class ScreenPredictionRankerTest {
             "L\tました\tました\tchunk\t20\t0",
             "L\tます\tます\tchunk\t20\t0",
             "L\tません\tません\tchunk\t20\t0",
-            "T\ts:でき\tました\tました\t20",
-            "T\ts:でき\tます\tます\t15",
-            "T\ts:でき\tません\tません\t10",
+            "T\ts:ができ\tました\tました\t20",
+            "T\ts:ができ\tます\tます\t15",
+            "T\ts:ができ\tません\tません\t10",
+            "T\ts:でき\tました\tました\t4",
+            "T\ts:でき\tます\tます\t3",
         )
         val context = ScreenPredictionContext().afterCommit("用意").afterDirectKana("がで")
         val query = ScreenPredictionQuery(context, "き", direct = true)
@@ -57,6 +80,9 @@ class ScreenPredictionRankerTest {
         assertSame(protected, first.first().skk)
         assertEquals(endings, first.drop(1).map { it.surface }.toSet())
         assertTrue(first.drop(1).all { it.replaceLength == 0 })
+        val weak = model.rank(query.copy(context = ScreenPredictionContext().afterDirectKana("で")), sources).items
+        assertTrue(weak.take(4).none { it.replaceLength == 0 })
+        assertEquals(listOf("ました"), weak.drop(4).filter { it.replaceLength == 0 }.map { it.surface })
         val partial = query.copy(context = context.afterDirectKana("き"), typed = "ま")
         val completions = model.rank(partial).items
         assertEquals(endings, completions.map { it.surface }.toSet())
@@ -76,10 +102,10 @@ class ScreenPredictionRankerTest {
             "L\tしました\tしました\tchunk\t20\t0",
             "L\tました\tました\tchunk\t20\t0",
             "T\ts:い\tました\tました\t1",
-            "T\ts:し\tました\tました\t25",
-            "T\ts:ま\tました\tました\t25",
+            "T\ts:にし\tました\tました\t25",
+            "T\ts:にま\tました\tました\t25",
         )
-        val context = ScreenPredictionContext()
+        val context = ScreenPredictionContext().afterCommit("に")
         val query = ScreenPredictionQuery(context, "し", direct = true)
         val source = skk("しました", "しました")
         val result = model.rank(query, mapOf("し" to listOf(source))).items.single()
@@ -190,13 +216,13 @@ class ScreenPredictionRankerTest {
     }
 
     @Test
-    fun shippedAssetMatchesLabForContextAndSentenceBoundary() {
+    fun `同梱モデルは文脈と文の区切りに応じて候補順を変える`() {
         val flower = ScreenPredictionContext().afterCommit("花")
         val context = asset.rank(ScreenPredictionQuery(flower))
-        assertEquals(listOf("の", "を", "が", "は"), context.page(0, 4).map { it.surface })
+        assertEquals(listOf("の", "が", "を", "、"), context.page(0, 4).map { it.surface })
         assertEquals(ScreenPredictionZeroKind.CONTEXT, context.zeroKind)
         val prefix = asset.rank(ScreenPredictionQuery(flower, "の"))
-        assertEquals(listOf("の", "ので", "のに", "之"), prefix.page(0, 4).map { it.surface })
+        assertEquals(listOf("の", "ので", "之", "のです"), prefix.page(0, 4).map { it.surface })
         assertNull(prefix.zeroKind)
         assertEquals(ScreenPredictionZeroKind.OPENING, asset.rank(ScreenPredictionQuery(ScreenPredictionContext())).zeroKind)
 
@@ -205,7 +231,7 @@ class ScreenPredictionRankerTest {
         assertNull(first.previousWord)
         val opening = asset.rank(ScreenPredictionQuery(first))
         assertEquals(opening.items, asset.rank(ScreenPredictionQuery(second)).items)
-        assertEquals(listOf("「", "と", "が", "その"), opening.page(0, 4).map { it.surface })
+        assertEquals(listOf("「", "と", "彼", "伸子"), opening.page(0, 4).map { it.surface })
         assertEquals(ScreenPredictionZeroKind.SENTENCE_OPENING, opening.zeroKind)
         assertEquals("、", asset.rank(ScreenPredictionQuery(flower.afterCommit("時"))).items.first().surface)
         assertTrue(asset.rank(ScreenPredictionQuery(first, "ところ")).items.any { it.surface == "ところで" })
@@ -372,7 +398,7 @@ class ScreenPredictionRankerTest {
         assertEquals("亜", model.rank(opening, history = listOf(pairHistory, suffixHistory)).items.first().surface)
         assertEquals("阿", model.rank(opening, history = listOf(openingHistory)).items.first().surface)
         assertEquals("亜", model.rank(continuation, history = listOf(openingHistory, pairHistory)).items.first().surface)
-        assertEquals("亜", model.rank(continuation, history = listOf(openingHistory, suffixHistory)).items.first().surface)
+        assertEquals("阿", model.rank(continuation, history = listOf(openingHistory, suffixHistory)).items.first().surface)
         assertEquals("阿", model.rank(continuation, history = listOf(pairHistory, suffixHistory)).items.first().surface)
         val withoutContext = continuation.copy(options = continuation.options.copy(context = false))
         assertEquals("亜", model.rank(withoutContext, history = listOf(pairHistory, suffixHistory)).items.first().surface)
@@ -405,7 +431,7 @@ class ScreenPredictionRankerTest {
             "L\tう\t雨\tkanji\t100\t0",
             "T\ta:𠮷\tあ\t亜\t15",
             "T\ta:𠮷\tい\t位\t3",
-            "T\ta:𠮷\tう\t雨\t31",
+            "T\ta:𠮷\tう\t雨\t2047",
             "T\ts:た𠮷\tい\t位\t31",
             "T\ts:𠮷\tい\t位\t7",
         )

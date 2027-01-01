@@ -366,6 +366,7 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
             initialMode = previousMode?.takeIf { profile.direct }
                 ?: if (profile.direct) InputMode.DIRECT else InputMode.HIRAGANA,
             screenPredictionEnabled = true,
+            predictionQwerty = { sessionTouchSettings.layout == ScreenKeyboardLayout.QWERTY },
             touchPredictionOptions = PredictionSettingsStore.read(this, physical = false),
             physicalPredictionOptions = PredictionSettingsStore.read(this, physical = true),
             predictionHistoryRecorder = { entry, previousWord, suffix, opening ->
@@ -647,7 +648,10 @@ class SkkInputMethodService : InputMethodService(), InputManager.InputDeviceList
         }
         val keys = TouchKeyboardView(this, tenKeyController, ::onTouchCommand).also { keyboard ->
             keyboard.onLayoutChanged = { layout ->
-                if (touchKeyboardView === keyboard) sessionTouchSettings = sessionTouchSettings.copy(layout = layout)
+                if (touchKeyboardView === keyboard) {
+                    sessionTouchSettings = sessionTouchSettings.copy(layout = layout)
+                    session?.refreshPredictionLayout()
+                }
             }
             keyboard.onGeometryChanged = { updated ->
                 if (touchKeyboardView === keyboard) sessionTouchSettings = updated

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""固定した入力から画面予測データを再生成し、HEAD の同梱データと照合します。"""
+"""固定した原文から採用済みの画面予測データを再生成し、同梱データと照合します。"""
 
 import argparse
-import hashlib
 import os
 from pathlib import Path
 import platform
@@ -12,10 +11,24 @@ import zlib
 
 if __package__:
     from .build_screen_asset import ASSET, ROOT, SOURCE_DIR
+    from .extend_screen_asset import check_hash
 else:
-    from build_screen_asset import ASSET, ROOT, SOURCE_DIR
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from prediction.build_screen_asset import ASSET, ROOT, SOURCE_DIR
+    from prediction.extend_screen_asset import check_hash
 
-BASE_COMMIT = "e7426a70e3bcb1680626de855ef687ab26abc564"
+BASE_COMMIT = "19e9322dd0bbab3a289d0926c67d55be895399c7"
+BASE_SHA256 = "8bf2fd9d9ae30e3ba8a5a92cf46e56ee1628f5107dca671f4fce91bfce231a19"
+POOL_SHA256 = "078e61f16f18e53d6043174fd3a1066785d5f07a6a7fd9a17119bf7ab04d8c87"
+SELECTED_SHA256 = "05f9cde02caa79854239b78fc2cd9e1504369cd47050244d9aa0b3d82ee59b87"
+
+# 主探索の最良試行 tpe_027 が記録した収録設定です。
+SELECTED_INVENTORY = {
+    "inventoryMinCount": 3,
+    "inventoryMinProbability": 0.0028944164407784224,
+    "inventoryTransitionMinCount": 1,
+    "inventoryTransitionScale": 0.5,
+}
 
 
 def git_asset(revision):
@@ -24,43 +37,44 @@ def git_asset(revision):
         cwd=ROOT, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, capture_output=True,
     )
     if result.returncode:
-        hint = "--base に基礎資産を指定してください" if revision == BASE_COMMIT else "配布データを含む版を取得してください"
-        raise ValueError(f"Git の {revision} から資産を読み出せません。{hint}。")
+        raise ValueError(f"Git の {revision} から資産を読み出せません。固定版を含む履歴を取得してください。")
     return result.stdout
 
 
 def main():
+    # 連語の生成側も git_asset を使うため、実行時に読み込みます。
+    if __package__:
+        from .optimize.inventory import AssetFactory, load_pool
+    else:
+        from prediction.optimize.inventory import AssetFactory, load_pool
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--inputs", type=Path, required=True, help="NWC2010 の1.xz〜3.xzの保存先")
-    parser.add_argument("--ipadic", type=Path, required=True, help="EUC-JP 版 IPADIC の CSV 保存先")
+    parser.add_argument("--kwdlc", type=Path, required=True, help="京都大学ウェブ文書リードコーパスの展開先")
+    parser.add_argument("--chat", type=Path, required=True, help="RealPersonaChat の real_persona_chat ディレクトリー")
     parser.add_argument("--output-dir", type=Path, required=True, help="結果を保存する新規ディレクトリー")
-    parser.add_argument("--base", type=Path, help="青空文庫の基礎資産。省略時は Git の固定版を使用")
     args = parser.parse_args()
 
     try:
         args.output_dir.mkdir(parents=True)
         print(f"Python {platform.python_version()} / zlib {zlib.ZLIB_RUNTIME_VERSION}", flush=True)
-        expected = git_asset("HEAD")
-        base = args.base
-        if base is None:
-            base = args.output_dir / "base.tsv.gz"
-            base.write_bytes(git_asset(BASE_COMMIT))
-        katakana = args.output_dir / "katakana.tsv.gz"
+        base = args.output_dir / "baseline-c.tsv.gz"
+        base.write_bytes(git_asset(BASE_COMMIT))
+        check_hash(base, BASE_SHA256)
+        pool_path = args.output_dir / "pool.json"
+        subprocess.run(
+            [sys.executable, SOURCE_DIR / "optimize" / "inventory.py", "--base", base,
+             "--kwdlc", args.kwdlc, "--chat", args.chat, "--output", pool_path],
+            check=True,
+        )
+        check_hash(pool_path, POOL_SHA256)
         output = args.output_dir / ASSET.name
-        for script, source, destination in (
-            ("extend_screen_asset.py", base, katakana),
-            ("extend_phrase_asset.py", katakana, output),
-        ):
-            subprocess.run(
-                [sys.executable, SOURCE_DIR / script, "--base", source, "--inputs", args.inputs,
-                 "--ipadic", args.ipadic, "--output", destination],
-                check=True,
-            )
-        print(f"IPADIC 2.7.0-20070801 (EUC-JP) / 基礎資産 {base}")
-        print(f"HEAD SHA-256 {hashlib.sha256(expected).hexdigest()}")
-        if output.read_bytes() != expected:
-            raise ValueError(f"HEAD の同梱データとバイト単位で一致しません [{output}]")
-        print(f"HEAD の同梱データとバイト単位で一致しました [{output}]")
+        result = AssetFactory(base, load_pool(pool_path)).write(output, SELECTED_INVENTORY)
+        check_hash(output, SELECTED_SHA256)
+        if output.read_bytes() != ASSET.read_bytes():
+            raise ValueError(f"同梱データとバイト単位で一致しません [{output}]")
+        print(f"ひらがな列 {len(result['chunks'])} 件、語彙 {result['words']} 件、"
+              f"文脈 {result['contexts']} 件、遷移 {result['transitions']} 件、{result['bytes']} バイト")
+        print(f"同梱データとバイト単位で一致しました（SHA-256 {result['sha256']}） [{output}]")
     except FileExistsError:
         parser.exit(1, f"新規ディレクトリーを指定してください [{args.output_dir}]\n")
     except (OSError, ValueError) as error:

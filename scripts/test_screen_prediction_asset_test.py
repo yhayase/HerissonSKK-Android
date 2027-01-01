@@ -1,6 +1,8 @@
 import collections
+from contextlib import redirect_stderr
 import gzip
 import hashlib
+import io
 import lzma
 from pathlib import Path
 import subprocess
@@ -11,7 +13,6 @@ from unittest.mock import patch
 
 from prediction import build_screen_asset as builder
 from prediction import extend_screen_asset as extension
-from prediction import extend_phrase_asset as phrase
 from prediction import rebuild_screen_asset as rebuild
 
 
@@ -81,29 +82,31 @@ class ScreenPredictionAssetTest(unittest.TestCase):
         self.assertIn(("すまーとふぉん", "スマートフォン", "kata", "0", "0"), words)
         self.assertTrue(any(len(reading) == 1 for reading, *_ in words))
         self.assertTrue(any(len(reading) >= 8 and int(total) > 0 for reading, _, _, total, _ in words))
-        self.assertEqual(len(words), builder.MAX_WORDS + extension.ADDITIONS + 18)
-        self.assertLessEqual(builder.ASSET.stat().st_size, phrase.MAX_COMPRESSED_BYTES)
+        self.assertEqual(17_828, len(words))
+        self.assertEqual(1_098_048, builder.ASSET.stat().st_size)
         self.assertEqual(
-            "8bf2fd9d9ae30e3ba8a5a92cf46e56ee1628f5107dca671f4fce91bfce231a19",
+            "05f9cde02caa79854239b78fc2cd9e1504369cd47050244d9aa0b3d82ee59b87",
             hashlib.sha256(builder.ASSET.read_bytes()).hexdigest(),
         )
         keys = [row[:2] for row in words]
         self.assertEqual(sorted(set(keys)), keys)
-        self.assertTrue(all(0 <= int(start) <= int(total) for _, _, _, total, start in words))
+        self.assertTrue(all(int(total) >= 0 and int(start) >= 0 for _, _, _, total, start in words))
+        self.assertTrue(all(int(start) <= int(total) for _, _, kind, total, start in words if kind != "chunk"))
+        self.assertIn(("しかし", "しかし", "chunk", "99", "449"), words)
         key_set = set(keys)
         transitions = collections.defaultdict(list)
         for context, reading, surface, frequency in rows_from(text, "T"):
             self.assertIn((reading, surface), key_set)
-            self.assertGreaterEqual(int(frequency), 2)
+            self.assertGreaterEqual(int(frequency), 1)
             transitions[context].append((-int(frequency), reading, surface))
         self.assertTrue(any(context.startswith("s:") for context in transitions))
         self.assertTrue(any(context.startswith("a:") for context in transitions))
-        self.assertLessEqual(len(transitions), extension.MAX_CONTEXTS)
-        self.assertLessEqual(sum(context.startswith("s:") for context in transitions), builder.MAX_SUFFIXES)
+        self.assertEqual(24_966, len(transitions))
+        self.assertEqual(176_504, sum(map(len, transitions.values())))
         self.assertEqual(sorted(transitions), list(transitions))
         for group in transitions.values():
-            self.assertLessEqual(len(group), builder.MAX_NEXT)
-            self.assertEqual(sorted(set(group)), group)
+            self.assertEqual(sorted(group), group)
+            self.assertEqual(len(group), len({row[1:] for row in group}))
 
     def test_added_words_and_contexts_cover_daily_vocabulary(self):
         words, transitions = extension.read_base(builder.ASSET)
@@ -162,19 +165,21 @@ class ScreenPredictionAssetTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 extension.check_hash(source, digest)
 
-    def test_rebuild_rejects_a_modified_base_before_generating_an_asset(self):
+    def test_rebuild_rejects_a_modified_base_before_collecting_corpus(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            base = directory / "base.tsv.gz"
-            base.write_bytes(gzip.compress(b"modified base"))
             output = directory / "rebuilt"
-            result = subprocess.run(
-                [sys.executable, builder.SOURCE_DIR / "rebuild_screen_asset.py",
-                 "--base", base, "--inputs", directory, "--ipadic", directory, "--output-dir", output],
-                capture_output=True, text=True, encoding="utf-8",
-            )
-            self.assertNotEqual(0, result.returncode)
-            self.assertIn(f"固定版と SHA-256 が一致しません [{base}]", result.stderr)
+            args = ["rebuild_screen_asset.py", "--kwdlc", str(directory), "--chat", str(directory),
+                    "--output-dir", str(output)]
+            errors = io.StringIO()
+            with (patch.object(sys, "argv", args), patch.object(rebuild, "git_asset", return_value=b"modified base") as git,
+                  patch.object(rebuild.subprocess, "run") as run, redirect_stderr(errors), patch("builtins.print"),
+                  self.assertRaises(SystemExit) as exit_result):
+                rebuild.main()
+            self.assertEqual(1, exit_result.exception.code)
+            git.assert_called_once_with(rebuild.BASE_COMMIT)
+            run.assert_not_called()
+            self.assertIn("固定版と SHA-256 が一致しません", errors.getvalue())
             self.assertFalse((output / builder.ASSET.name).exists())
 
     def test_rebuild_preserves_an_existing_output_directory(self):
@@ -184,39 +189,35 @@ class ScreenPredictionAssetTest(unittest.TestCase):
             original.write_bytes(b"existing asset")
             result = subprocess.run(
                 [sys.executable, builder.SOURCE_DIR / "rebuild_screen_asset.py",
-                 "--inputs", output, "--ipadic", output, "--output-dir", output],
+                 "--kwdlc", output, "--chat", output, "--output-dir", output],
                 capture_output=True, text=True, encoding="utf-8",
             )
             self.assertNotEqual(0, result.returncode)
             self.assertIn("新規ディレクトリーを指定してください", result.stderr)
             self.assertEqual(b"existing asset", original.read_bytes())
 
-    def test_rebuild_uses_rebuilt_katakana_asset_as_phrase_input(self):
+    def test_rebuild_rejects_modified_candidate_counts(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            base = directory / "base.tsv.gz"
-            base.write_bytes(b"base")
             output = directory / "rebuilt"
-            args = ["rebuild_screen_asset.py", "--base", str(base), "--inputs", str(directory),
-                    "--ipadic", str(directory), "--output-dir", str(output)]
-            steps = {
-                "extend_screen_asset.py": (b"base", b"katakana"),
-                "extend_phrase_asset.py": (b"katakana", b"phrase"),
-            }
+            args = ["rebuild_screen_asset.py", "--kwdlc", str(directory), "--chat", str(directory),
+                    "--output-dir", str(output)]
+            baseline = b"fixture C"
 
-            def run(command, *, check):
+            def collect(command, *, check):
                 self.assertTrue(check)
-                source, result = steps.pop(command[1].name)
-                self.assertEqual(source, command[command.index("--base") + 1].read_bytes())
-                command[command.index("--output") + 1].write_bytes(result)
+                self.assertEqual(baseline, command[command.index("--base") + 1].read_bytes())
+                command[command.index("--output") + 1].write_bytes(b"modified candidate counts")
 
-            with patch.object(sys, "argv", args), patch.object(rebuild, "git_asset", return_value=b"phrase") as git:
-                with patch.object(rebuild.subprocess, "run", side_effect=run), patch("builtins.print"):
-                    rebuild.main()
-
-            git.assert_called_once_with("HEAD")
-            self.assertFalse(steps)
-            self.assertEqual(b"phrase", (output / builder.ASSET.name).read_bytes())
+            errors = io.StringIO()
+            with (patch.object(sys, "argv", args), patch.object(rebuild, "git_asset", return_value=baseline),
+                  patch.object(rebuild, "BASE_SHA256", hashlib.sha256(baseline).hexdigest()),
+                  patch.object(rebuild.subprocess, "run", side_effect=collect), redirect_stderr(errors),
+                  patch("builtins.print"), self.assertRaises(SystemExit) as exit_result):
+                rebuild.main()
+            self.assertEqual(1, exit_result.exception.code)
+            self.assertIn(f"固定版と SHA-256 が一致しません [{output / 'pool.json'}]", errors.getvalue())
+            self.assertFalse((output / builder.ASSET.name).exists())
 
     def test_notice_covers_fixed_source_cards(self):
         notice = (builder.ROOT / "core/src/main/resources/META-INF/Screen-Prediction.txt").read_text(encoding="utf-8")
@@ -232,6 +233,9 @@ class ScreenPredictionAssetTest(unittest.TestCase):
         self.assertIn("https://www.aozora.gr.jp/guide/kijyunn.html", notice)
         self.assertIn("https://www.s-yata.jp/corpus/nwc2010/ngrams/", notice)
         self.assertIn("二次配布", notice)
+        self.assertIn("https://github.com/ku-nlp/KWDLC/blob/c6ae49d29eca4e1134c6676d682adf5ed6a25f5a/README.md#notes", notice)
+        self.assertIn("https://github.com/nu-dialogue/real-persona-chat/blob/28d0b6b3865b29cabc26c230a2db37cdf315e937/LICENSE", notice)
+        self.assertIn("https://creativecommons.org/licenses/by-sa/4.0/", notice)
         self.assertIn("Nara Institute of Science", notice)
         self.assertIn("NO WARRANTY", notice)
 

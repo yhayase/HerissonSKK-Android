@@ -38,8 +38,12 @@ class ScreenPredictionRanker private constructor(
 
         fun chunkEvidence(id: Int): ChunkEvidence {
             val count = base[id] ?: 0
-            val minimum = if (length == 1) 8 else 2
-            return if (length > 0 && count >= minimum) ChunkEvidence(length, count) else ChunkEvidence.NONE
+            val qualifies = when {
+                length >= 3 -> count >= 2 && count.toDouble() / total >= 0.05
+                length == 2 -> count >= 4
+                else -> false
+            }
+            return if (qualifies) ChunkEvidence(length, count) else ChunkEvidence.NONE
         }
     }
 
@@ -96,6 +100,8 @@ class ScreenPredictionRanker private constructor(
         } else null
 
         val append = query.directContinuationView()
+        val pending = query.alternativePrefixes.isNotEmpty()
+        val directTail = if (query.direct) query.context.directPrefix(if (pending) "" else query.typed) else ""
         val rankedViews = if (append == null) views else views + append
         val keysForView = rankedViews.associateWith { view ->
             if (query.options.context) view.keys.map { key ->
@@ -224,9 +230,19 @@ class ScreenPredictionRanker private constructor(
             val protected = if (firstSkk && priorSkk) pool.size else null
             val readingSkk = source != null && !query.direct && readingSkkCount < FIRST_PAGE_SIZE
             if (readingSkk) readingSkkCount++
+            val replaced = if (query.direct) directTail.takeLast(view.replaceLength) else query.typed
+            val keys = (estimatedKeys(term.reading, query.qwerty) - estimatedKeys(replaced, query.qwerty) -
+                if (pending) 1 else 0).coerceAtLeast(0).toDouble()
+            val chunkScore = if (word?.chunk == true) {
+                -0.5 + 0.15000000000000002 * (term.surface.length - view.replaceLength)
+            } else 0.0
+            // 探索で選んだ係数と計算順序を使います。
+            val score = 0.5 * anchor + 1.5 * suffix + (frequencyScore + opening + recent) / 4 +
+                (0.2 - 0.25) * frequencyScore + (0.30000000000000004 - 0.25) * opening +
+                (0.75 - 0.25) * recent + chunkScore + (-0.04999999999999999) * keys
             candidates[term.surface] = Score(
                 ScreenPredictionCandidate(term.reading, term.surface, view.replaceLength, source),
-                anchor + suffix + (frequencyScore + opening + recent) / 4,
+                score,
                 protected,
                 readingSkk,
                 chunk,
@@ -248,7 +264,7 @@ class ScreenPredictionRanker private constructor(
         }
 
         if (append != null) {
-            // 確定済みのかなを残す候補は、直後の接尾辞行（最大 3 × 12 件）だけから取得します。
+            // 確定済みのかなを残す候補は、直後の接尾辞行だけから取得します。
             for (signal in contextSignals.getValue(append)) for (id in signal.base.keys) {
                 PredictionCancellation.check()
                 val word = words[id]
@@ -308,11 +324,8 @@ class ScreenPredictionRanker private constructor(
     }
 
     private fun promoteDirectChunks(ranked: MutableList<Score>) {
-        val chunks = ranked.filter { it.chunk != ChunkEvidence.NONE }
-        val strong = chunks.filter { it.chunk.length > 1 }
-        // 1 文字の接尾辞だけでは、通常の補完でも有力な候補を 1 件だけ選びます。
-        val selected = if (strong.isEmpty()) listOfNotNull(chunks.maxByOrNull(Score::value))
-            else strong.sortedByDescending(Score::chunk).take(FIRST_PAGE_SIZE - 1)
+        val selected = ranked.take(8).filter { it.chunk.length >= 3 }
+            .sortedByDescending(Score::chunk).take(3)
         val available = (minOf(FIRST_PAGE_SIZE, ranked.size) - 1 downTo 0).filter {
             ranked[it].protectedPosition == null && ranked[it] !in selected
         }
@@ -333,6 +346,15 @@ class ScreenPredictionRanker private constructor(
         for ((from, to) in outside.zip(available)) java.util.Collections.swap(ranked, from, to)
     }
 
+    private fun estimatedKeys(reading: String, qwerty: Boolean): Int {
+        if (!qwerty) return reading.codePointCount(0, reading.length)
+        return reading.indices.sumOf { index ->
+            val char = reading[index]
+            val contracted = char in "ゃゅょぁぃぅぇぉ" && index > 0 && reading[index - 1] !in "あいうえおんっ"
+            if (contracted || char in "あいうえおんっー") 1 else 2
+        }
+    }
+
     private fun matchingWords(prefix: String): List<Int> {
         if (prefix.isEmpty()) return frequencyOrder
         var low = 0
@@ -349,9 +371,6 @@ class ScreenPredictionRanker private constructor(
     companion object {
         private const val ASSET = "/se/haya/skk/core/prediction/screen-v1.tsv.gz"
         private const val FIRST_PAGE_SIZE = 4
-        private const val MAX_WORDS = 13_032
-        private const val MAX_CONTEXTS = 20_000
-        private const val MAX_TRANSITIONS = 12
         private val kinds = setOf("kanji", "hira", "kata", "particle", "aux", "conjunction", "punct", "chunk")
         private val termOrder = compareBy<HistoryTerm, String>(CODE_POINT_ORDER) { it.reading }
             .thenBy(CODE_POINT_ORDER) { it.surface }
@@ -370,12 +389,11 @@ class ScreenPredictionRanker private constructor(
             val ids = HashMap<HistoryTerm, Int>()
             val contexts = HashMap<String, IntArray>()
             var key = ""
-            val row = IntArray(MAX_TRANSITIONS * 2)
-            var size = 0
+            val row = ArrayList<Int>()
             fun finishContext() {
-                if (size == 0) return
-                checkAsset(contexts.size < MAX_CONTEXTS && contexts.put(key, row.copyOf(size)) == null)
-                size = 0
+                if (row.isEmpty()) return
+                checkAsset(contexts.put(key, row.toIntArray()) == null)
+                row.clear()
             }
             GZIPInputStream(source).bufferedReader(Charsets.UTF_8).use { reader ->
                 checkAsset(reader.readLine() == "screen-prediction\t1")
@@ -386,12 +404,12 @@ class ScreenPredictionRanker private constructor(
                     val fields = line.split('\t')
                     when (fields.first()) {
                         "L" -> {
-                            checkAsset(fields.size == 6 && words.size < MAX_WORDS && key.isEmpty())
+                            checkAsset(fields.size == 6 && key.isEmpty())
                             val term = HistoryTerm(fields[1], fields[2])
                             checkAsset(fields[3] in kinds &&
                                 (words.isEmpty() || termOrder.compare(words.last().term, term) < 0))
                             val chunk = fields[3] == "chunk"
-                            if (chunk) checkAsset(term.reading == term.surface && term.reading.length in 2..6 &&
+                            if (chunk) checkAsset(term.reading == term.surface && term.reading.isNotEmpty() &&
                                 term.reading.all { it in 'ぁ'..'ゖ' })
                             ids[term] = words.size
                             words += Word(term, count(fields[4]), count(fields[5]), chunk)
@@ -402,10 +420,11 @@ class ScreenPredictionRanker private constructor(
                                 finishContext()
                                 key = fields[1]
                             }
-                            checkAsset(size < row.size && (key.startsWith("a:") || key.startsWith("s:")))
-                            row[size++] = ids[HistoryTerm(fields[2], fields[3])]
+                            checkAsset(key.startsWith("a:") || key.startsWith("s:"))
+                            val target = ids[HistoryTerm(fields[2], fields[3])]
                                 ?: throw IOException("画面予測の遷移先が語彙にありません")
-                            row[size++] = count(fields[4])
+                            row.add(target)
+                            row.add(count(fields[4]))
                         }
                         else -> checkAsset(false)
                     }
