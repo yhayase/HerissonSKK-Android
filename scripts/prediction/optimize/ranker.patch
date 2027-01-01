@@ -175,15 +175,10 @@
                  latest = maxOf(latest, signal.user?.get(term)?.lastUsedSequence ?: -1)
              }
              val opening = if (scoreOpening && view.keys.isEmpty()) {
-@@ -224,11 +251,17 @@
+@@ -224,9 +251,20 @@
              val protected = if (firstSkk && priorSkk) pool.size else null
              val readingSkk = source != null && !query.direct && readingSkkCount < FIRST_PAGE_SIZE
              if (readingSkk) readingSkkCount++
--            val chunkAdjustment = if (word?.chunk == true) {
--                CHUNK_BONUS + CHUNK_LENGTH_BONUS * (term.surface.length - view.replaceLength)
--            } else 0.0
--            val value = anchor + suffix + (frequencyScore + opening + recent) / 4 +
--                (FREQUENCY_WEIGHT - 0.25) * frequencyScore + chunkAdjustment
 +            val value = if (experiment.learned) {
 +                val replaced = if (query.direct) directTail.takeLast(view.replaceLength) else query.typed
 +                experiment.learnedScore(
@@ -197,8 +192,12 @@
 +            )
              candidates[term.surface] = Score(
                  ScreenPredictionCandidate(term.reading, term.surface, view.replaceLength, source),
-                 value,
-@@ -257,7 +290,7 @@
+-                anchor + suffix + (frequencyScore + opening + recent) / 4,
++                value,
+                 protected,
+                 readingSkk,
+                 chunk,
+@@ -252,7 +290,7 @@
              for (signal in contextSignals.getValue(append)) for (id in signal.base.keys) {
                  PredictionCancellation.check()
                  val word = words[id]
@@ -207,7 +206,7 @@
              }
          }
 
-@@ -276,9 +309,9 @@
+@@ -271,9 +309,9 @@
          val readingSkk = pool.values.filter(Score::readingSkk)
          promoteReadingSkk(ranked, readingSkk.take(1), FIRST_PAGE_SIZE)
          promoteReadingSkk(ranked, readingSkk.drop(1), PREDICTION_BATCH_SIZE)
@@ -220,7 +219,7 @@
          }
          PredictionCancellation.check()
          val kept = ranked.take(PredictionQuery.MAX_RESULTS)
-@@ -316,8 +349,8 @@
+@@ -311,8 +349,8 @@
          val chunks = ranked.filter { it.chunk != ChunkEvidence.NONE }
          val strong = chunks.filter { it.chunk.length > 1 }
          // 1 文字の接尾辞だけでは、通常の補完でも有力な候補を 1 件だけ選びます。
@@ -231,7 +230,7 @@
          val available = (minOf(FIRST_PAGE_SIZE, ranked.size) - 1 downTo 0).filter {
              ranked[it].protectedPosition == null && ranked[it] !in selected
          }
-@@ -351,12 +384,59 @@
+@@ -346,7 +384,57 @@
          return matches.sortedByDescending { words[it].frequency }
      }
 
@@ -288,12 +287,7 @@
 +
          private const val ASSET = "/se/haya/skk/core/prediction/screen-v1.tsv.gz"
          private const val FIRST_PAGE_SIZE = 4
--        private const val FREQUENCY_WEIGHT = 0.15000000000000002
--        private const val CHUNK_BONUS = -0.5
--        private const val CHUNK_LENGTH_BONUS = 0.15000000000000002
          private const val MAX_WORDS = 13_032
-         private const val MAX_CONTEXTS = 20_000
-         private const val MAX_TRANSITIONS = 12
 --- a/core/src/test/kotlin/se/haya/skk/core/ScreenPredictionRankerTest.kt
 +++ b/core/src/test/kotlin/se/haya/skk/core/ScreenPredictionRankerTest.kt
 @@ -18,6 +18,18 @@
@@ -315,45 +309,3 @@
      @Test fun `追記だけが参照する接尾辞の履歴で既存の補完順を変えない`() {
          val model = model(
              "L\tか\t仮\tkanji\t1\t0",
-@@ -205,7 +217,7 @@
-         assertNull(first.previousWord)
-         val opening = asset.rank(ScreenPredictionQuery(first))
-         assertEquals(opening.items, asset.rank(ScreenPredictionQuery(second)).items)
--        assertEquals(listOf("「", "と", "その", "それ"), opening.page(0, 4).map { it.surface })
-+        assertEquals(listOf("「", "と", "が", "その"), opening.page(0, 4).map { it.surface })
-         assertEquals(ScreenPredictionZeroKind.SENTENCE_OPENING, opening.zeroKind)
-         assertEquals("、", asset.rank(ScreenPredictionQuery(flower.afterCommit("時"))).items.first().surface)
-         assertTrue(asset.rank(ScreenPredictionQuery(first, "ところ")).items.any { it.surface == "ところで" })
-@@ -543,27 +555,27 @@
-             (result.items.indices step 4).flatMap { result.page(it, 4) })
-     }
-
--    @Test fun `文頭頻度が高い候補は出現頻度が低くても上位に入る`() {
-+    @Test fun `基準 C の文頭補完では出現頻度と文頭頻度を同じ重みで使う`() {
-         val model = model(
-             "L\tあ\t亜\tkanji\t15\t0",
-             "L\tあ\t阿\tkanji\t0\t7",
-         )
-         val query = ScreenPredictionQuery(ScreenPredictionContext(sentenceOpening = true), "あ")
--        assertEquals(listOf("阿", "亜"), model.rank(query).items.map { it.surface })
-+        assertEquals(listOf("亜", "阿"), model.rank(query).items.map { it.surface })
-         val withoutContext = query.copy(options = query.options.copy(context = false))
-         assertEquals(listOf("亜", "阿"), model.rank(withoutContext).items.map { it.surface })
-     }
-
--    @Test fun `定型句の順位を置換後に増える文字数で補正する`() {
-+    @Test fun `基準 C の補完の採点は定型句かどうかと文字数に依存しない`() {
-         val model = model(
-             "L\tそれで\tそれで十分\tkanji\t4\t0",
-             "L\tそれでも\tそれでも\tchunk\t4\t0",
-             "L\tそれでもね\tそれでもね\tchunk\t4\t0",
-         )
-         val query = ScreenPredictionQuery(ScreenPredictionContext(), "そ")
--        assertEquals(listOf("それでもね", "それで十分", "それでも"), model.rank(query).items.map { it.surface })
-+        assertEquals(listOf("それで十分", "それでも", "それでもね"), model.rank(query).items.map { it.surface })
-         val longerPrefix = query.copy(typed = "それで")
--        assertEquals(listOf("それで十分", "それでもね", "それでも"), model.rank(longerPrefix).items.map { it.surface })
-+        assertEquals(listOf("それで十分", "それでも", "それでもね"), model.rank(longerPrefix).items.map { it.surface })
-     }
-
-     private fun skk(reading: String, text: String, registration: Boolean = false, used: Long? = null): PredictionCandidate {

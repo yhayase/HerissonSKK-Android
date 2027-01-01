@@ -190,7 +190,7 @@ class ScreenPredictionRankerTest {
     }
 
     @Test
-    fun shippedAssetRanksContextAndSentenceBoundary() {
+    fun shippedAssetMatchesLabForContextAndSentenceBoundary() {
         val flower = ScreenPredictionContext().afterCommit("花")
         val context = asset.rank(ScreenPredictionQuery(flower))
         assertEquals(listOf("の", "を", "が", "は"), context.page(0, 4).map { it.surface })
@@ -205,7 +205,7 @@ class ScreenPredictionRankerTest {
         assertNull(first.previousWord)
         val opening = asset.rank(ScreenPredictionQuery(first))
         assertEquals(opening.items, asset.rank(ScreenPredictionQuery(second)).items)
-        assertEquals(listOf("「", "と", "その", "それ"), opening.page(0, 4).map { it.surface })
+        assertEquals(listOf("「", "と", "が", "その"), opening.page(0, 4).map { it.surface })
         assertEquals(ScreenPredictionZeroKind.SENTENCE_OPENING, opening.zeroKind)
         assertEquals("、", asset.rank(ScreenPredictionQuery(flower.afterCommit("時"))).items.first().surface)
         assertTrue(asset.rank(ScreenPredictionQuery(first, "ところ")).items.any { it.surface == "ところで" })
@@ -541,29 +541,6 @@ class ScreenPredictionRankerTest {
         assertEquals("豈", result.items.first().surface)
         assertEquals(model.rank(query, history = rows.dropLast(2)).items,
             (result.items.indices step 4).flatMap { result.page(it, 4) })
-    }
-
-    @Test fun `文頭頻度が高い候補は出現頻度が低くても上位に入る`() {
-        val model = model(
-            "L\tあ\t亜\tkanji\t15\t0",
-            "L\tあ\t阿\tkanji\t0\t7",
-        )
-        val query = ScreenPredictionQuery(ScreenPredictionContext(sentenceOpening = true), "あ")
-        assertEquals(listOf("阿", "亜"), model.rank(query).items.map { it.surface })
-        val withoutContext = query.copy(options = query.options.copy(context = false))
-        assertEquals(listOf("亜", "阿"), model.rank(withoutContext).items.map { it.surface })
-    }
-
-    @Test fun `定型句の順位を置換後に増える文字数で補正する`() {
-        val model = model(
-            "L\tそれで\tそれで十分\tkanji\t4\t0",
-            "L\tそれでも\tそれでも\tchunk\t4\t0",
-            "L\tそれでもね\tそれでもね\tchunk\t4\t0",
-        )
-        val query = ScreenPredictionQuery(ScreenPredictionContext(), "そ")
-        assertEquals(listOf("それでもね", "それで十分", "それでも"), model.rank(query).items.map { it.surface })
-        val longerPrefix = query.copy(typed = "それで")
-        assertEquals(listOf("それで十分", "それでもね", "それでも"), model.rank(longerPrefix).items.map { it.surface })
     }
 
     private fun skk(reading: String, text: String, registration: Boolean = false, used: Long? = null): PredictionCandidate {

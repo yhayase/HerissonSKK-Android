@@ -224,14 +224,9 @@ class ScreenPredictionRanker private constructor(
             val protected = if (firstSkk && priorSkk) pool.size else null
             val readingSkk = source != null && !query.direct && readingSkkCount < FIRST_PAGE_SIZE
             if (readingSkk) readingSkkCount++
-            val chunkAdjustment = if (word?.chunk == true) {
-                CHUNK_BONUS + CHUNK_LENGTH_BONUS * (term.surface.length - view.replaceLength)
-            } else 0.0
-            val value = anchor + suffix + (frequencyScore + opening + recent) / 4 +
-                (FREQUENCY_WEIGHT - 0.25) * frequencyScore + chunkAdjustment
             candidates[term.surface] = Score(
                 ScreenPredictionCandidate(term.reading, term.surface, view.replaceLength, source),
-                value,
+                anchor + suffix + (frequencyScore + opening + recent) / 4,
                 protected,
                 readingSkk,
                 chunk,
@@ -354,9 +349,6 @@ class ScreenPredictionRanker private constructor(
     companion object {
         private const val ASSET = "/se/haya/skk/core/prediction/screen-v1.tsv.gz"
         private const val FIRST_PAGE_SIZE = 4
-        private const val FREQUENCY_WEIGHT = 0.15000000000000002
-        private const val CHUNK_BONUS = -0.5
-        private const val CHUNK_LENGTH_BONUS = 0.15000000000000002
         private const val MAX_WORDS = 13_032
         private const val MAX_CONTEXTS = 20_000
         private const val MAX_TRANSITIONS = 12
