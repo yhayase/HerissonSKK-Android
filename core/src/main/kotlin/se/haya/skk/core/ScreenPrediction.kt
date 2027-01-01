@@ -182,7 +182,17 @@ data class ScreenPredictionQuery(
 
     /** 辞書と履歴に問い合わせる読みです。0 文字の辞書検索は行いません。 */
     val prefixes: List<String> get() = views().map { it.prefix }.filter { it.isNotEmpty() }.distinct()
+
+    /** 入力済みのかなを残す接続候補では、確定後の接尾辞だけを参照します。 */
+    internal fun directContinuationView(): View? {
+        if (!direct || !options.supportsDirectContinuation || alternativePrefixes.isNotEmpty() || typed.isEmpty() ||
+            !typed.screenReading().all { it in 'ぁ'..'ゖ' || it in "ー\u3099\u309A" }) return null
+        val keys = context.afterDirectKana(typed).contextKeys().filter { it.startsWith("s:") }
+        return View("", 0, keys)
+    }
 }
+
+val PredictionOptions.supportsDirectContinuation: Boolean get() = direct && vocabulary && context && continuation
 
 /** replaceLength は入力先の UTF-16 単位数です。変換中は読み全体が対象です。 */
 data class ScreenPredictionCandidate(

@@ -18,6 +18,79 @@ import se.haya.skk.core.romaji.RomanRuleSet
 import se.haya.skk.core.romaji.RomajiRule
 
 class ScreenPredictionRankerTest {
+    @Test fun `追記だけが参照する接尾辞の履歴で既存の補完順を変えない`() {
+        val model = model(
+            "L\tか\t仮\tkanji\t1\t0",
+            "L\tか\t加\tkanji\t2\t0",
+        )
+        val history = listOf(
+            PredictionHistoryEntry("か", "仮", lastUsedSequence = 2),
+            PredictionHistoryEntry("か", "加", lastUsedSequence = 1),
+            PredictionHistoryEntry("べつ", "別", suffix = "か", lastUsedSequence = 100),
+        )
+        val query = ScreenPredictionQuery(ScreenPredictionContext(), "か", direct = true)
+        val expected = listOf("仮", "加")
+        assertEquals(expected, model.rank(query, history = history).items.map { it.surface })
+        assertEquals(expected,
+            model.rankIndexed(query, emptyMap(), HistoryIndex(history).view).items.map { it.surface })
+    }
+
+    @Test fun `直接入力の接続候補は完全一致の辞書候補を保ち接尾辞から最初のページに出す`() {
+        val model = model(
+            "L\tき\t奇\tkanji\t200\t0",
+            "L\tき\t機\tkanji\t300\t0",
+            "L\tき\t気\tkanji\t400\t0",
+            "L\tました\tました\tchunk\t20\t0",
+            "L\tます\tます\tchunk\t20\t0",
+            "L\tません\tません\tchunk\t20\t0",
+            "T\ts:でき\tました\tました\t20",
+            "T\ts:でき\tます\tます\t15",
+            "T\ts:でき\tません\tません\t10",
+        )
+        val context = ScreenPredictionContext().afterCommit("用意").afterDirectKana("がで")
+        val query = ScreenPredictionQuery(context, "き", direct = true)
+        val protected = skk("き", "器", used = 1)
+        val sources = mapOf("き" to listOf(protected))
+        val endings = setOf("ました", "ます", "ません")
+        assertEquals(listOf("ができ", "でき", "き"), query.prefixes)
+        val first = model.rank(query, sources).page(0, 4)
+        assertSame(protected, first.first().skk)
+        assertEquals(endings, first.drop(1).map { it.surface }.toSet())
+        assertTrue(first.drop(1).all { it.replaceLength == 0 })
+        val partial = query.copy(context = context.afterDirectKana("き"), typed = "ま")
+        val completions = model.rank(partial).items
+        assertEquals(endings, completions.map { it.surface }.toSet())
+        assertTrue(completions.all { it.replaceLength == 1 })
+
+        val options = query.options
+        for (off in listOf(options.copy(direct = false), options.copy(vocabulary = false),
+            options.copy(context = false), options.copy(continuation = false), PredictionOptions.TRADITIONAL)) {
+            assertTrue(model.rank(query.copy(options = off), sources).items.none { it.surface in endings })
+        }
+        val pending = query.copy(typed = "k", alternativePrefixes = listOf("き"))
+        assertTrue(model.rank(pending, sources).items.none { it.surface in endings })
+    }
+
+    @Test fun `接続候補と補完で確定本文が重複する場合は長い読みの候補を残す`() {
+        val model = model(
+            "L\tしました\tしました\tchunk\t20\t0",
+            "L\tました\tました\tchunk\t20\t0",
+            "T\ts:い\tました\tました\t1",
+            "T\ts:し\tました\tました\t25",
+            "T\ts:ま\tました\tました\t25",
+        )
+        val context = ScreenPredictionContext()
+        val query = ScreenPredictionQuery(context, "し", direct = true)
+        val source = skk("しました", "しました")
+        val result = model.rank(query, mapOf("し" to listOf(source))).items.single()
+        assertEquals("しました", result.surface)
+        assertEquals(1, result.replaceLength)
+        assertSame(source, result.skk)
+        // 同じ表示文字列で確定後の本文が異なる場合も、読みの補完を残します。
+        assertEquals(1, model.rank(query.copy(typed = "ま")).items.single().replaceLength)
+        assertTrue(model.rank(query.copy(typed = "い")).items.isEmpty())
+    }
+
     @Test fun `直接入力の未消化ローマ字は確定済みのかなで絞り込む`() {
         val model = model(
             "L\tあかい\t赤い\tkanji\t1\t0",

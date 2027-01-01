@@ -13,7 +13,7 @@ internal enum class PredictionProfile(val label: String) {
 internal enum class PredictionFeature(val label: String, val description: String) {
     VOCABULARY("予測語彙を使う", "端末に同梱した予測用の語彙と、拡張予測専用に設定した辞書から候補を表示します。"),
     CONTEXT("文脈で候補を並べ替える", "この入力欄で直前に入力した文字を使って候補を並べ替えます。"),
-    DIRECT("直接入力から予測", "候補を選ぶと、直前に入力したかなの一部が候補の文字列に置き換わります。"),
+    DIRECT("直接入力から予測", "候補を選ぶと、入力したかなの末尾を置き換えるか、末尾に短い続きを追加します。"),
     CONTINUATION("確定後に続きを予測", "確定した文字の後に続く候補を表示します。"),
     KATAKANA("q で確定したカタカナを候補に出す", "保存済みのカタカナを予測に使います。新しい語の保存は設定の「学習と補完」にある「予測用の個人統計を記録する」で制御します。"),
     ;

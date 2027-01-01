@@ -7,9 +7,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from prediction import build_screen_asset as builder
 from prediction import extend_screen_asset as extension
+from prediction import extend_phrase_asset as phrase
+from prediction import rebuild_screen_asset as rebuild
 
 
 def token(surface, reading, kind):
@@ -74,14 +77,14 @@ class ScreenPredictionAssetTest(unittest.TestCase):
         self.assertEqual(builder.HEADER, text.splitlines()[0])
         self.assertEqual({"L", "T"}, {line.split("\t", 1)[0] for line in text.splitlines()[1:]})
         words = rows_from(text, "L")
-        self.assertEqual(builder.KINDS, {row[2] for row in words})
+        self.assertEqual(builder.KINDS | {"chunk"}, {row[2] for row in words})
         self.assertIn(("すまーとふぉん", "スマートフォン", "kata", "0", "0"), words)
         self.assertTrue(any(len(reading) == 1 for reading, *_ in words))
         self.assertTrue(any(len(reading) >= 8 and int(total) > 0 for reading, _, _, total, _ in words))
-        self.assertEqual(len(words), builder.MAX_WORDS + extension.ADDITIONS)
-        self.assertLessEqual(builder.ASSET.stat().st_size, extension.MAX_COMPRESSED_BYTES)
+        self.assertEqual(len(words), builder.MAX_WORDS + extension.ADDITIONS + 18)
+        self.assertLessEqual(builder.ASSET.stat().st_size, phrase.MAX_COMPRESSED_BYTES)
         self.assertEqual(
-            "c9b078c19088ec3426831a5983ea070b2932f363ea94039d88fe0f2dff1e14c5",
+            "8bf2fd9d9ae30e3ba8a5a92cf46e56ee1628f5107dca671f4fce91bfce231a19",
             hashlib.sha256(builder.ASSET.read_bytes()).hexdigest(),
         )
         keys = [row[:2] for row in words]
@@ -187,6 +190,33 @@ class ScreenPredictionAssetTest(unittest.TestCase):
             self.assertNotEqual(0, result.returncode)
             self.assertIn("新規ディレクトリーを指定してください", result.stderr)
             self.assertEqual(b"existing asset", original.read_bytes())
+
+    def test_rebuild_uses_rebuilt_katakana_asset_as_phrase_input(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            base = directory / "base.tsv.gz"
+            base.write_bytes(b"base")
+            output = directory / "rebuilt"
+            args = ["rebuild_screen_asset.py", "--base", str(base), "--inputs", str(directory),
+                    "--ipadic", str(directory), "--output-dir", str(output)]
+            steps = {
+                "extend_screen_asset.py": (b"base", b"katakana"),
+                "extend_phrase_asset.py": (b"katakana", b"phrase"),
+            }
+
+            def run(command, *, check):
+                self.assertTrue(check)
+                source, result = steps.pop(command[1].name)
+                self.assertEqual(source, command[command.index("--base") + 1].read_bytes())
+                command[command.index("--output") + 1].write_bytes(result)
+
+            with patch.object(sys, "argv", args), patch.object(rebuild, "git_asset", return_value=b"phrase") as git:
+                with patch.object(rebuild.subprocess, "run", side_effect=run), patch("builtins.print"):
+                    rebuild.main()
+
+            git.assert_called_once_with("HEAD")
+            self.assertFalse(steps)
+            self.assertEqual(b"phrase", (output / builder.ASSET.name).read_bytes())
 
     def test_notice_covers_fixed_source_cards(self):
         notice = (builder.ROOT / "core/src/main/resources/META-INF/Screen-Prediction.txt").read_text(encoding="utf-8")

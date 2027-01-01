@@ -737,6 +737,99 @@ class ScreenPredictionIntegrationTest {
         assertEquals("試験候補", f.history.single().first.surface)
     }
 
+    @Test fun `直入力の接続候補は確定済みのかなを残して追記し学習に末尾を渡す`() {
+        val f = Fixture(initial = "元", pageSize = 4, extraTerms = mapOf("ようい" to "用意"))
+        f.touch("ようい", boundary = true)
+        f.session.handleTouchSpaceOrConvert()
+        f.session.handleTouchPrimary()
+        f.drain()
+        f.searched.clear()
+        f.historyReads.clear()
+        f.touch("ができ")
+        f.drain()
+
+        val endings = setOf("ました", "ます", "ません")
+        val prediction = checkNotNull(f.session.view.prediction)
+        assertEquals(PredictionPhase.DIRECT, prediction.phase)
+        assertTrue(prediction.items.take(4).map { it.committedText }.containsAll(endings))
+        assertTrue(f.searched.isNotEmpty())
+        assertTrue(f.searched.none(String::isEmpty))
+        assertTrue(f.historyReads.none { it.first.isEmpty() })
+        val item = f.tap("ました")
+        assertEquals(0, item.expectedCandidate?.replaceLength)
+        val commits = f.connection.commits
+        f.connection.refuseRegion = true
+        assertTrue(f.session.handleTouch(item))
+        assertEquals("元用意ができました", f.text)
+        assertEquals(commits + 1, f.connection.commits)
+        assertEquals(0, f.connection.deletions)
+        assertEquals(-1, BaseInputConnection.getComposingSpanStart(f.connection.editable))
+        assertEquals("ました", f.history.last().first.surface)
+        assertNull(f.history.last().second)
+        assertEquals("ができ", f.suffixes.last())
+
+        for (typed in listOf("ま", "まし")) {
+            val partial = Fixture(initial = "用意", pageSize = 4)
+            partial.touch("ができ")
+            typed.forEach { partial.touch(it.toString()) }
+            partial.drain()
+            val completion = partial.tap("ました")
+            assertEquals(typed.length, completion.expectedCandidate?.replaceLength)
+            assertTrue(partial.session.handleTouch(completion))
+            assertEquals("用意ができました", partial.text)
+        }
+    }
+
+    @Test fun `しの補完と確認の明示確定後の接続候補は最初のページから選べる`() {
+        val direct = Fixture(pageSize = 4)
+        direct.touch("し")
+        direct.drain()
+        val completion = direct.tap("しました")
+        assertEquals(1, completion.expectedCandidate?.replaceLength)
+        assertTrue(direct.session.handleTouch(completion))
+        assertEquals("しました", direct.text)
+
+        val continuation = Fixture(pageSize = 4, extraTerms = mapOf("かくにん" to "確認"))
+        continuation.touch("かくにん", boundary = true)
+        continuation.session.handleTouchSpaceOrConvert()
+        val item = checkNotNull(continuation.session.view.candidate).pageItems.single()
+        continuation.session.handleTouchCandidateRow(BasicSkkAction.SelectCandidate(item.index, item.candidate))
+        continuation.drain()
+        assertEquals(PredictionPhase.CONTINUATION, continuation.session.view.prediction?.phase)
+        assertTrue(continuation.session.handleTouch(continuation.tap("しました")))
+        assertEquals("確認しました", continuation.text)
+    }
+
+    @Test fun `直入力の追記候補は設定と表示後の入力欄の状態を確かめる`() {
+        for (change in listOf<(Fixture) -> Unit>(
+            { it.connection.editable.replace(0, 1, "さ") },
+            { Selection.setSelection(it.connection.editable, 0) },
+            { BaseInputConnection.setComposingSpans(it.connection.editable) },
+            { it.connection.throwExtract = true },
+            { it.session.handleTouchText("k") },
+            { it.changeScope(false, { emptyList() }, notify = false) },
+        )) {
+            val f = Fixture()
+            f.touch("ができ")
+            f.drain()
+            val item = f.tap("ました")
+            change(f)
+            val before = f.text
+            val commits = f.connection.commits
+            f.session.handleTouch(item)
+            assertEquals(before, f.text)
+            assertEquals(commits, f.connection.commits)
+            assertTrue(f.history.isEmpty())
+        }
+        for (options in listOf(PredictionOptions.TRADITIONAL,
+            PredictionOptions.EXTENDED.copy(context = false), PredictionOptions.EXTENDED.copy(continuation = false))) {
+            val f = Fixture(touchOptions = options)
+            f.touch("ができ")
+            f.drain()
+            assertTrue(f.session.view.prediction?.items.orEmpty().none { it.committedText == "ました" })
+        }
+    }
+
     @Test fun `語頭の未確定ローマ字から同梱辞書の候補を選ぶと一度だけ確定する`() {
         val f = Fixture(builtIn = true)
         f.session.handleTouchText("ky")
