@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 if __package__:
     from . import search
@@ -53,6 +54,59 @@ class ScenarioSplitTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertIn(message, result.stderr)
                     self.assertFalse(output.exists())
+
+
+class ReportInputsTest(unittest.TestCase):
+    def test_report_hashes_personal_dictionary_and_gradle_init_script(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            path = directory / "scenarios.tsv"
+            path.write_text(ScenarioSplitTest.HEADER + ScenarioSplitTest.TUNE_ROW, encoding="utf-8")
+            dictionary = directory / "dictionary"
+            dictionary.touch()
+            argv = [search.__file__, str(path), str(dictionary), str(directory / "output"), "--baseline-only"]
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(search, "ReplayServer"),
+                patch.object(search, "measure") as measure,
+            ):
+                search.main()
+
+        report = measure.call_args.args[1]
+        for name, relative in (
+            ("personal_dictionary", "scripts/prediction/fixtures/personal.skk"),
+            ("replay_init", "scripts/prediction/optimize/replay.init.gradle"),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(report["inputs"][name], {
+                    "path": relative, "sha256": search.digest(search.ROOT / relative),
+                })
+        self.assertRegex(report["replay_source"]["sha256"], r"^[0-9a-f]{64}$")
+
+    def test_source_digest_includes_working_files_without_git(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in (*search.REPLAY_BUILD_FILES, "app/src/main/App.kt", "core/src/main/Core.kt"):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("before", encoding="utf-8")
+
+            baseline = search.replay_source(root)
+            self.assertNotIn("git_head", baseline)
+            (root / "local.properties").write_text("unrelated", encoding="utf-8")
+            self.assertEqual(search.replay_source(root), baseline)
+
+            for name in ("app/src/main/App.kt", "core/src/main/Core.kt", "settings.gradle.kts"):
+                with self.subTest(name=name):
+                    path = root / name
+                    path.write_text("after", encoding="utf-8")
+                    self.assertNotEqual(search.replay_source(root)["sha256"], baseline["sha256"])
+                    path.write_text("before", encoding="utf-8")
+                    self.assertEqual(search.replay_source(root), baseline)
+
+            app = root / "app/src/main/App.kt"
+            app.rename(app.with_name("Renamed.kt"))
+            self.assertNotEqual(search.replay_source(root)["sha256"], baseline["sha256"])
 
 
 class PairedReplayTest(unittest.TestCase):

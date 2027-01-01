@@ -16,7 +16,14 @@ import time
 import optuna
 
 HERE = Path(__file__).resolve().parent
-C_ASSET = HERE.parents[2] / "core/src/main/resources/se/haya/skk/core/prediction/screen-v1.tsv.gz"
+ROOT = HERE.parents[2]
+C_ASSET = ROOT / "core/src/main/resources/se/haya/skk/core/prediction/screen-v1.tsv.gz"
+REPLAY_BUILD_FILES = (
+    "build.gradle.kts", "settings.gradle.kts", "gradle.properties", "gradlew",
+    "app/build.gradle.kts", "core/build.gradle.kts", "test-editor/build.gradle.kts",
+    "gradle/verification-metadata.xml",
+    "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties",
+)
 FIELDS = ["model", "domain", "doc", "sentence", "layout", "total", "saved", "status"]
 MAX_REGRESSION = 0.0025
 MAX_LOSS_RATE = 0.01
@@ -311,6 +318,35 @@ def digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def replay_source(root):
+    paths = [Path(name) for name in REPLAY_BUILD_FILES]
+    excluded = {".git", ".gradle", ".kotlin", "build"}
+    for source in ("app/src", "core/src"):
+        for directory, dirs, files in (root / source).walk():
+            dirs[:] = [name for name in dirs if name not in excluded]
+            for name in files:
+                path = directory / name
+                if name not in excluded and not path.is_symlink() and path.is_file():
+                    paths.append(path.relative_to(root))
+    tree = hashlib.sha256()
+    for path in sorted(paths):
+        tree.update(os.fsencode(path.as_posix()) + b"\0")
+        tree.update(bytes.fromhex(digest(root / path)))
+
+    provenance = {"sha256": tree.hexdigest()}
+    if (root / ".git").exists():
+        try:
+            head = subprocess.run(
+                ["git", "rev-parse", "--verify", "HEAD"], cwd=root,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8", check=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            pass
+        else:
+            provenance["git_head"] = head.stdout.strip()
+    return provenance
+
+
 def fixed_configs(args):
     disabled = {"append": False, "promotion": False}
     configs = {"C": {}, "A": dict(disabled, asset=args.prior_asset), "B": disabled}
@@ -514,6 +550,12 @@ def main():
         inputs.update(asset_a=args.prior_asset, learned=args.learned)
     if args.candidate:
         inputs["candidate"] = args.candidate
+    input_digests = {name: {"path": str(path), "sha256": digest(path)} for name, path in inputs.items()}
+    for name, path in {
+        "personal_dictionary": Path("scripts/prediction/fixtures/personal.skk"),
+        "replay_init": Path("scripts/prediction/optimize/replay.init.gradle"),
+    }.items():
+        input_digests[name] = {"path": path.as_posix(), "sha256": digest(ROOT / path)}
     report = {
         "phase": args.phase, "mode": args.mode, "seed": args.seed, "budget_per_sampler": args.trials,
         "independent_budget": args.independent_trials,
@@ -524,7 +566,7 @@ def main():
             "features": "現在のビューの接尾辞行と語彙統計。未確定ローマ字の長さを 1 と近似",
             "guards": "長い読みの優先、辞書候補の保護、直接入力の連語昇格を維持",
         },
-        "inputs": {name: {"path": str(path), "sha256": digest(path)} for name, path in inputs.items()},
+        "inputs": input_digests, "replay_source": replay_source(ROOT),
         "max_regression_fraction": MAX_REGRESSION, "max_loss_rate": MAX_LOSS_RATE,
         "entries": {}, "studies": {}, "selected": None, "complete": False,
     }
