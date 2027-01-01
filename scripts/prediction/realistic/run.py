@@ -11,7 +11,7 @@ import tempfile
 import time
 import uuid
 
-from benchmark import DICTIONARIES, HERE, build, digest
+from benchmark import DICTIONARIES, HERE, build, digest, load_baseline_ranker
 from results import KEYS, parse, require, write_tables
 from run_measurement import e2e, enable_ime_with_hardware_keyboard, select_test_ime
 from emulator_state import wait_for_process_exit
@@ -150,16 +150,25 @@ def main():
     parser.add_argument("--port", type=int, default=5564, help="エミュレーターの偶数ポート")
     parser.add_argument("--repetitions", type=int, default=3, help="各条件の反復回数（既定は 3）")
     parser.add_argument("--gap", choices=(80, 200), type=int, help="打鍵間隔を一方に限定します（既定は両方）")
+    parser.add_argument("--baseline-ranker", metavar="REV",
+                        help="HEAD の語彙を共通に使い、指定コミットの順位付けと比較します")
     args = parser.parse_args()
     if args.port not in range(5554, 5585, 2) or args.repetitions < 1:
         parser.error("ポートは 5554〜5584 の偶数、反復回数は正の整数を指定してください")
+    baseline_ranker = None
+    if args.baseline_ranker is not None:
+        try:
+            baseline_ranker = load_baseline_ranker(args.baseline_ranker)
+        except ValueError as error:
+            parser.error(str(error))
     signal.signal(signal.SIGINT, e2e.terminate)
     signal.signal(signal.SIGTERM, e2e.terminate)
     report = args.report.resolve()
     report.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="skk-realistic-") as temp:
         work = Path(temp)
-        config = build(work, args.build_sdk.resolve(), args.dictionary.resolve(), report)
+        config = build(work, args.build_sdk.resolve(), args.dictionary.resolve(), report,
+                       baseline_ranker=baseline_ranker)
         config.update(gaps=[args.gap] if args.gap else [80, 200], repetitions=args.repetitions,
                       scripts={path.name: digest(path) for path in HERE.glob("*.py")})
         write_json(report / "config.json", config)

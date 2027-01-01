@@ -1,13 +1,20 @@
 """日常文測定の隔離、入力区間、候補更新、辞書の検証をテストします。"""
+from contextlib import redirect_stderr
+import gzip
+import hashlib
+from io import StringIO
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).parent / "prediction/realistic"))
+import benchmark
 from benchmark import DICTIONARIES, HERE, ROOT, digest, prepare
 from results import parse, summarize
-from run import verify_final, verify_install
+from run import main, verify_final, verify_install
 
 
 class RealisticMeasurementTest(unittest.TestCase):
@@ -19,6 +26,89 @@ class RealisticMeasurementTest(unittest.TestCase):
             self.assertIn('android:permission="android.permission.DUMP"', (app / "AndroidManifest.xml").read_text())
             self.assertIn("immediate_repeat", (app / "java/se/haya/skk/SkkInputMethodService.kt").read_text())
             self.assertEqual(digest(HERE.parent / "fixtures/personal.skk"), DICTIONARIES["personal"])
+
+    def test_build_compares_only_the_selected_input(self):
+        head = benchmark.git_commit("HEAD")
+        current_ranker = benchmark.git_file(head, benchmark.RANKER)
+        current_asset = benchmark.git_file(head, benchmark.RESOURCE)
+        old_ranker = "// 基準の実装です。\n".encode()
+        old_asset = gzip.compress(b"L\tfixture\n")
+        old_commit = "1" * 40
+        git_commit = benchmark.git_commit
+        git_file = benchmark.git_file
+        run = benchmark.subprocess.run
+
+        def resolve(revision):
+            return old_commit if revision == "old-ranker" else git_commit(revision)
+
+        def read_file(commit, path):
+            if (commit, path) == (old_commit, benchmark.RANKER):
+                return old_ranker
+            if (commit, path) == (benchmark.BASE, benchmark.RESOURCE):
+                return old_asset
+            return git_file(commit, path)
+
+        for ref, expected_base, expected_inputs in (
+            (None, benchmark.BASE, [(current_ranker, old_asset), (current_ranker, current_asset)]),
+            ("old-ranker", old_commit, [(old_ranker, current_asset), (current_ranker, current_asset)]),
+            ("HEAD", head, [(current_ranker, current_asset)] * 2),
+        ):
+            with self.subTest(ref=ref), TemporaryDirectory() as temp:
+                work = Path(temp)
+                dictionary = work / "standard"
+                dictionary.write_bytes(b"standard")
+                built = []
+
+                def gradle(command, *, cwd, **kwargs):
+                    if Path(command[0]).name != "gradlew":
+                        return run(command, cwd=cwd, **kwargs)
+                    built.append(((cwd / benchmark.RANKER).read_bytes(), (cwd / benchmark.RESOURCE).read_bytes()))
+                    app = cwd / "app/build/outputs/apk/benchmark/app-benchmark.apk"
+                    app.parent.mkdir(parents=True, exist_ok=True)
+                    with ZipFile(app, "w") as apk:
+                        apk.write(cwd / benchmark.RESOURCE, benchmark.ASSET)
+                        for key in DICTIONARIES:
+                            apk.write(cwd / "app/src/main/assets" / f"{key}.skk", f"assets/{key}.skk")
+                    editor = cwd / "test-editor/build/outputs/apk/debug/test-editor-debug.apk"
+                    editor.parent.mkdir(parents=True, exist_ok=True)
+                    editor.write_bytes(b"editor")
+
+                with patch.object(benchmark, "git_commit", side_effect=resolve), \
+                        patch.object(benchmark, "git_file", side_effect=read_file), \
+                        patch.object(benchmark.subprocess, "run", side_effect=gradle), \
+                        patch.dict(DICTIONARIES, standard=digest(dictionary)), patch("builtins.print"):
+                    baseline_ranker = benchmark.load_baseline_ranker(ref) if ref is not None else None
+                    config = benchmark.build(work, work / "sdk", dictionary, work, baseline_ranker=baseline_ranker)
+                self.assertEqual(built, expected_inputs)
+                self.assertEqual(config["base"], expected_base)
+                self.assertEqual(config["commit"], head)
+                self.assertEqual(config["comparison"], "vocabulary" if ref is None else "ranker")
+                self.assertEqual(list(config["artifacts"]), ["baseline", "current"])
+                for name, (ranker, asset) in zip(config["artifacts"], expected_inputs, strict=True):
+                    artifact = config["artifacts"][name]
+                    self.assertEqual(artifact["asset_sha256"], hashlib.sha256(asset).hexdigest())
+                    if ref is not None:
+                        self.assertEqual(artifact["ranker_sha256"], hashlib.sha256(ranker).hexdigest())
+                        self.assertEqual(artifact["ranker_commit"], expected_base if name == "baseline" else head)
+
+    def test_ranker_revision_must_identify_a_commit(self):
+        for revision in ("--help", f"HEAD:{benchmark.RANKER}"):
+            with self.subTest(revision=revision), self.assertRaises(ValueError):
+                benchmark.git_commit(revision)
+
+    def test_cli_rejects_invalid_baseline_before_creating_report(self):
+        for ref, message in (("HEAD:missing-ranker.kt", "コミットを特定できません"),
+                             ("HEAD", "ファイルを読み取れません")):
+            with self.subTest(ref=ref), TemporaryDirectory() as temp:
+                report = Path(temp) / "report"
+                argv = ["run.py", "--sdk", "sdk", "--build-sdk", "sdk", "--dictionary", "dict",
+                        "--report", str(report), "--baseline-ranker", ref]
+                with patch.object(sys, "argv", argv), patch.object(benchmark, "RANKER", Path("missing-ranker.kt")), \
+                        redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+                    main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(message, stderr.getvalue())
+                self.assertFalse(report.exists())
 
     def fixture(self):
         name = "ten-extended-warm-80"
