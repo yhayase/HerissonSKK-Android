@@ -37,7 +37,7 @@ class AndroidSentenceReplayTest {
             val properties = Properties()
             file.reader(Charsets.UTF_8).use { properties.load(it) }
             if (arguments.getString("asset") == "true") {
-                properties.setProperty("asset", asset("ranker.tsv.gz").canonicalPath)
+                properties.setProperty("asset", asset("ranker.bin").canonicalPath)
                 file.writer(Charsets.UTF_8).use { properties.store(it, null) }
             } else {
                 require(properties.getProperty("asset") == null) {

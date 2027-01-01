@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -42,7 +43,8 @@ def build(args, stage, report):
     if args.config:
         inputs["settings.properties"] = args.config
     if args.asset:
-        inputs["ranker.tsv.gz"] = args.asset
+        # gzip のデータを展開せず、そのまま APK に入れます。
+        inputs["ranker.bin"] = args.asset
     for name, path in inputs.items():
         shutil.copyfile(path, assets / name)
     checksums = {name: sha256(source) for name, source in inputs.items()}
@@ -55,6 +57,16 @@ def build(args, stage, report):
                        cwd=stage, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=480)
     app = stage / "app/build/outputs/apk/debug/app-debug.apk"
     instrument = stage / "app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+    if args.asset:
+        try:
+            with zipfile.ZipFile(instrument) as apk:
+                with apk.open("assets/prediction-optimize/ranker.bin") as bundled:
+                    if hashlib.file_digest(bundled, "sha256").hexdigest() != checksums["ranker.bin"]:
+                        raise ValueError("APK 内の予測資産が入力と一致しません")
+        except zipfile.BadZipFile as error:
+            raise ValueError(f"テスト APK が破損しているため予測資産を検証できません（{instrument}）") from error
+        except KeyError as error:
+            raise ValueError(f"テスト APK に予測資産 ranker.bin がありません（{instrument}）") from error
     (report / "provenance.json").write_text(json.dumps({
         "model": args.model, "scenario": args.scenario, "inputs_sha256": checksums,
         "app_sha256": sha256(app), "instrument_sha256": sha256(instrument),
