@@ -1,0 +1,139 @@
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+if __package__:
+    from . import search
+else:
+    import search
+
+Paired, ReplayRow = search.Paired, search.ReplayRow
+manual_diagnostics, read_rows = search.manual_diagnostics, search.read_rows
+
+
+class ScenarioSplitTest(unittest.TestCase):
+    HEADER = "split\tdomain\tdoc\tsentence\tsurface\treading\n"
+    TUNE_ROW = "tune\tweb\tw1\t1\t空\tそら\n"
+    TEST_ROW = "test\tweb\tw2\t2\t海\tうみ\n"
+
+    def test_matching_phase_keeps_both_layouts_for_each_sentence(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "test.tsv"
+            path.write_text(self.HEADER + self.TEST_ROW, encoding="utf-8")
+            self.assertEqual(
+                search.expected_pairs(path, "test"),
+                {("web", "w2", "2", "ten"), ("web", "w2", "2", "qwerty")},
+            )
+
+    def test_cli_rejects_wrong_mixed_and_empty_splits_before_creating_output(self):
+        cases = (
+            ("wrong", self.HEADER + self.TEST_ROW, "'test' が計測フェーズ 'tune' と一致しません"),
+            ("mixed", self.HEADER + self.TUNE_ROW + self.TEST_ROW, "scenarios.tsv:3"),
+            ("empty", "", "再生入力が空です"),
+            ("header_only", self.HEADER, "再生入力に文がありません"),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            dictionary = directory / "dictionary"
+            dictionary.touch()
+            path = directory / "scenarios.tsv"
+            output = directory / "output"
+            for name, contents, message in cases:
+                with self.subTest(name=name):
+                    path.write_text(contents, encoding="utf-8")
+                    result = subprocess.run(
+                        [
+                            sys.executable, search.__file__, path, dictionary, output,
+                            "--phase", "tune", "--prior-asset", dictionary,
+                        ],
+                        capture_output=True, encoding="utf-8", check=False,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertFalse(output.exists())
+
+
+class PairedReplayTest(unittest.TestCase):
+    def setUp(self):
+        self.keys = [
+            (domain, f"{domain}-doc", str(sentence), layout)
+            for domain in ("web", "chat")
+            for sentence in range(100)
+            for layout in ("ten", "qwerty")
+        ]
+        self.baseline = {key: ReplayRow(200, 20, "ok") for key in self.keys}
+        self.paired = Paired(self.baseline)
+
+    def test_uses_all_cells_with_equal_weight(self):
+        alternative = {
+            key: ReplayRow(100 if key[0] == "chat" else 200, 20, "ok")
+            for key in self.keys
+        }
+        result = self.paired.evaluate(alternative)
+        self.assertAlmostEqual(result["action_ratio"], 0.75)
+        self.assertTrue(result["eligible"])
+        self.assertEqual(result["cells"]["chat/ten"]["wins"], 100)
+        self.assertEqual(result["cells"]["web/ten"]["wins"], 0)
+
+    def test_blocks_losses_even_with_improvement(self):
+        alternative = self.baseline.copy()
+        for key in self.keys[:8]:
+            alternative[key] = ReplayRow(199 if int(key[2]) % 2 else 201, 20, "ok")
+        alternative[self.keys[-1]] = ReplayRow(100, 20, "ok")
+        result = self.paired.evaluate(alternative)
+        self.assertLess(result["action_ratio"], 1)
+        self.assertEqual(result["cells"]["web/ten"]["loss_rate"], 0.02)
+        self.assertFalse(result["eligible"])
+
+    def test_blocks_cell_regression_even_when_few_sentences_lose(self):
+        alternative = {key: ReplayRow(190, 20, "ok") if key[0] == "chat" else row
+                       for key, row in self.baseline.items()}
+        alternative[self.keys[0]] = ReplayRow(260, 20, "ok")
+        result = self.paired.evaluate(alternative)
+        self.assertLess(result["action_ratio"], 1)
+        self.assertEqual(result["cells"]["web/ten"]["loss_rate"], 0.01)
+        self.assertGreater(result["cells"]["web/ten"]["action_ratio"], 1.0025)
+        self.assertFalse(result["eligible"])
+
+    def test_failures_are_penalized_and_baseline_support_stays_fixed(self):
+        failed = self.keys[0]
+        baseline_failure = self.keys[-1]
+        self.baseline[baseline_failure] = ReplayRow(0, 0, "unsupported")
+        alternative = {key: ReplayRow(100, 20, "ok") for key in self.keys if key != failed}
+        result = Paired(self.baseline).evaluate(alternative)
+        self.assertEqual(result["new_failures"], 1)
+        self.assertEqual(result["recovered_baseline_failures"], 1)
+        self.assertEqual(result["cells"]["chat/qwerty"]["pairs"], 99)
+        self.assertGreater(result["objective"], 1)
+        self.assertFalse(result["eligible"])
+
+    def test_manual_replay_and_upper_bound_agree_with_baseline(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "C.upper.tsv"
+            path.write_text(
+                "model\tdomain\tdoc\tsentence\tlayout\tmanual\tsaved_upper\tstatus\n"
+                "C\tweb\tw\ts\tten\t13\t9\tok\n",
+                encoding="utf-8",
+            )
+            diagnostics = manual_diagnostics(path, {("web", "w", "s", "ten"): ReplayRow(11, 2, "ok")})
+            self.assertEqual(diagnostics["web/ten"]["paired_upper_saved"], 9)
+            self.assertEqual(diagnostics["web/ten"]["paired_manual_actions"], 13)
+            self.assertAlmostEqual(diagnostics["web/ten"]["paired_c_savings_fraction"], 2 / 13)
+
+    def test_rejects_duplicate_or_wrong_model_rows(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "C.tsv"
+            header = "model\tdomain\tdoc\tsentence\tlayout\ttotal\tsaved\tstatus\n"
+            row = "C\tweb\tdoc\t1\tten\t100\t1\tok\n"
+            path.write_text(header + row + row, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                read_rows(path, "C")
+            path.write_text(header + row, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                read_rows(path, "D")
+
+
+if __name__ == "__main__":
+    unittest.main()

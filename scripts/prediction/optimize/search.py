@@ -1,0 +1,542 @@
+#!/usr/bin/env python3
+"""EditorSession の再生で連語予測の設定を比較します。"""
+
+import argparse
+import csv
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+import optuna
+
+HERE = Path(__file__).resolve().parent
+C_ASSET = HERE.parents[2] / "core/src/main/resources/se/haya/skk/core/prediction/screen-v1.tsv.gz"
+FIELDS = ["model", "domain", "doc", "sentence", "layout", "total", "saved", "status"]
+MAX_REGRESSION = 0.0025
+MAX_LOSS_RATE = 0.01
+SCENARIO_FIELDS = ["split", "domain", "doc", "sentence", "surface", "reading"]
+BASELINE_NAMES = {
+    "A": "e62b934 の語彙と #77 の再生経路。直接追記と連語昇格を無効化",
+    "B": "C の語彙を使用。直接追記と連語昇格を無効化",
+    "C": "#77 の現在の語彙、直接追記、連語昇格、順位重み",
+    "D": "#67 の混合係数を現在のクエリに移植した近似。#77 の辞書候補保護と昇格を維持",
+}
+LEARNED_FIELDS = (
+    "log_frequency", "log_opening", "log_anchor", "anchor_fraction", "weighted_log_suffix",
+    "suffix_fraction", "suffix_length", "replacement", "append", "chunk", "estimated_keys",
+    "append_suffix", "estimated_keys_suffix",
+)
+
+
+@dataclass(frozen=True)
+class ReplayRow:
+    total: int
+    saved: int
+    status: str
+
+    @property
+    def ok(self):
+        return self.status == "ok"
+
+
+def expected_pairs(path, phase):
+    with path.open(encoding="utf-8", newline="") as source:
+        rows = csv.reader(source, delimiter="\t", quoting=csv.QUOTE_NONE)
+        header = next(rows, None)
+        if header is None:
+            raise ValueError(f"再生入力が空です {path}")
+        if header != SCENARIO_FIELDS:
+            raise ValueError(f"再生入力のヘッダーが不正です {path}")
+        pairs = set()
+        for row in rows:
+            if len(row) != len(SCENARIO_FIELDS) or not all(row):
+                raise ValueError(f"再生入力の行が不正です {path}:{rows.line_num}")
+            split, domain, doc, sentence, _, _ = row
+            if split != phase:
+                raise ValueError(f"再生入力の分割 {split!r} が計測フェーズ {phase!r} と一致しません {path}:{rows.line_num}")
+            pairs.update((domain, doc, sentence, layout) for layout in ("ten", "qwerty"))
+        if not pairs:
+            raise ValueError(f"再生入力に文がありません {path}")
+        return pairs
+
+
+def read_rows(path, model):
+    rows = {}
+    with path.open(encoding="utf-8", newline="") as source:
+        cells = csv.DictReader(source, delimiter="\t", quoting=csv.QUOTE_NONE)
+        if cells.fieldnames != FIELDS:
+            raise ValueError(f"再生結果のヘッダーが不正です {path}")
+        for row in cells:
+            if None in row or None in row.values():
+                raise ValueError(f"再生結果の列数が不正です {path}:{cells.line_num}")
+            key = tuple(row[name] for name in ("domain", "doc", "sentence", "layout"))
+            if not all(key) or key[-1] not in {"ten", "qwerty"} or key in rows or row["model"] != model:
+                raise ValueError(f"再生結果の組が不正です {path}:{cells.line_num}")
+            data = ReplayRow(int(row["total"]), int(row["saved"]), row["status"])
+            if not data.status or data.ok and data.total <= 0:
+                raise ValueError(f"再生結果の操作数または状態が不正です {path}:{cells.line_num}")
+            rows[key] = data
+    if not rows:
+        raise ValueError(f"再生結果が空です {path}")
+    return rows
+
+
+class Paired:
+    def __init__(self, baseline):
+        self.baseline = baseline
+        self.support = {}
+        self.baseline_failures = {}
+        self.manual_actions = {}
+        for key, row in baseline.items():
+            cell = key[0], key[3]
+            self.support.setdefault(cell, [])
+            if row.ok:
+                self.support[cell].append(key)
+                manual = row.total + row.saved
+                if manual <= 0:
+                    raise ValueError("基準 C の手入力の操作数が不正です")
+                self.manual_actions[cell] = self.manual_actions.get(cell, 0) + manual
+            else:
+                self.baseline_failures[cell] = self.baseline_failures.get(cell, 0) + 1
+        if any(not keys for keys in self.support.values()):
+            raise ValueError("基準 C で成功した文がない条件があります")
+        if any(
+            (domain, doc, sentence, other) not in baseline
+            for domain, doc, sentence, layout in baseline
+            for other in ["qwerty" if layout == "ten" else "ten"]
+        ):
+            raise ValueError("基準 C の文の両配列がそろっていません")
+
+    def evaluate(self, trial):
+        cells = {}
+        ratios = []
+        delta_per_sentence = []
+        new_failures = 0
+        for (domain, layout), keys in self.support.items():
+            baseline_actions = 0
+            actions = 0
+            wins = losses = failures = 0
+            for key in keys:
+                prior = self.baseline[key]
+                replayed = trial.get(key)
+                baseline_actions += prior.total
+                if replayed is None or not replayed.ok:
+                    # 未完了の文には、基準と同数の追加操作と失敗を計上します。
+                    actions += prior.total * 2
+                    failures += 1
+                    losses += 1
+                    delta_per_sentence.append((key, prior.total))
+                    continue
+                delta = replayed.total - prior.total
+                actions += replayed.total
+                wins += delta < 0
+                losses += delta > 0
+                if delta:
+                    delta_per_sentence.append((key, delta))
+            ratio = actions / baseline_actions
+            ratios.append(ratio)
+            new_failures += failures
+            cells[f"{domain}/{layout}"] = {
+                "pairs": len(keys),
+                "baseline_actions": baseline_actions,
+                "actions_with_failure_charge": actions,
+                "action_ratio": ratio,
+                "added_actions": actions - baseline_actions,
+                "losses": losses,
+                "wins": wins,
+                "loss_rate": losses / len(keys),
+                "failures": failures,
+                "baseline_failures": self.baseline_failures.get((domain, layout), 0),
+                "manual_actions": self.manual_actions[domain, layout],
+                "manual_relative_savings": 1 - actions / self.manual_actions[domain, layout],
+            }
+        average = math.fsum(ratios) / len(ratios)
+        eligible = new_failures == 0 and average < 1 and all(
+            cell["action_ratio"] <= 1 + MAX_REGRESSION and cell["loss_rate"] <= MAX_LOSS_RATE
+            for cell in cells.values()
+        )
+        return {
+            "action_ratio": average,
+            "objective": average + new_failures,
+            "eligible": eligible,
+            "new_failures": new_failures,
+            "baseline_failure_rows": [
+                {"domain": key[0], "doc": key[1], "sentence": key[2], "layout": key[3], "status": row.status}
+                for key, row in sorted(self.baseline.items()) if not row.ok
+            ] if trial is self.baseline else [],
+            "trial_failure_rows": [
+                {"domain": key[0], "doc": key[1], "sentence": key[2], "layout": key[3],
+                 "status": trial[key].status if key in trial else "missing"}
+                for key, row in sorted(self.baseline.items()) if row.ok and (key not in trial or not trial[key].ok)
+            ],
+            "missing_rows": len(self.baseline.keys() - trial.keys()),
+            "unexpected_rows": len(trial.keys() - self.baseline.keys()),
+            "recovered_baseline_failures": sum(
+                not old.ok and key in trial and trial[key].ok for key, old in self.baseline.items()
+            ),
+            "cells": cells,
+            "paired_deltas": [
+                {"domain": key[0], "doc": key[1], "sentence": key[2], "layout": key[3], "actions": delta}
+                for key, delta in sorted(delta_per_sentence)
+            ],
+        }
+
+
+def manual_diagnostics(path, baseline):
+    cells = {}
+    seen = set()
+    with path.open(encoding="utf-8", newline="") as source:
+        reader = csv.DictReader(source, delimiter="\t", quoting=csv.QUOTE_NONE)
+        fields = ["model", "domain", "doc", "sentence", "layout", "manual", "saved_upper", "status"]
+        if reader.fieldnames != fields:
+            raise ValueError(f"手入力の再生結果のヘッダーが不正です {path}")
+        for row in reader:
+            key = tuple(row[name] for name in ("domain", "doc", "sentence", "layout"))
+            if key in seen or key not in baseline or row["model"] != "C":
+                raise ValueError(f"手入力の再生結果の組が不正です {path}:{reader.line_num}")
+            seen.add(key)
+            cell = cells.setdefault(f"{key[0]}/{key[3]}", {
+                "manual_successes": 0, "manual_failures": 0, "paired_successes": 0,
+                "paired_manual_actions": 0, "paired_c_actions": 0, "paired_upper_saved": 0,
+            })
+            manual = int(row["manual"])
+            upper = int(row["saved_upper"])
+            actual = baseline[key]
+            if row["status"] == "ok":
+                if manual <= 0 or not 0 <= upper < manual:
+                    raise ValueError(f"手入力の操作数または上限値が不正です {path}:{reader.line_num}")
+                cell["manual_successes"] += 1
+                if actual.ok:
+                    if actual.total + actual.saved != manual:
+                        raise ValueError(f"基準 C と手入力の操作数が一致しません {path}:{reader.line_num}")
+                    cell["paired_successes"] += 1
+                    cell["paired_manual_actions"] += manual
+                    cell["paired_c_actions"] += actual.total
+                    cell["paired_upper_saved"] += upper
+            else:
+                if actual.ok:
+                    raise ValueError(f"基準 C の成功結果に手入力の失敗が含まれます {path}:{reader.line_num}")
+                cell["manual_failures"] += 1
+    if seen != baseline.keys():
+        raise ValueError(f"基準 C と手入力の文・配列の組が一致しません {path}")
+    for cell in cells.values():
+        manual = cell["paired_manual_actions"]
+        cell["paired_c_savings_fraction"] = 1 - cell["paired_c_actions"] / manual
+        cell["paired_upper_savings_fraction"] = cell["paired_upper_saved"] / manual
+    return cells
+
+
+def atomic_write(path, body):
+    pending = path.with_name(path.name + ".tmp")
+    pending.write_text(body, encoding="utf-8")
+    pending.replace(path)
+
+
+def write_properties(path, config):
+    def encode(value):
+        if isinstance(value, bool):
+            return str(value).lower()
+        return str(value).replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+    atomic_write(path, "".join(f"{key}={encode(value)}\n" for key, value in sorted(config.items())))
+
+
+class ReplayServer:
+    def __init__(self, scenarios, dictionary, output, mode, timeout):
+        self.requests = output / "requests"
+        self.requests.mkdir()
+        self.output = output
+        self.timeout = timeout
+        self.log = (output / "replay.log").open("w", encoding="utf-8")
+        try:
+            self.process = subprocess.Popen(
+                [HERE / "replay.sh", scenarios, dictionary, output, mode, "--serve"],
+                stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        except BaseException:
+            self.log.close()
+            raise
+
+    def run(self, label, config):
+        output = self.output / f"{label}.tsv"
+        request = self.requests / f"{label}.request.tsv"
+        ack = self.requests / f"{label}.done.tsv"
+        config_path = self.output / f"{label}.properties"
+        if isinstance(config, Path):
+            atomic_write(config_path, config.read_text(encoding="utf-8"))
+        else:
+            write_properties(config_path, config)
+        if any(character in str(self.output) for character in "\r\n\t"):
+            raise ValueError("出力パスには改行やタブを使えません")
+        atomic_write(request, f"{config_path}\t{output}\n")
+        start = time.monotonic()
+        while True:
+            if ack.is_file():
+                status = ack.read_text(encoding="utf-8").rstrip("\r\n")
+                if status != "OK":
+                    raise RuntimeError(f"{label} の再生に失敗しました [{status}] {self.log.name}")
+                return read_rows(output, label), time.monotonic() - start
+            if self.process.poll() is not None:
+                raise RuntimeError(f"再生サーバーが終了しました ({self.process.returncode}) {self.log.name}")
+            if time.monotonic() - start > self.timeout:
+                raise TimeoutError(f"{label} の再生が制限時間を超えました {self.log.name}")
+            time.sleep(0.15)
+
+    def close(self, early=False):
+        (self.requests / "stop").touch()
+        try:
+            status = self.process.wait(timeout=10 if early else 60)
+            if status and not early:
+                raise RuntimeError(f"再生サーバーの終了に失敗しました ({status}) {self.log.name}")
+        except subprocess.TimeoutExpired:
+            os.killpg(self.process.pid, signal.SIGTERM)
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait()
+            if not early:
+                raise RuntimeError(f"再生サーバーを強制終了しました {self.log.name}")
+        finally:
+            self.log.close()
+
+
+def digest(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def fixed_configs(args):
+    disabled = {"append": False, "promotion": False}
+    configs = {"C": {}, "A": dict(disabled, asset=args.prior_asset), "B": disabled}
+    weights = json.loads(args.learned.read_text(encoding="utf-8"))
+    if set(weights) != set(LEARNED_FIELDS) or not all(
+        isinstance(weight, (int, float)) and math.isfinite(weight) for weight in weights.values()
+    ):
+        raise ValueError("学習済み係数の形式が不正です")
+    configs["D"] = {"learned": True, **{f"learned.{name}": weight for name, weight in weights.items()}}
+    return configs
+
+
+def one_factor_configs():
+    return {
+        "inventory_mask": {"chunkMinFrequency": 800},
+        "inventory_trim": {"chunkMinFrequency": 800, "keepLowFrequencyWords": False},
+        "append_off": {"append": False},
+        "promotion_off": {"promotion": False},
+        "ranking_bonus": {"chunkBonus": 0.75},
+    }
+
+
+def inventory_config(trial):
+    return {
+        "chunkMinFrequency": trial.suggest_categorical("chunkMinFrequency", [0, 200, 500, 800]),
+        "chunkMaxLength": trial.suggest_categorical("chunkMaxLength", [4, 5, 6]),
+        "keepLowFrequencyWords": trial.suggest_categorical("keepLowFrequencyWords", [True, False]),
+    }
+
+
+def promotion_config(trial):
+    return {
+        "weakSlots": trial.suggest_int("weakSlots", 0, 2),
+        "strongSlots": trial.suggest_int("strongSlots", 0, 3),
+    }
+
+
+def ranking_config(trial):
+    return {
+        "frequencyWeight": trial.suggest_float("frequencyWeight", 0.10, 0.60, step=0.05),
+        "chunkBonus": trial.suggest_float("chunkBonus", -0.5, 1.5, step=0.25),
+        "lengthBonus": trial.suggest_float("lengthBonus", 0.0, 0.20, step=0.05),
+    }
+
+
+def tune_config(trial):
+    return {
+        **inventory_config(trial),
+        **promotion_config(trial),
+        **ranking_config(trial),
+        "weakCount": trial.suggest_categorical("weakCount", [4, 8, 16]),
+        "strongCount": trial.suggest_categorical("strongCount", [1, 2, 4]),
+        "append": trial.suggest_categorical("append", [True, False]),
+    }
+
+
+def measure(args, report, server, expected):
+    entries = report["entries"]
+    report_path = args.output / "report.json"
+
+    def save():
+        atomic_write(report_path, json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
+
+    baseline, baseline_time = server.run("C", {})
+    if baseline.keys() != expected:
+        raise ValueError("再生入力と基準 C の文・配列の組が一致しません")
+    paired = Paired(baseline)
+    entries["C"] = {"seconds": baseline_time, "config": {}, **paired.evaluate(baseline)}
+    report["manual_diagnostics"] = {
+        "method": "手入力を実際に再生し、各文節を 1 操作で確定できる想定で上限を計算",
+        "cells": manual_diagnostics(args.output / "C.upper.tsv", baseline),
+    }
+    save()
+
+    def evaluate(label, config):
+        rows, seconds = server.run(label, config)
+        result = paired.evaluate(rows)
+        if result["unexpected_rows"]:
+            raise ValueError(f"基準にない再生結果が含まれます {label}")
+        recorded_config = ({key: str(value) if isinstance(value, Path) else value for key, value in config.items()}
+                           if isinstance(config, dict) else str(config))
+        entries[label] = {"seconds": seconds, "config": recorded_config, **result}
+        save()
+        print(f"{label}: {result['action_ratio']:.7f} losses={sum(cell['losses'] for cell in result['cells'].values())}"
+              f" failures={result['new_failures']} elapsed={seconds:.1f}s", flush=True)
+        return result
+
+    if args.baseline_only:
+        report["complete"] = True
+        save()
+        return
+    for label, config in fixed_configs(args).items():
+        if label != "C":
+            evaluate(label, config)
+    if args.phase == "test":
+        if args.candidate:
+            evaluate("selected_candidate", args.candidate)
+        report["complete"] = True
+        save()
+        return
+    for label, config in one_factor_configs().items():
+        evaluate(label, config)
+    if args.fixed_only:
+        report["complete"] = True
+        save()
+        return
+
+    storage = "sqlite:///" + str(args.output / "study.sqlite3")
+
+    def tpe(budget):
+        return optuna.samplers.TPESampler(seed=args.seed, n_startup_trials=min(5, budget - 1))
+
+    def search(name, sampler, budget, config_for):
+        if budget == 0:
+            return
+        completed = candidates.setdefault(name, [])
+        study = optuna.create_study(direction="minimize", sampler=sampler, storage=storage, study_name=name)
+
+        def objective(trial):
+            label = f"{name}_{trial.number:03d}"
+            config = config_for(trial)
+            result = evaluate(label, config)
+            completed.append(label)
+            trial.set_user_attr("entry", label)
+            trial.set_user_attr("eligible", result["eligible"])
+            trial.set_user_attr("new_failures", result["new_failures"])
+            return result["objective"]
+
+        study.optimize(objective, n_trials=budget, n_jobs=1)
+        eligible = [trial for trial in study.trials if trial.user_attrs["eligible"]]
+        report["studies"][name] = {
+            "trials": len(study.trials),
+            "best_unconstrained": study.best_trial.user_attrs["entry"],
+            "best_eligible": min(eligible, key=lambda trial: trial.value).user_attrs["entry"] if eligible else None,
+        }
+        save()
+
+    candidates = {}
+    search("tpe", tpe(args.trials), args.trials, tune_config)
+    search("random", optuna.samplers.RandomSampler(seed=args.seed), args.trials, tune_config)
+    if args.independent_trials:
+        for name, config_for in (("inventory", inventory_config), ("promotion", promotion_config),
+                                 ("ranking", ranking_config)):
+            search(name, tpe(args.independent_trials), args.independent_trials, config_for)
+    searched = [label for labels in candidates.values() for label in labels]
+    report["best_unconstrained"] = min(searched, key=lambda label: entries[label]["objective"])
+    eligible = [label for label in searched if entries[label]["eligible"]]
+    if eligible:
+        selected = min(eligible, key=lambda label: entries[label]["objective"])
+        report["selected"] = selected
+        write_properties(args.output / "selection.properties", entries[selected]["config"])
+    report["complete"] = True
+    save()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("scenarios", type=Path)
+    parser.add_argument("dictionary", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--phase", choices=("tune", "test"), default="tune")
+    parser.add_argument("--mode", choices=("fresh", "seeded", "learning"), default="fresh")
+    parser.add_argument("--trials", type=int, default=12, help="各サンプラーに共通する試行数")
+    parser.add_argument("--independent-trials", type=int, default=4, help="単一要因ごとの試行数。0 で省略します")
+    parser.add_argument("--seed", type=int, default=77)
+    parser.add_argument("--timeout", type=float, default=1800, help="リプレイの要求ごとの制限時間（秒）")
+    parser.add_argument("--prior-asset", type=Path, help="e62b934 の同梱資産")
+    parser.add_argument("--learned", type=Path, default=HERE / "search-learned.json")
+    parser.add_argument("--candidate", type=Path, help="選定済みの設定ファイル（test 専用）")
+    quick = parser.add_mutually_exclusive_group()
+    quick.add_argument("--baseline-only", action="store_true", help="基準 C だけを測ります")
+    quick.add_argument("--fixed-only", action="store_true", help="A/B/C/D と単一要因の違いを測ります")
+    args = parser.parse_args()
+    if args.trials < 2 or not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--trials は 2 以上、--timeout は正の有限数にします")
+    if args.independent_trials < 0:
+        parser.error("--independent-trials は 0 以上にします")
+    if not args.baseline_only and args.prior_asset is None:
+        parser.error("A の計測には --prior-asset が必要です")
+    if args.candidate and (args.phase != "test" or args.baseline_only):
+        parser.error("--candidate は test でのみ指定できます")
+    for name in ("scenarios", "dictionary", "prior_asset", "learned", "candidate"):
+        path = getattr(args, name)
+        if path is not None:
+            if not path.is_file():
+                parser.error(f"入力ファイルが見つかりません {path}")
+            setattr(args, name, path.resolve())
+    try:
+        expected = expected_pairs(args.scenarios, args.phase)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    args.output = args.output.resolve()
+    args.output.mkdir(parents=True, exist_ok=True)
+    if next(args.output.iterdir(), None) is not None:
+        parser.error(f"空の出力ディレクトリを指定します {args.output}")
+    inputs = {"scenarios": args.scenarios, "dictionary": args.dictionary, "asset_c": C_ASSET,
+              "ranker_patch": HERE / "ranker.patch", "search": Path(__file__),
+              "replay_script": HERE / "replay.sh", "replay": HERE / "SentenceReplay.kt",
+              "replay_driver": HERE / "SentenceReplayTest.kt"}
+    if not args.baseline_only:
+        inputs.update(asset_a=args.prior_asset, learned=args.learned)
+    if args.candidate:
+        inputs["candidate"] = args.candidate
+    report = {
+        "phase": args.phase, "mode": args.mode, "seed": args.seed, "budget_per_sampler": args.trials,
+        "independent_budget": args.independent_trials,
+        "optuna_version": optuna.__version__,
+        "baselines": BASELINE_NAMES,
+        "learned_approximation": {
+            "weight_source": "#67 domain-results.json, validation.best_chat_share=0.25",
+            "features": "現在のビューの接尾辞行と語彙統計。未確定ローマ字の長さを 1 と近似",
+            "guards": "長い読みの優先、辞書候補の保護、直接入力の連語昇格を維持",
+        },
+        "inputs": {name: {"path": str(path), "sha256": digest(path)} for name, path in inputs.items()},
+        "max_regression_fraction": MAX_REGRESSION, "max_loss_rate": MAX_LOSS_RATE,
+        "entries": {}, "studies": {}, "selected": None, "complete": False,
+    }
+    server = ReplayServer(args.scenarios, args.dictionary, args.output, args.mode, args.timeout)
+    try:
+        measure(args, report, server, expected)
+    except BaseException:
+        server.close(early=True)
+        raise
+    else:
+        server.close()
+
+
+if __name__ == "__main__":
+    main()
