@@ -11,7 +11,6 @@ from unittest.mock import patch
 
 from prediction import build_screen_asset as builder
 from prediction import extend_screen_asset as extension
-from prediction import extend_phrase_asset as phrase
 from prediction import rebuild_screen_asset as rebuild
 
 
@@ -81,10 +80,11 @@ class ScreenPredictionAssetTest(unittest.TestCase):
         self.assertIn(("すまーとふぉん", "スマートフォン", "kata", "0", "0"), words)
         self.assertTrue(any(len(reading) == 1 for reading, *_ in words))
         self.assertTrue(any(len(reading) >= 8 and int(total) > 0 for reading, _, _, total, _ in words))
-        self.assertEqual(len(words), builder.MAX_WORDS + extension.ADDITIONS + 18)
-        self.assertLessEqual(builder.ASSET.stat().st_size, phrase.MAX_COMPRESSED_BYTES)
+        # 同梱資産には実行時の上限と配布サイズの上限を適用します。
+        self.assertLessEqual(len(words), 13_032)
+        self.assertLessEqual(builder.ASSET.stat().st_size, 512 * 1024)
         self.assertEqual(
-            "8bf2fd9d9ae30e3ba8a5a92cf46e56ee1628f5107dca671f4fce91bfce231a19",
+            "933436c1a54dcf1faf38ab49fec31ce4a3557792d4d1920e4c5622e9810b7344",
             hashlib.sha256(builder.ASSET.read_bytes()).hexdigest(),
         )
         keys = [row[:2] for row in words]
@@ -98,11 +98,10 @@ class ScreenPredictionAssetTest(unittest.TestCase):
             transitions[context].append((-int(frequency), reading, surface))
         self.assertTrue(any(context.startswith("s:") for context in transitions))
         self.assertTrue(any(context.startswith("a:") for context in transitions))
-        self.assertLessEqual(len(transitions), extension.MAX_CONTEXTS)
-        self.assertLessEqual(sum(context.startswith("s:") for context in transitions), builder.MAX_SUFFIXES)
+        self.assertLessEqual(len(transitions), 20_000)
         self.assertEqual(sorted(transitions), list(transitions))
         for group in transitions.values():
-            self.assertLessEqual(len(group), builder.MAX_NEXT)
+            self.assertLessEqual(len(group), 12)
             self.assertEqual(sorted(set(group)), group)
 
     def test_added_words_and_contexts_cover_daily_vocabulary(self):

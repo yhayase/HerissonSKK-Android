@@ -35,6 +35,32 @@ class ScreenPredictionRankerTest {
             model.rankIndexed(query, emptyMap(), HistoryIndex(history).view).items.map { it.surface })
     }
 
+    @Test fun `使用回数が同じ候補では収録頻度よりも最近の使用を優先できる`() {
+        val model = model(
+            "L\tあ\t亜\tkanji\t0\t0",
+            "L\tあ\t阿\tkanji\t8\t0",
+        )
+        val history = listOf(
+            PredictionHistoryEntry("あ", "亜", lastUsedSequence = 2),
+            PredictionHistoryEntry("あ", "阿", lastUsedSequence = 1),
+        )
+        val query = ScreenPredictionQuery(ScreenPredictionContext(), "あ")
+        assertEquals(listOf("阿", "亜"), model.rank(query).items.map { it.surface })
+        val expected = listOf("亜", "阿")
+        assertEquals(expected, model.rank(query, history = history).items.map { it.surface })
+        assertEquals(expected,
+            model.rankIndexed(query, emptyMap(), HistoryIndex(history).view).items.map { it.surface })
+    }
+
+    @Test fun `文脈なしの読み補完では頻度が近い接続句より通常の語を上に出す`() {
+        val model = model(
+            "L\tました\tました\tchunk\t9\t0",
+            "L\tます\tます\taux\t4\t0",
+        )
+        val query = ScreenPredictionQuery(ScreenPredictionContext(), "ま")
+        assertEquals(listOf("ます", "ました"), model.rank(query).items.map { it.surface })
+    }
+
     @Test fun `直接入力の接続候補は完全一致の辞書候補を保ち接尾辞から最初のページに出す`() {
         val model = model(
             "L\tき\t奇\tkanji\t200\t0",
@@ -205,7 +231,7 @@ class ScreenPredictionRankerTest {
         assertNull(first.previousWord)
         val opening = asset.rank(ScreenPredictionQuery(first))
         assertEquals(opening.items, asset.rank(ScreenPredictionQuery(second)).items)
-        assertEquals(listOf("「", "と", "が", "その"), opening.page(0, 4).map { it.surface })
+        assertEquals(listOf("「", "と", "その", "それ"), opening.page(0, 4).map { it.surface })
         assertEquals(ScreenPredictionZeroKind.SENTENCE_OPENING, opening.zeroKind)
         assertEquals("、", asset.rank(ScreenPredictionQuery(flower.afterCommit("時"))).items.first().surface)
         assertTrue(asset.rank(ScreenPredictionQuery(first, "ところ")).items.any { it.surface == "ところで" })

@@ -224,9 +224,12 @@ class ScreenPredictionRanker private constructor(
             val protected = if (firstSkk && priorSkk) pool.size else null
             val readingSkk = source != null && !query.direct && readingSkkCount < FIRST_PAGE_SIZE
             if (readingSkk) readingSkkCount++
+            val chunkBonus = if (word?.chunk == true) -0.25 else 0.0
+            // 僅差の候補で順位が変わらないように、評価時と同じ順で補正を足します。
             candidates[term.surface] = Score(
                 ScreenPredictionCandidate(term.reading, term.surface, view.replaceLength, source),
-                anchor + suffix + (frequencyScore + opening + recent) / 4,
+                anchor + suffix + (frequencyScore + opening + recent) / 4 +
+                    (0.2 - 0.25) * frequencyScore + (0.30000000000000004 - 0.25) * recent + chunkBonus,
                 protected,
                 readingSkk,
                 chunk,

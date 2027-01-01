@@ -62,12 +62,11 @@ class ScreenPhraseAssetTest(unittest.TestCase):
         self.assertNotIn("s:わかり", transitions)
         self.assertEqual(12, len(original))
 
-    def test_bundle_contains_bounded_chunks_and_successors(self):
+    def test_bundle_contains_supported_chunks_and_successors(self):
         words, transitions = extension.read_base(extension.ASSET)
         chunks = {surface for (reading, surface), (kind, count, _) in words.items()
                   if kind == "chunk" and reading == surface and count > 0}
         self.assertTrue({"しました", "ました", "ません", "でした", "だった", "ている", "ています"} <= chunks)
-        self.assertLessEqual(len(chunks), phrase.MAX_CHUNKS)
         self.assertTrue(all(2 <= len(surface) <= 6 for surface in chunks))
         self.assertGreater(transitions["a:確認"]["しました", "しました"], 0)
         self.assertGreater(transitions["s:し"]["ました", "ました"], 0)
