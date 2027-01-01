@@ -248,6 +248,8 @@ data class BasicSkkState(
     val registrationSaving: Boolean = false,
     val completionCycling: Boolean = false,
     val touchShiftPending: Boolean = false,
+    /** 画面の読み文字種変換で確定する文字種です。確定する内容がなければ null です。 */
+    val touchReadingConversionTarget: InputMode? = null,
 )
 
 data class BasicSkkResult(
@@ -372,6 +374,7 @@ class BasicSkkEngine(
                 registrationSaving = registrations.lastOrNull()?.savingToken != null,
                 completionCycling = completionCycle != null,
                 touchShiftPending = pendingTouchBoundary,
+                touchReadingConversionTarget = touchReadingConversionTarget(),
             )
         }
 
@@ -1927,6 +1930,18 @@ class BasicSkkEngine(
         }
         insertBuffer(text, okuriBoundary?.let { buffer.cursor >= it } == true)
         return if (okuriBoundary != null && okuriText().isNotEmpty()) outcome.then(lookup()) else outcome
+    }
+
+    private fun touchReadingConversionTarget(): InputMode? {
+        val hasReading = when (phase) {
+            InputPhase.IDLE -> false
+            InputPhase.READING, InputPhase.ABBREV -> buffer.text.isNotEmpty() || romanizer.hasPendingOutput()
+            InputPhase.SELECTING -> selectionReturnState?.let { saved ->
+                saved.text.isNotEmpty() || romanizer.hasPendingOutput(saved.pendingRomaji)
+            } == true
+        }
+        if (!hasReading) return null
+        return if (readingStartMode == InputMode.KATAKANA) InputMode.HIRAGANA else InputMode.KATAKANA
     }
 
     private fun convertTouchReading(halfwidth: Boolean): Outcome {

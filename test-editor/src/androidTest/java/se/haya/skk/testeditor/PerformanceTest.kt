@@ -232,7 +232,7 @@ class PerformanceTest {
             if (!observed.isDone && automation.windows.any { window ->
                     val root = window.root
                     window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD && root?.packageName?.toString() == target &&
-                        listOf("あ", "ア").any { label ->
+                        listOf("入力モード切替").any { label ->
                             root.findAccessibilityNodeInfosByText(label).any { node ->
                                 node.isVisibleToUser && node.isEnabled &&
                                     (node.text?.toString() == label || node.contentDescription?.toString() == label)

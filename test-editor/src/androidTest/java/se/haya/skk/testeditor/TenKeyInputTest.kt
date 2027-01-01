@@ -115,7 +115,7 @@ class TenKeyInputTest {
             editor.setSelection(editor.length(), 0)
         }
         awaitEditorReady(editor, UI_TIMEOUT_MS)
-        key("123")
+        key("入力面切替", ready = { it.stateDescription == "英字面" })
         key("abc")
         key("⇧", ready = { !it.isEnabled })
         tap("⌫")
@@ -160,7 +160,7 @@ class TenKeyInputTest {
         tap("⇧")
         tap("か")
         switchFace("ABC")
-        tap("全Ａ")
+        tap("文字種切替")
         tap("QWERTYへ切替")
         key("10キーへ切替")
         awaitText(editor, "か")
@@ -169,9 +169,9 @@ class TenKeyInputTest {
         tap("i")
         awaitText(editor, "かき")
         tap("10キーへ切替")
-        key("A")
+        key("文字種切替", ready = { it.stateDescription == "全角" })
         key("abc")
-        tap("A")
+        tap("文字種切替")
         switchFace("123")
         switchFace("かな")
         tap("確定")
@@ -181,7 +181,7 @@ class TenKeyInputTest {
         tap("か")
         tap("⇧")
         gesture("か", listOf(0 to -1))
-        fun tenKeyAnchor() = Rect().also(key("ABC", windowType = AccessibilityWindowInfo.TYPE_INPUT_METHOD)::getBoundsInScreen)
+        fun tenKeyAnchor() = Rect().also(key("入力面切替", windowType = AccessibilityWindowInfo.TYPE_INPUT_METHOD)::getBoundsInScreen)
         val candidate = Rect().also(key("書く")::getBoundsInScreen)
         val before = tenKeyAnchor()
         tap("QWERTYへ切替")
@@ -273,7 +273,7 @@ class TenKeyInputTest {
         }
         // 通常欄の全角英字面を、特殊な欄の初期面で上書きしないことを調べます。
         switchFace("ABC")
-        tap("全Ａ")
+        tap("文字種切替")
         try {
             for (type in listOf(
                 InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED,
@@ -281,8 +281,8 @@ class TenKeyInputTest {
                 InputType.TYPE_CLASS_DATETIME,
             )) {
                 inputType(type)
-                key("かな")
-                key("全１")
+                key("入力面切替", ready = { it.stateDescription == "数字面" })
+                key("文字種切替", ready = { it.stateDescription == "半角" })
                 tap("1")
                 awaitText(editor, "1")
                 composition(editor, false)
@@ -293,31 +293,31 @@ class TenKeyInputTest {
                 InputType.TYPE_TEXT_VARIATION_URI,
             )) {
                 inputType(InputType.TYPE_CLASS_TEXT or variation)
-                key("123")
+                key("入力面切替", ready = { it.stateDescription == "英字面" })
                 key("abc")
-                key("全Ａ")
+                key("文字種切替", ready = { it.stateDescription == "半角" })
             }
             for (variation in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,
                 InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD, InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) {
                 inputType(InputType.TYPE_CLASS_TEXT or variation)
-                key("123")
+                key("入力面切替", ready = { it.stateDescription == "英字面" })
                 key("abc")
-                key("全Ａ")
+                key("文字種切替", ready = { it.stateDescription == "半角" })
                 key("⇧", ready = { !it.isEnabled }, timeoutMessage = { "保護入力に切り替わった後もシフトが有効です" })
             }
             inputType(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD)
-            key("かな")
-            key("全１")
+            key("入力面切替", ready = { it.stateDescription == "数字面" })
+            key("文字種切替", ready = { it.stateDescription == "半角" })
             key("⇧", ready = { !it.isEnabled }, timeoutMessage = { "数値パスワード欄でシフトが有効です" })
             capture("numeric-password-initial-face")
             inputType(InputType.TYPE_CLASS_TEXT)
-            key("123")
-            key("A")
+            key("入力面切替", ready = { it.stateDescription == "英字面" })
+            key("文字種切替", ready = { it.stateDescription == "全角" })
             capture("restored-ordinary-face")
         } finally {
             inputType(InputType.TYPE_CLASS_TEXT)
-            key("A")
-            tap("A")
+            key("文字種切替", ready = { it.stateDescription == "全角" })
+            tap("文字種切替")
             switchFace("123")
             switchFace("かな")
         }
@@ -338,7 +338,7 @@ class TenKeyInputTest {
         try {
             start(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED or InputType.TYPE_NUMBER_FLAG_DECIMAL)
             key("QWERTYへ切替")
-            key("全１")
+            key("文字種切替", ready = { it.stateDescription == "半角" })
             tap("1")
             awaitText(editor, "1")
             composition(editor, false)
@@ -367,13 +367,12 @@ class TenKeyInputTest {
     @Test fun longShiftPressRemembersEachFaceWithoutStartingAnEmptyReading() = withEditor { editor, _ ->
         fun face(next: String) {
             repeat(3) {
-                val current = automation.windows.asSequence().mapNotNull { it.root }
-                    .filter { it.packageName?.toString() == "se.haya.skk" }
-                    .flatMap { root -> listOf("ABC", "123", "かな").asSequence().flatMap {
-                        root.findAccessibilityNodeInfosByText(it).asSequence()
-                    } }
-                    .first { it.isVisibleToUser && it.text?.toString() in setOf("ABC", "123", "かな") }
-                    .text.toString()
+                val current = when (key("入力面切替").stateDescription?.toString()) {
+                    "かな面" -> "ABC"
+                    "英字面" -> "123"
+                    "数字面" -> "かな"
+                    else -> error("文字面の状態が不明です")
+                }
                 if (current == next) return
                 switchFace(current)
             }
@@ -510,7 +509,7 @@ class TenKeyInputTest {
         tap("変換")
         awaitConversionCandidate("候補1", prediction)
         capture("candidate-outlines-conversion")
-        val keyboardBefore = Rect().also(key("ABC")::getBoundsInScreen)
+        val keyboardBefore = Rect().also(key("入力面切替")::getBoundsInScreen)
         // フォーカスを持つ注釈窓の背後は読み上げツリーから隠れるため、実ウィンドウを測ります。
         fun imeBounds(): String {
             val windows = device.executeShellCommand("dumpsys window windows")
@@ -545,7 +544,7 @@ class TenKeyInputTest {
         key("候補1")
         awaitText(editor, "てすと")
         composition(editor, true)
-        assertEquals(keyboardBefore, Rect().also(key("ABC")::getBoundsInScreen))
+        assertEquals(keyboardBefore, Rect().also(key("入力面切替")::getBoundsInScreen))
     }
 
     @Test fun backspaceWorksImmediatelyAfterPostInputKanaModifiers() = withEditor { editor, _ ->
@@ -827,7 +826,7 @@ class TenKeyInputTest {
         awaitText(editor, "か😀🤔")
         composition(editor, true)
         tap("記号・絵文字を閉じる")
-        gesture("ア", listOf(0 to -1))
+        tap("読みの変換確定")
         awaitText(editor, "カ😀🤔")
         composition(editor, false)
         assertNoAction(scenario)
@@ -840,7 +839,7 @@ class TenKeyInputTest {
             withEditor { editor, _ ->
                 val night = editor.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
                 val fill = if (night) 0xff475d78.toInt() else 0xffc7d8ed.toInt()
-                for (label in listOf("か", "ア", "わ")) assertFlickGuideCentered(label, fill)
+                for (label in listOf("か", "文字種切替", "わ")) assertFlickGuideCentered(label, fill)
                 awaitText(editor, "")
                 composition(editor, false)
             }
@@ -915,9 +914,15 @@ class TenKeyInputTest {
             for (dark in listOf(false, true)) {
                 night(dark)
                 withEditor { _, _ ->
-                    val keyboard = lightness(dark, "か", "ABC")
+                    val keyboard = lightness(dark, "か", "入力面切替")
                     assertTrue("文字キーが機能キーより明るくありません", keyboard[0] > keyboard[1])
                     capture(if (dark) "keyboard-night" else "keyboard-day")
+                    tap("⇧")
+                    tap("は")
+                    key("読みの変換確定")
+                    capture(if (dark) "reading-conversion-night" else "reading-conversion-day")
+                    tap("読みの変換確定")
+                    key("文字種切替")
                     tap("記号")
                     colors += keyboard + lightness(dark, "記号・絵文字を閉じる")
                     capture(if (dark) "palette-night" else "palette-day")
@@ -999,11 +1004,11 @@ class TenKeyInputTest {
 
     @Test fun fullWidthAlphaSpaceUsesIdeographicSpaceAndKeepsConversion() = withEditor { editor, scenario ->
         switchFace("ABC")
-        tap("全Ａ")
+        tap("文字種切替")
         tap("abc")
         tap("空白")
         awaitText(editor, "ａ　")
-        tap("A")
+        tap("文字種切替")
         tap("空白")
         awaitText(editor, "ａ　 ")
         switchFace("123")
@@ -1014,7 +1019,7 @@ class TenKeyInputTest {
         gesture("わ", listOf(0 to -1))
         awaitText(editor, "ａ　 にほん")
         switchFace("ABC")
-        tap("全Ａ")
+        tap("文字種切替")
         tap("変換")
         key("日本", exact = false)
         tap("確定")
@@ -1022,7 +1027,7 @@ class TenKeyInputTest {
         composition(editor, false)
         assertNoAction(scenario)
         // 面と幅は入力欄をまたいで保持されるため、次の試験へ標準状態を戻します。
-        tap("A")
+        tap("文字種切替")
         switchFace("123")
         switchFace("かな")
     }
@@ -1051,7 +1056,7 @@ class TenKeyInputTest {
     }
 
     @Test fun kindFlickConfirmsKanaAndPreservesEnglish() {
-        for ((direction, expected) in listOf((0 to -1) to "APIカ", (1 to 0) to "APIｶ")) {
+        for ((direction, expected) in listOf(emptyList<Pair<Int, Int>>() to "APIカ", listOf(0 to -1) to "APIｶ")) {
             withEditor { editor, scenario ->
                 tap("⇧")
                 switchFace("ABC")
@@ -1064,7 +1069,7 @@ class TenKeyInputTest {
                 switchFace("かな")
                 tap("か")
                 awaitText(editor, "APIか")
-                gesture("ア", listOf(direction))
+                gesture("読みの変換確定", direction)
                 awaitText(editor, expected)
                 composition(editor, false)
                 assertNoAction(scenario)
@@ -1072,17 +1077,90 @@ class TenKeyInputTest {
         }
     }
 
+    @Test fun readingConversionKeyTracksReadingAndReturnsToNormal() {
+        for (katakana in listOf(false, true)) {
+            for (halfWidth in listOf(false, true)) {
+                withEditor { editor, _ ->
+                    if (katakana) tap("文字種切替")
+                    tap("⇧")
+                    key("文字種切替", ready = { it.stateDescription == if (katakana) "カタカナ" else "ひらがな" })
+                    tap(if (katakana) "ハ" else "は")
+                    tap(if (katakana) "ナ" else "な")
+                    awaitComposedText(editor, if (katakana) "ハナ" else "はな")
+                    val expectedAction = if (katakana) "ひらがな" else "カタカナ"
+                    val conversion = key("読みの変換確定", ready = {
+                        it.stateDescription == "タップで${expectedAction}に変換して確定、上フリックで半角カタカナに変換して確定"
+                    })
+                    assertEquals(if (katakana) "かな" else "カナ", conversion.text.toString())
+                    gesture("読みの変換確定", listOf(1 to 0))
+                    awaitComposedText(editor, if (katakana) "ハナ" else "はな")
+                    gesture("読みの変換確定", if (halfWidth) listOf(0 to -1) else emptyList())
+                    awaitText(editor, if (halfWidth) "ﾊﾅ" else if (katakana) "はな" else "ハナ")
+                    composition(editor, false)
+                    key("文字種切替", ready = { it.stateDescription == if (katakana) "カタカナ" else "ひらがな" })
+                    if (katakana) tap("文字種切替")
+                }
+            }
+        }
+    }
+
+    @Test fun readingConversionKeyWorksDuringCandidateSelection() = withEditor { editor, _ ->
+        tap("⇧")
+        gesture("な", listOf(-1 to 0))
+        gesture("は", listOf(0 to 1))
+        gesture("わ", listOf(0 to -1))
+        awaitComposedText(editor, "にほん")
+        tap("変換")
+        key("日本", exact = false)
+        tap("読みの変換確定")
+        awaitText(editor, "ニホン")
+        composition(editor, false)
+        key("文字種切替", ready = { it.stateDescription == "ひらがな" })
+    }
+
+    @Test fun modeKeysShowCurrentChoices() = withEditor { _, _ ->
+        fun label(name: String, state: String, expected: String) {
+            assertEquals(expected, key(name, ready = { it.stateDescription == state }).text.toString())
+        }
+        label("入力面切替", "かな面", "あA1")
+        label("文字種切替", "ひらがな", "あ ア")
+        tap("文字種切替")
+        label("文字種切替", "カタカナ", "あ ア")
+        tap("文字種切替")
+        switchFace("ABC")
+        label("入力面切替", "英字面", "あA1")
+        label("文字種切替", "半角", "半 全")
+        tap("文字種切替")
+        label("文字種切替", "全角", "半 全")
+        tap("文字種切替")
+        switchFace("123")
+        label("入力面切替", "数字面", "あA1")
+        label("文字種切替", "半角", "半 全")
+        switchFace("かな")
+    }
+
+    @Test fun qwertyModeKeyShowsSelectedMode() = withEditor(qwerty = true) { _, _ ->
+        for ((state, label) in listOf("ひらがな" to "あ A", "カタカナ" to "ア A",
+            "半角カナ" to "ｱ A", "直接英数" to "あ A", "全角英数" to "あ Ａ",
+            "ひらがな" to "あ A")) {
+            gesture("入力モード切替", emptyList(), hold = true)
+            tap(state)
+            assertEquals(label, key("入力モード切替", ready = { it.stateDescription == state }).text.toString())
+        }
+    }
+
     private fun cycleFaces() { listOf("ABC", "123", "かな").forEach(::switchFace) }
 
     private fun switchFace(label: String) {
-        val next = when (label) {
-            "ABC" -> "123"
-            "123" -> "かな"
-            "かな" -> "ABC"
+        val (current, next) = when (label) {
+            "ABC" -> "かな面" to "英字面"
+            "123" -> "英字面" to "数字面"
+            "かな" -> "数字面" to "かな面"
             else -> error("文字面を切り替えるキーが不明です: $label")
         }
-        tap(label)
-        touchBounds(next, AccessibilityWindowInfo.TYPE_INPUT_METHOD)
+        key("入力面切替", ready = { it.stateDescription == current })
+        tap("入力面切替")
+        key("入力面切替", ready = { it.stateDescription == next })
     }
 
     private fun gesture(label: String, path: List<Pair<Int, Int>>, hold: Boolean = false, cancel: Boolean = false,
@@ -1172,12 +1250,12 @@ class TenKeyInputTest {
         }
 
         private fun tap(label: String, windowType: Int? = null) {
+            val previousKind = if (label == "文字種切替") key(label, windowType = windowType).stateDescription?.toString() else null
             val box = touchBounds(label, windowType)
             assertTrue("「$label」のタップを配送できません: $box", device.click(box.centerX(), box.centerY()))
+            if (previousKind != null) key(label, windowType = windowType, ready = { it.stateDescription?.toString() != previousKind })
             // 同じ位置に次のキーが現れる場合も、入れ替わった面の座標が取れるまで待ちます。
             val nextLabel = when (label) {
-                "全Ａ" -> "A"
-                "A" -> "全Ａ"
                 "a/A" -> "A/a"
                 "A/a" -> "a/A"
                 "QWERTYへ切替" -> "10キーへ切替"
