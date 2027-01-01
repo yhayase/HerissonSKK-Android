@@ -166,34 +166,24 @@ def check_trial(directory, report, name, label, index, combined):
     if name in (*search.JOINT_STUDIES, "ranking"):
         runtime_keys.update(search.C_RANKING)
     has_inventory = name in (*search.JOINT_STUDIES, "inventory")
-    if name in search.JOINT_STUDIES:
-        use_base = params.get("inventoryUseBase")
-        if type(use_base) is not bool:
-            raise ValueError(f"試行の基準語彙設定が不正です ({label})")
-    else:
-        use_base = expected_start == "C"
+    use_base = expected_start == "C" or (expected_start == "independent" and combined is not None and
+                                         "inventoryCapBin" not in combined)
     param_keys = runtime_keys.copy()
-    if name in search.JOINT_STUDIES:
-        param_keys.add("inventoryUseBase")
-    if has_inventory and (name in search.JOINT_STUDIES or not use_base):
-        param_keys.update(search.INVENTORY_STARTS[0])
+    if has_inventory and not use_base:
+        param_keys.update(search.inventory_params(search.INVENTORY_STARTS[0]))
     if params.keys() != param_keys or entry["config"] != {key: params[key] for key in runtime_keys}:
         raise ValueError(f"試行の設定が一致しません ({label})")
     expected_params = None
     if expected_start == "C":
         defaults = search.C_PROMOTION | search.C_RANKING
         expected_params = {key: defaults[key] for key in runtime_keys}
-        if name in search.JOINT_STUDIES:
-            expected_params.update(search.INVENTORY_STARTS[1], inventoryUseBase=True)
         prior = report["entries"]["C"]
         if any(entry[key] != prior[key] for key in ("action_ratio", "new_failures", "ordinary_units")):
             raise ValueError(f"基準 C の設定を再生した試行の集計が一致しません ({label})")
     if expected_start in ("narrow", "broad"):
         defaults = search.C_PROMOTION | search.C_RANKING
         expected_params = {key: defaults[key] for key in runtime_keys}
-        expected_params.update(search.INVENTORY_STARTS[0 if expected_start == "narrow" else 1])
-        if name in search.JOINT_STUDIES:
-            expected_params["inventoryUseBase"] = False
+        expected_params.update(search.inventory_params(search.INVENTORY_STARTS[0 if expected_start == "narrow" else 1]))
     if expected_start == "independent":
         expected_params = combined
     if expected_params is not None and params != expected_params:

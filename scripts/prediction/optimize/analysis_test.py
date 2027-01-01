@@ -143,19 +143,20 @@ class AnalysisTest(unittest.TestCase):
                     start = ["C", "narrow", "broad", None][index]
                     config = search.C_PROMOTION | search.C_RANKING
                     inventory = search.INVENTORY_STARTS[0 if index == 1 else 1]
-                    use_base = index in (0, 3)
+                    inventory_params = search.inventory_params(inventory) if index else {}
+                    use_base = index == 0
                     metadata = None
                     entry_config = config.copy()
                     if not use_base:
                         generated = directory / f"{label}.tsv.gz"
                         generated.write_bytes(asset.read_bytes())
                         metadata = {"path": generated.name, "sha256": search.digest(generated),
-                                    "bytes": generated.stat().st_size, "config": search.effective_inventory(inventory)}
+                                    "bytes": generated.stat().st_size, "config": inventory}
                         entry_config["asset"] = generated.name
                     search.write_properties(directory / f"{label}.properties", entry_config)
                     entries[label].update(
                         config=config, asset=metadata,
-                        trial={"start": start, "params": {**config, **inventory, "inventoryUseBase": use_base}},
+                        trial={"start": start, "params": {**config, **inventory_params}},
                     )
                 unconstrained, eligible = search.best_entries(entries, [f"{name}_{i:03d}" for i in range(4)])
                 studies[name] = {"trials": 4, "best_unconstrained": unconstrained, "best_eligible": eligible}

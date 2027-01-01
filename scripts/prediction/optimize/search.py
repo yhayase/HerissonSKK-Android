@@ -50,6 +50,9 @@ SHARED_INPUTS = frozenset({
 JOINT_STUDIES = ("tpe", "tpe_multivariate", "random")
 SELECTION_ASSET = "selection.tsv.gz"
 C_CHUNKS = 21
+MAX_CHUNKS = 35
+# 語彙数の候補が 14 通りと 36 通りのどちらでも、各値に同数の区間を割り当てます。
+CAP_BINS = math.lcm(MAX_CHUNKS - C_CHUNKS, MAX_CHUNKS + 1)
 INVENTORY_DEFAULTS = {
     "inventoryMinDocuments": 0, "inventorySupportWeight": 0.0,
     "inventoryTransitionMinCount": 100_000, "inventoryTransitionScale": 1.0,
@@ -440,7 +443,7 @@ def inventory_config(trial):
         "inventoryMinAssociation": trial.suggest_categorical("inventoryMinAssociation", [0.0, 0.001, 0.005, 0.02, 0.05]),
         "inventoryMaxParts": trial.suggest_int("inventoryMaxParts", 2, 3),
         "inventoryMaxLength": trial.suggest_int("inventoryMaxLength", 3, 6),
-        "inventoryMaxChunks": trial.suggest_int("inventoryMaxChunks", 0, 35),
+        "inventoryCapBin": trial.suggest_int("inventoryCapBin", 0, CAP_BINS - 1),
         "inventoryRetainC": trial.suggest_categorical("inventoryRetainC", [False, True]),
         "inventoryMinDocuments": trial.suggest_categorical("inventoryMinDocuments", [0, 2, 8, 24]),
         "inventorySupportWeight": trial.suggest_float("inventorySupportWeight", 0.0, 1.0, step=0.25),
@@ -449,10 +452,28 @@ def inventory_config(trial):
     }
 
 
+def cap_range(retain_c):
+    minimum = C_CHUNKS + 1 if retain_c else 0
+    return minimum, CAP_BINS // (MAX_CHUNKS - minimum + 1)
+
+
+def inventory_params(config):
+    params = dict(config)
+    cap = params.pop("inventoryMaxChunks")
+    minimum, width = cap_range(params["inventoryRetainC"])
+    if not minimum <= cap <= MAX_CHUNKS:
+        raise ValueError("連語数の上限が設定範囲外です")
+    params["inventoryCapBin"] = (cap - minimum) * width + width // 2
+    return params
+
+
 def effective_inventory(params):
-    config = {key: params[key] for key in INVENTORY_STARTS[0]}
-    if config["inventoryRetainC"]:
-        config["inventoryMaxChunks"] = max(C_CHUNKS, config["inventoryMaxChunks"])
+    config = {key: params[key] for key in INVENTORY_STARTS[0] if key != "inventoryMaxChunks"}
+    cap_bin = params["inventoryCapBin"]
+    if type(cap_bin) is not int or not 0 <= cap_bin < CAP_BINS:
+        raise ValueError("連語数の区間が設定範囲外です")
+    minimum, width = cap_range(config["inventoryRetainC"])
+    config["inventoryMaxChunks"] = minimum + cap_bin // width
     return config
 
 
@@ -496,27 +517,18 @@ def study_budgets(joint, independent):
 def enqueue_starts(study, name):
     promotion = C_PROMOTION if name in (*JOINT_STUDIES, "promotion") else {}
     ranking = C_RANKING if name in (*JOINT_STUDIES, "ranking") else {}
-    inventory_defaults = {}
-    if name in JOINT_STUDIES:
-        inventory_defaults.update(INVENTORY_STARTS[1], inventoryUseBase=True)
-    study.enqueue_trial({**inventory_defaults, **promotion, **ranking}, user_attrs={"start": "C"})
+    study.enqueue_trial({**promotion, **ranking}, user_attrs={"start": "C"})
     if name in (*JOINT_STUDIES, "inventory"):
         for label, config in zip(("narrow", "broad"), INVENTORY_STARTS):
-            study.enqueue_trial(
-                {**config, **promotion, **ranking, **({"inventoryUseBase": False} if name in JOINT_STUDIES else {})},
-                user_attrs={"start": label},
-            )
+            study.enqueue_trial({**inventory_params(config), **promotion, **ranking}, user_attrs={"start": label})
 
 
 def combined_params(entries, independent):
-    combined = {**INVENTORY_STARTS[1], "inventoryUseBase": True, **C_PROMOTION, **C_RANKING}
+    combined = {}
     for name in INDEPENDENT_STUDIES:
         summary = independent[name]
         label = summary["best_eligible"] or summary["best_unconstrained"]
-        entry = entries[label]
-        combined.update(entry["trial"]["params"])
-        if name == "inventory":
-            combined["inventoryUseBase"] = entry["asset"] is None
+        combined.update(entries[label]["trial"]["params"])
     return combined
 
 
@@ -623,7 +635,8 @@ def measure(args, report, server, expected):
             sampler = optuna.samplers.RandomSampler(seed=args.seed)
         else:
             sampler = optuna.samplers.TPESampler(
-                seed=args.seed, n_startup_trials=min(5, budget - 1), multivariate=name == "tpe_multivariate",
+                seed=args.seed, n_startup_trials=min(5, budget - 1),
+                multivariate=name == "tpe_multivariate", group=name == "tpe_multivariate",
             )
         study = optuna.create_study(direction="minimize", sampler=sampler, storage=storage, study_name=name)
         enqueue_starts(study, name)
@@ -638,15 +651,16 @@ def measure(args, report, server, expected):
         def objective(trial):
             label = f"{name}_{trial.number:03d}"
             start = trial.user_attrs.get("start")
-            use_base = trial.suggest_categorical("inventoryUseBase", [False, True]) if name in JOINT_STUDIES else start == "C"
-            inventory_parameters = inventory_config(trial) if has_inventory and (name in JOINT_STUDIES or not use_base) else {}
+            use_base = start == "C" or (start == "independent" and combined is not None and
+                                        "inventoryCapBin" not in combined)
+            inventory_parameters = inventory_config(trial) if has_inventory and not use_base else {}
             config = {}
             if name in (*JOINT_STUDIES, "promotion"):
                 config.update(promotion_config(trial))
             if name in (*JOINT_STUDIES, "ranking"):
                 config.update(ranking_config(trial))
             asset = None
-            if inventory_parameters and not use_base:
+            if inventory_parameters:
                 path = args.output / f"{label}.tsv.gz"
                 effective = effective_inventory(inventory_parameters)
                 asset = {"path": path.name, "config": effective, **factory.write(path, effective)}
@@ -696,6 +710,7 @@ def measure(args, report, server, expected):
             jobs = {name: executor.submit(run_study, name) for name in names}
             return {name: job.result() for name, job in jobs.items()}
 
+        combined = None
         independent = run_wave(name for name in INDEPENDENT_STUDIES if name in studies)
         if independent:
             combined = combined_params(entries, report["studies"])

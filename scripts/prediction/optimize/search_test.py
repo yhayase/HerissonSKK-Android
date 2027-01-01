@@ -1,3 +1,4 @@
+from collections import Counter
 import json
 import subprocess
 import sys
@@ -119,6 +120,12 @@ class ReportInputsTest(unittest.TestCase):
 
 class OptunaPipelineTest(unittest.TestCase):
     def test_parallel_studies_evaluate_and_freeze_the_same_inventory_starts(self):
+        self.check_parallel_studies(retain_baseline=False)
+
+    def test_combined_start_uses_c_only_when_independent_inventory_selects_it(self):
+        self.check_parallel_studies(retain_baseline=True)
+
+    def check_parallel_studies(self, retain_baseline):
         keys = {(domain, domain, "1", layout) for domain in ("web", "chat") for layout in ("ten", "qwerty")}
         baseline = dict.fromkeys(keys, ReplayRow(10, 2, "ok"))
 
@@ -132,7 +139,8 @@ class OptunaPipelineTest(unittest.TestCase):
                     candidate = output / asset
                     if not candidate.is_file() or candidate.name != f"{label}.tsv.gz":
                         raise AssertionError(candidate)
-                total = 9 if isinstance(asset, str) and asset.endswith("_001.tsv.gz") else 10
+                improved = isinstance(asset, str) and asset.endswith("_001.tsv.gz")
+                total = 9 if improved and not (retain_baseline and label.startswith("inventory_")) else 10
                 return dict.fromkeys(keys, ReplayRow(total, 12 - total, "ok")), 0.0
 
             def __exit__(self, *_args):
@@ -176,17 +184,31 @@ class OptunaPipelineTest(unittest.TestCase):
                 self.assertEqual([entry["trial"]["start"] for entry in trials], ["C", "narrow", "broad", "independent", None])
                 self.assertEqual(trials[1]["asset"]["config"], search.INVENTORY_STARTS[0])
                 self.assertEqual(trials[2]["asset"]["config"], search.INVENTORY_STARTS[1])
-                self.assertEqual(trials[3]["asset"]["config"], search.INVENTORY_STARTS[0])
+                self.assertIsNone(trials[0]["asset"])
+                if retain_baseline:
+                    self.assertIsNone(trials[3]["asset"])
+                    self.assertNotIn("inventoryCapBin", trials[3]["trial"]["params"])
+                else:
+                    self.assertEqual(trials[3]["asset"]["config"], search.INVENTORY_STARTS[0])
+                self.assertIsNotNone(trials[4]["asset"])
+                self.assertNotIn("inventoryUseBase", trials[4]["trial"]["params"])
                 self.assertEqual(report["studies"][name]["trials"], 5)
             for name in search.INDEPENDENT_STUDIES:
                 self.assertEqual(report["studies"][name]["trials"], 4)
                 self.assertEqual(report["entries"][f"{name}_000"]["action_ratio"], 1)
 
-    def test_retaining_c_always_preserves_space_for_every_baseline_chunk(self):
-        params = {**search.INVENTORY_STARTS[1], "inventoryMaxChunks": 0}
-        self.assertEqual(search.effective_inventory(params)["inventoryMaxChunks"], 21)
-        params["inventoryRetainC"] = False
-        self.assertEqual(search.effective_inventory(params)["inventoryMaxChunks"], 0)
+    def test_each_inventory_branch_samples_every_cap_uniformly(self):
+        for retain, minimum in ((True, 22), (False, 0)):
+            config = {**search.INVENTORY_STARTS[1], "inventoryRetainC": retain}
+            params = search.inventory_params(config)
+            caps = Counter(
+                search.effective_inventory({**params, "inventoryCapBin": bin_index})["inventoryMaxChunks"]
+                for bin_index in range(search.CAP_BINS)
+            )
+            self.assertEqual(caps, dict.fromkeys(range(minimum, 36), search.CAP_BINS // (36 - minimum)))
+            for cap in range(minimum, 36):
+                expected = {**config, "inventoryMaxChunks": cap}
+                self.assertEqual(search.effective_inventory(search.inventory_params(expected)), expected)
 
 
 class PairedReplayTest(unittest.TestCase):
