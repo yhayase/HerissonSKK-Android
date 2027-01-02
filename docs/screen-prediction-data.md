@@ -1,6 +1,6 @@
 # 画面キーボードの予測データ
 
-同梱の予測データには、主探索の最良試行 `tpe_027` が選んだ5,463件のひらがな列を収録します。語彙は17,828件、文脈は24,966件、遷移は176,504件です。圧縮後は1,098,048バイトで、SHA-256 は `05f9cde02caa79854239b78fc2cd9e1504369cd47050244d9aa0b3d82ee59b87` です。[同梱の screen-v1.tsv.gz](../core/src/main/resources/se/haya/skk/core/prediction/screen-v1.tsv.gz)
+同梱の予測データには、試行54で選んだ1,751件のひらがな連語を収録します。語彙は14,712件、文脈は20,114件、遷移は90,998件です。圧縮後は633,333バイトで、SHA-256 は `ef8d2616ef237f8bcbe5cc120be585313007b665115159f17b65abe8d3248376` です。[同梱の screen-v1.tsv.gz](../core/src/main/resources/se/haya/skk/core/prediction/screen-v1.tsv.gz)
 
 カタカナ予測を追加した配布版（#66）は、青空文庫と補足語彙からなる基礎資産の8,000語・66,859遷移に、日本語ウェブコーパス 2010（NWC2010）由来の5,000語・8,991遷移を加えています。圧縮後は520,192バイトで、SHA-256 は `c9b078c19088ec3426831a5983ea070b2932f363ea94039d88fe0f2dff1e14c5` です。
 
@@ -49,9 +49,9 @@ NWC2010 の2・3-gram と IPADIC の品詞・活用から、助動詞の活用�
 
 ## 収録するひらがな列の選定
 
-京都大学ウェブ文書リードコーパス（KWDLC）の記事と RealPersonaChat の対話を、[訓練用の文書一覧](../scripts/prediction/optimize/corpus-fit.tsv)に対応する計4,382件使います。記事本文と対話の各発話を集計します。各行で連続するひらがなの部分文字列をすべて数え、直前のひらがな1〜3文字と基準 C に含まれる確定語の文脈を対応付けます。調整・評価に使う文書は一覧から除いています。[集計スクリプト](../scripts/prediction/optimize/inventory.py)
+京都大学ウェブ文書リードコーパス（KWDLC）の記事と RealPersonaChat の対話を、[訓練用の文書一覧](../scripts/prediction/optimize/corpus-fit.tsv)に対応する計4,382件使います。各記事の行と対話の各発話を MeCab と UTF-8 版 IPADIC で分かち書きします。原文上で隣り合う、ひらがなだけからなる2形態素以上の連なりを両端の形態素境界で区切って数えます。共起の文脈は、直前のひらがな1〜3文字と、基準 C の確定語の文脈に含まれる直前語です。訓練用文書と調整・評価用の文書一覧に重複がないことを確認します。[集計スクリプト](../scripts/prediction/optimize/inventory.py)
 
-最良試行 `tpe_027` の設定をそのまま使います。文字列の出現回数は3回以上、先頭の1文字の出現回数で割った割合は `0.0028944164407784224` 以上です。条件を満たす文字列を、短いかな連接を追加する前の基準 A に重ねます。対応する文脈の遷移は出現回数1回以上を対象にし、回数に `0.5` を掛けて最も近い整数に丸めた重みが正のものを収録します。ちょうど中間の値は偶数に丸めます。[探索手順](../scripts/prediction/optimize/README.md)
+出現回数5回以上、かつ出現回数を原文中の先頭1文字の出現回数で割った割合が0.05%以上の3,512件を固定候補とします。試行54で収録が有効になった1,751件を、短いかな連接を追加する前の基準 A に重ねます。対応する文脈の遷移は共起回数1回以上を対象にし、回数に `0.5` を掛けて最も近い整数に丸めた重みが正のものを収録します。ちょうど中間の値は偶数に丸めます。[選定結果](../scripts/prediction/optimize/results.md) [収録連語と再生設定](../scripts/prediction/optimize/selection.json)
 
 配布するのは候補となる文字列と集計した回数・遷移です。収録した文字列には、元の短い発話全体と一致するものがあります。元の記事や対話を文書単位で収録する項目はなく、元の出現順、文書や発話の ID、話者との対応も記録していません。KWDLC の配布元は収録記事の著作権者から許諾を取得していないことを明記しています。RealPersonaChat は著者の山下紗苗、井上昂治、郭傲、望月翔太、河原達也、東中竜一郎が公開した CC BY-SA 4.0 のコーパスです。[KWDLC の利用上の注意](https://github.com/ku-nlp/KWDLC/blob/c6ae49d29eca4e1134c6676d682adf5ed6a25f5a/README.md#notes) [RealPersonaChat の論文](https://aclanthology.org/2023.paclic-1.85/) [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.ja)
 
@@ -64,7 +64,7 @@ UTF-8 のタブ区切りで、改行は LF、先頭行は `screen-prediction<TAB
 | L | 読み、表記、品詞、出現回数、文頭回数 | 読みと表記で昇順。ひらがな、カタカナ、漢字、助詞、助動詞、接続詞、句読点を収録します。ひらがな列に `chunk` を使います。 |
 | T | 文脈、後続語の読み、表記、重み | 文脈で昇順。同じ文脈では回数の降順で、同数は読みと表記で昇順。 |
 
-収録したひらがな列の出現回数は訓練原文から集計し、文頭回数は基準 A の該当語から引き継ぎます。この2つは集計元が異なるため、文頭回数が出現回数を上回る場合があります。#67 の生成では20,000文脈、文脈あたり12遷移、圧縮後512 KiB の上限を使いました。`tpe_027` の生成時は試行設定に従い、この上限による打ち切りは行いません。
+収録したひらがな列の出現回数は訓練原文から集計し、文頭回数は基準 A の該当語から引き継ぎます。この2つは集計元が異なるため、文頭回数が出現回数を上回る場合があります。#67 の生成では20,000文脈、文脈あたり12遷移、圧縮後512 KiB の上限を使いました。試行54では共起回数と重みの条件を用い、文脈数・文脈あたりの遷移数・圧縮サイズの上限は設けません。
 
 基礎資産の遷移の文脈は、直前の明示確定を近似する表記（`a:`）と、入力済みの末尾 1〜3 コードポイント（`s:`）です。本文を形態素に分割し、漢字・カタカナ・句読点の形態素を明示確定の近似に使います。接尾辞の文脈を 12,000 件までとし、1 字の文脈を優先した上で集計回数の多い文脈を残します。基礎資産は17,448文脈と66,859遷移です。文末記号 `。！？!?．` で文脈を消去し、直後の閉じ括弧をまたいで前の文の表記を持ち越しません。文頭の頻度は語ごとに集計します。候補探索では読みの昇順を使って前方一致の範囲を絞り、遷移の後続語は語彙の読み・表記の組から参照できます。
 
@@ -85,16 +85,28 @@ UTF-8 のタブ区切りで、改行は LF、先頭行は `screen-prediction<TAB
 | KWDLC | [c6ae49d29eca4e1134c6676d682adf5ed6a25f5a](https://codeload.github.com/ku-nlp/KWDLC/tar.gz/c6ae49d29eca4e1134c6676d682adf5ed6a25f5a) | `0aec50c1ae4e01258567cdd5edbc794e9885cd776603b05d7da5462dcda6b81f` |
 | RealPersonaChat 1.0.0 | [28d0b6b3865b29cabc26c230a2db37cdf315e937](https://codeload.github.com/nu-dialogue/real-persona-chat/tar.gz/28d0b6b3865b29cabc26c230a2db37cdf315e937) | `baf3adb081ce3ec804757eafb58b59900942ba4dcf24b3176ca0f3ad6bbc09b5` |
 
-リポジトリーのルートで、KWDLC の `org/` を含むディレクトリーと、RealPersonaChat の `dialogues/` を含む `real_persona_chat` ディレクトリーを指定します。Python 3.14.4 と zlib 1.3.1 でバイト単位の一致を確認しました。
+MeCab 0.996 と UTF-8 版 IPADIC 2.7.0-20070801 を用意します。コンパイル済み辞書が `/var/lib/mecab/dic/ipadic-utf8` 以外にある場合は `MECAB_IPADIC` を設定します。Python 3.14.4 と zlib 1.3.1 で再生成した資産が同梱データとバイト単位で一致することを確認しました。
+
+基準 A と C の固定資産をファイルで用意します。SHA-256 は文書冒頭の #66 と #67 の値です。固定版を含むローカルのクローンから取り出せます。
+
+```sh
+base_dir=$(mktemp -d)
+asset=core/src/main/resources/se/haya/skk/core/prediction/screen-v1.tsv.gz
+git show "e62b93483fd8e72a9d31b3eee7a092f55cd7df9a:$asset" > "$base_dir/prior.tsv.gz"
+git show "19e9322dd0bbab3a289d0926c67d55be895399c7:$asset" > "$base_dir/baseline-c.tsv.gz"
+```
+
+リポジトリーのルートで、KWDLC の `org/` を含むディレクトリーと、RealPersonaChat の `dialogues/` を含む `real_persona_chat` ディレクトリーを指定します。出力先には新規ディレクトリーを指定します。
 
 ```sh
 python3.14 scripts/prediction/rebuild_screen_asset.py \
+  --prior-asset "$base_dir/prior.tsv.gz" --c-asset "$base_dir/baseline-c.tsv.gz" \
   --kwdlc /path/to/KWDLC-c6ae49d29eca4e1134c6676d682adf5ed6a25f5a \
   --chat /path/to/real-persona-chat-28d0b6b3865b29cabc26c230a2db37cdf315e937/real_persona_chat \
   --output-dir build/screen-prediction-rebuilt
 ```
 
-連語追加前の基準 A は `e62b93483fd8e72a9d31b3eee7a092f55cd7df9a`、集計する確定語の文脈を定める基準 C は `19e9322dd0bbab3a289d0926c67d55be895399c7` の Git 履歴から読み出します。浅いクローンを使う場合は、この2つのコミットを含む履歴を取得します。原文から集計した `pool.json`（185,352件）の SHA-256 `078e61f16f18e53d6043174fd3a1066785d5f07a6a7fd9a17119bf7ab04d8c87` を照合し、固定した `tpe_027` の設定で作った `screen-v1.tsv.gz` を同梱ファイルとバイト単位で比較します。再実行時は別の新規ディレクトリーを指定します。
+基準資産と、原文から集計した `pool.json`（3,512件）の SHA-256 を[固定した値](../scripts/prediction/optimize/selection.json)と照合します。選定済みの連語、遷移の下限と倍率から `screen-v1.tsv.gz` を生成し、同梱データとバイト単位で比較します。集計済みの `pool.json` がある場合は、`--kwdlc` と `--chat` の代わりに `--pool /path/to/pool.json` を指定できます。
 
 ```sh
 python3.14 -m unittest discover -s scripts -p 'test_screen*asset_test.py'

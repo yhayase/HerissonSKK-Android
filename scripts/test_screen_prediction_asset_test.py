@@ -3,6 +3,7 @@ from contextlib import redirect_stderr
 import gzip
 import hashlib
 import io
+import json
 import lzma
 from pathlib import Path
 import subprocess
@@ -82,17 +83,22 @@ class ScreenPredictionAssetTest(unittest.TestCase):
         self.assertIn(("すまーとふぉん", "スマートフォン", "kata", "0", "0"), words)
         self.assertTrue(any(len(reading) == 1 for reading, *_ in words))
         self.assertTrue(any(len(reading) >= 8 and int(total) > 0 for reading, _, _, total, _ in words))
-        self.assertEqual(17_828, len(words))
-        self.assertEqual(1_098_048, builder.ASSET.stat().st_size)
+        self.assertEqual(14_712, len(words))
+        self.assertEqual(633_333, builder.ASSET.stat().st_size)
         self.assertEqual(
-            "05f9cde02caa79854239b78fc2cd9e1504369cd47050244d9aa0b3d82ee59b87",
+            "ef8d2616ef237f8bcbe5cc120be585313007b665115159f17b65abe8d3248376",
             hashlib.sha256(builder.ASSET.read_bytes()).hexdigest(),
         )
         keys = [row[:2] for row in words]
         self.assertEqual(sorted(set(keys)), keys)
         self.assertTrue(all(int(total) >= 0 and int(start) >= 0 for _, _, _, total, start in words))
         self.assertTrue(all(int(start) <= int(total) for _, _, kind, total, start in words if kind != "chunk"))
-        self.assertIn(("しかし", "しかし", "chunk", "99", "449"), words)
+        self.assertIn(("してください", "してください", "chunk", "88", "0"), words)
+        self.assertIn(("しかし", "しかし", "conjunction", "671", "449"), words)
+        selection = json.loads(rebuild.SELECTION.read_text(encoding="utf-8"))
+        chunks = [surface for reading, surface, kind, *_ in words if kind == "chunk" and reading == surface]
+        self.assertEqual(1_751, len(chunks))
+        self.assertEqual(selection["selectedPhrases"], chunks)
         key_set = set(keys)
         transitions = collections.defaultdict(list)
         for context, reading, surface, frequency in rows_from(text, "T"):
@@ -101,8 +107,8 @@ class ScreenPredictionAssetTest(unittest.TestCase):
             transitions[context].append((-int(frequency), reading, surface))
         self.assertTrue(any(context.startswith("s:") for context in transitions))
         self.assertTrue(any(context.startswith("a:") for context in transitions))
-        self.assertEqual(24_966, len(transitions))
-        self.assertEqual(176_504, sum(map(len, transitions.values())))
+        self.assertEqual(20_114, len(transitions))
+        self.assertEqual(90_998, sum(map(len, transitions.values())))
         self.assertEqual(sorted(transitions), list(transitions))
         for group in transitions.values():
             self.assertEqual(sorted(group), group)
@@ -165,22 +171,33 @@ class ScreenPredictionAssetTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 extension.check_hash(source, digest)
 
-    def test_rebuild_rejects_a_modified_base_before_collecting_corpus(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            output = directory / "rebuilt"
-            args = ["rebuild_screen_asset.py", "--kwdlc", str(directory), "--chat", str(directory),
-                    "--output-dir", str(output)]
-            errors = io.StringIO()
-            with (patch.object(sys, "argv", args), patch.object(rebuild, "git_asset", return_value=b"modified base") as git,
-                  patch.object(rebuild.subprocess, "run") as run, redirect_stderr(errors), patch("builtins.print"),
-                  self.assertRaises(SystemExit) as exit_result):
-                rebuild.main()
-            self.assertEqual(1, exit_result.exception.code)
-            git.assert_called_once_with(rebuild.BASE_COMMIT)
-            run.assert_not_called()
-            self.assertIn("固定版と SHA-256 が一致しません", errors.getvalue())
-            self.assertFalse((output / builder.ASSET.name).exists())
+    def test_rebuild_rejects_modified_assets_before_collecting_corpus(self):
+        for modified, field in [("c", "cAssetSha256"), ("prior", "priorAssetSha256")]:
+            with self.subTest(modified=modified), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                output = directory / "rebuilt"
+                c = directory / "c.gz"
+                prior = directory / "prior.gz"
+                c.write_bytes(b"fixture C")
+                prior.write_bytes(b"fixture A")
+                manifest = directory / "selection.json"
+                manifest.write_text(json.dumps({
+                    "cAssetSha256": hashlib.sha256(c.read_bytes()).hexdigest(),
+                    "priorAssetSha256": hashlib.sha256(prior.read_bytes()).hexdigest(),
+                    field: "0" * 64,
+                }), encoding="utf-8")
+                args = ["rebuild_screen_asset.py", "--c-asset", str(c), "--prior-asset", str(prior),
+                        "--kwdlc", str(directory), "--chat", str(directory), "--output-dir", str(output)]
+                errors = io.StringIO()
+                with (patch.object(sys, "argv", args), patch.object(rebuild, "SELECTION", manifest),
+                      patch.object(rebuild.subprocess, "run") as run, redirect_stderr(errors),
+                      patch("builtins.print"), self.assertRaises(SystemExit) as exit_result):
+                    rebuild.main()
+                self.assertEqual(1, exit_result.exception.code)
+                run.assert_not_called()
+                changed = c if modified == "c" else prior
+                self.assertIn(f"固定版と SHA-256 が一致しません [{changed}]", errors.getvalue())
+                self.assertFalse((output / builder.ASSET.name).exists())
 
     def test_rebuild_preserves_an_existing_output_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -189,7 +206,8 @@ class ScreenPredictionAssetTest(unittest.TestCase):
             original.write_bytes(b"existing asset")
             result = subprocess.run(
                 [sys.executable, builder.SOURCE_DIR / "rebuild_screen_asset.py",
-                 "--kwdlc", output, "--chat", output, "--output-dir", output],
+                 "--c-asset", original, "--prior-asset", original, "--pool", original,
+                 "--output-dir", output],
                 capture_output=True, text=True, encoding="utf-8",
             )
             self.assertNotEqual(0, result.returncode)
@@ -200,18 +218,27 @@ class ScreenPredictionAssetTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             output = directory / "rebuilt"
-            args = ["rebuild_screen_asset.py", "--kwdlc", str(directory), "--chat", str(directory),
-                    "--output-dir", str(output)]
-            baseline = b"fixture C"
+            c = directory / "c.gz"
+            prior = directory / "prior.gz"
+            c.write_bytes(b"fixture C")
+            prior.write_bytes(b"fixture A")
+            manifest = directory / "selection.json"
+            manifest.write_text(json.dumps({
+                "cAssetSha256": hashlib.sha256(c.read_bytes()).hexdigest(),
+                "priorAssetSha256": hashlib.sha256(prior.read_bytes()).hexdigest(),
+                "poolSha256": "0" * 64,
+            }), encoding="utf-8")
+            args = ["rebuild_screen_asset.py", "--c-asset", str(c), "--prior-asset", str(prior),
+                    "--kwdlc", str(directory), "--chat", str(directory), "--output-dir", str(output)]
 
             def collect(command, *, check):
                 self.assertTrue(check)
-                self.assertEqual(baseline, command[command.index("--base") + 1].read_bytes())
+                self.assertIn("--fixed-phrases", command)
+                self.assertEqual(c, command[command.index("--base") + 1])
                 command[command.index("--output") + 1].write_bytes(b"modified candidate counts")
 
             errors = io.StringIO()
-            with (patch.object(sys, "argv", args), patch.object(rebuild, "git_asset", return_value=baseline),
-                  patch.object(rebuild, "BASE_SHA256", hashlib.sha256(baseline).hexdigest()),
+            with (patch.object(sys, "argv", args), patch.object(rebuild, "SELECTION", manifest),
                   patch.object(rebuild.subprocess, "run", side_effect=collect), redirect_stderr(errors),
                   patch("builtins.print"), self.assertRaises(SystemExit) as exit_result):
                 rebuild.main()

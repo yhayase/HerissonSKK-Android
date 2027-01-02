@@ -1,4 +1,3 @@
-import hashlib
 import lzma
 from pathlib import Path
 import tempfile
@@ -65,25 +64,17 @@ class ScreenPhraseAssetTest(unittest.TestCase):
 
     def test_bundle_contains_selected_chunks_and_successors(self):
         words, transitions = extension.read_base(extension.ASSET)
-        chunks = set()
         for (reading, surface), (kind, count, _) in words.items():
             if kind == "chunk":
                 self.assertEqual(reading, surface)
                 self.assertIsNotNone(phrase.HIRAGANA.fullmatch(surface))
-                self.assertGreaterEqual(count, 3)
-                chunks.add(surface)
-        self.assertTrue({"しました", "ました", "ません", "でした", "だった", "ている", "ています"} <= chunks)
-        self.assertEqual(5_463, len(chunks))
-        listing = ("\n".join(sorted(chunks)) + "\n").encode()
-        self.assertEqual(
-            "5fc585a31d489fa83fe62286c084002dcc182b214e49a732a771a2fead6fa91e",
-            hashlib.sha256(listing).hexdigest(),
-        )
-        self.assertGreater(transitions["a:確認"]["ください", "ください"], 0)
-        self.assertGreater(transitions["s:し"]["ました", "ました"], 0)
-        for context in ("s:でき", "s:ができ", "s:わかり", "s:あり", "s:なり"):
-            for target in ("ます", "ました", "ません"):
-                self.assertGreater(transitions[context][target, target], 0)
+                self.assertGreaterEqual(len(surface), 2)
+                self.assertGreaterEqual(count, 5)
+        self.assertEqual(("chunk", 353, 0), words["しました", "しました"])
+        self.assertEqual(("chunk", 79, 0), words["ませんでした", "ませんでした"])
+        self.assertEqual(1, transitions["a:確認"]["してください", "してください"])
+        self.assertEqual(137, transitions["s:し"]["ている", "ている"])
+        self.assertEqual(673, transitions["s:て"]["います", "います"])
 
 
 if __name__ == "__main__":

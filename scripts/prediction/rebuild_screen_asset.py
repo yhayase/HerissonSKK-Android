@@ -2,6 +2,7 @@
 """固定した原文から採用済みの画面予測データを再生成し、同梱データと照合します。"""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import platform
@@ -17,18 +18,7 @@ else:
     from prediction.build_screen_asset import ASSET, ROOT, SOURCE_DIR
     from prediction.extend_screen_asset import check_hash
 
-BASE_COMMIT = "19e9322dd0bbab3a289d0926c67d55be895399c7"
-BASE_SHA256 = "8bf2fd9d9ae30e3ba8a5a92cf46e56ee1628f5107dca671f4fce91bfce231a19"
-POOL_SHA256 = "078e61f16f18e53d6043174fd3a1066785d5f07a6a7fd9a17119bf7ab04d8c87"
-SELECTED_SHA256 = "05f9cde02caa79854239b78fc2cd9e1504369cd47050244d9aa0b3d82ee59b87"
-
-# 主探索の最良試行 tpe_027 が記録した収録設定です。
-SELECTED_INVENTORY = {
-    "inventoryMinCount": 3,
-    "inventoryMinProbability": 0.0028944164407784224,
-    "inventoryTransitionMinCount": 1,
-    "inventoryTransitionScale": 0.5,
-}
+SELECTION = SOURCE_DIR / "optimize" / "selection.json"
 
 
 def git_asset(revision):
@@ -42,34 +32,49 @@ def git_asset(revision):
 
 
 def main():
-    # 連語の生成側も git_asset を使うため、実行時に読み込みます。
+    # 旧版の連語生成も git_asset を使うため、実行時に読み込みます。
     if __package__:
-        from .optimize.inventory import AssetFactory, load_pool
+        from .optimize.inventory import AssetFactory, load_fixed_pool
     else:
-        from prediction.optimize.inventory import AssetFactory, load_pool
+        from prediction.optimize.inventory import AssetFactory, load_fixed_pool
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kwdlc", type=Path, required=True, help="京都大学ウェブ文書リードコーパスの展開先")
-    parser.add_argument("--chat", type=Path, required=True, help="RealPersonaChat の real_persona_chat ディレクトリー")
+    parser.add_argument("--c-asset", type=Path, required=True, help="集計時の基準 C の配布資産")
+    parser.add_argument("--prior-asset", type=Path, required=True, help="連語追加前の基準 A の配布資産")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--pool", type=Path, help="集計済みの固定連語候補")
+    inputs.add_argument("--kwdlc", type=Path, help="京都大学ウェブ文書リードコーパスの展開先")
+    parser.add_argument("--chat", type=Path, help="RealPersonaChat の real_persona_chat ディレクトリー")
     parser.add_argument("--output-dir", type=Path, required=True, help="結果を保存する新規ディレクトリー")
     args = parser.parse_args()
+    if (args.kwdlc is None) != (args.chat is None):
+        parser.error("--kwdlc と --chat を一緒に指定してください")
 
     try:
         args.output_dir.mkdir(parents=True)
         print(f"Python {platform.python_version()} / zlib {zlib.ZLIB_RUNTIME_VERSION}", flush=True)
-        base = args.output_dir / "baseline-c.tsv.gz"
-        base.write_bytes(git_asset(BASE_COMMIT))
-        check_hash(base, BASE_SHA256)
-        pool_path = args.output_dir / "pool.json"
-        subprocess.run(
-            [sys.executable, SOURCE_DIR / "optimize" / "inventory.py", "--base", base,
-             "--kwdlc", args.kwdlc, "--chat", args.chat, "--output", pool_path],
-            check=True,
-        )
-        check_hash(pool_path, POOL_SHA256)
+        selected = json.loads(SELECTION.read_text(encoding="utf-8"))
+        check_hash(args.c_asset, selected["cAssetSha256"])
+        check_hash(args.prior_asset, selected["priorAssetSha256"])
+        pool_path = args.pool
+        if pool_path is None:
+            pool_path = args.output_dir / "pool.json"
+            subprocess.run(
+                [sys.executable, SOURCE_DIR / "optimize" / "inventory.py", "--fixed-phrases",
+                 "--base", args.c_asset, "--kwdlc", args.kwdlc, "--chat", args.chat, "--output", pool_path],
+                check=True,
+            )
+        check_hash(pool_path, selected["poolSha256"])
+        pool = load_fixed_pool(pool_path)
+        phrases = set(selected["selectedPhrases"])
+        surfaces = {entry["surface"] for entry in pool["candidates"]}
+        if len(phrases) != len(selected["selectedPhrases"]) or not phrases <= surfaces:
+            raise ValueError("収録連語の一覧に重複または候補外の連語があります")
+        config = {**selected["inventory"],
+                  **{f"phrase_{surface}": surface in phrases for surface in surfaces}}
         output = args.output_dir / ASSET.name
-        result = AssetFactory(base, load_pool(pool_path)).write(output, SELECTED_INVENTORY)
-        check_hash(output, SELECTED_SHA256)
+        result = AssetFactory(args.c_asset, pool, prior_path=args.prior_asset).write(output, config)
+        check_hash(output, selected["assetSha256"])
         if output.read_bytes() != ASSET.read_bytes():
             raise ValueError(f"同梱データとバイト単位で一致しません [{output}]")
         print(f"ひらがな列 {len(result['chunks'])} 件、語彙 {result['words']} 件、"
