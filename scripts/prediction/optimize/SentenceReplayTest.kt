@@ -138,17 +138,14 @@ class SentenceReplayTest {
         val sentences = readReplaySentences(input)
         val ranker = ScreenPredictionRanker::class.java
         val load = ranker.methods.firstOrNull { it.name == "loadExperiment" && it.parameterCount == 1 }
-        val layout = ranker.methods.firstOrNull { it.name == "setExperimentQwerty" && it.parameterCount == 1 }
         SentenceReplay(RuntimeEnvironment.getApplication(), official, personal).use { replay ->
             fun run(model: String, settings: File?, result: File) {
                 check(settings == null || load != null) { "実験用の予測順位パッチが必要です" }
                 load?.invoke(null, settings)
-                replay.evaluate(sentences, model, scenario, result, File(result.parentFile, result.nameWithoutExtension + ".trace.tsv")) {
-                    layout?.invoke(null, it)
-                }
+                replay.evaluate(sentences, model, scenario, result, File(result.parentFile, result.nameWithoutExtension + ".trace.tsv"))
             }
             if (!serve) {
-                run("C", null, output.resolve("results.tsv"))
+                run("bundled", null, output.resolve("results.tsv"))
                 return
             }
             val requests = output.resolve("requests")

@@ -163,6 +163,7 @@ def main():
             parser.error(f"入力ファイルが見つかりません {path}")
         paths[name] = path
     try:
+        search.check_c_asset(paths["c_asset"])
         expected = search.expected_pairs(paths["scenarios"], "tune")
         if Counter((domain, layout) for domain, _, _, layout in expected) != dict.fromkeys(
             ((domain, layout) for domain in ("web", "chat") for layout in ("ten", "qwerty")), 200

@@ -55,7 +55,7 @@ class ScenarioSplitTest(unittest.TestCase):
                     result = subprocess.run(
                         [
                             sys.executable, search.__file__, path, dictionary, output,
-                            "--phase", "tune", "--prior-asset", dictionary,
+                            "--phase", "tune", "--prior-asset", dictionary, "--c-asset", dictionary,
                         ],
                         capture_output=True, encoding="utf-8", check=False,
                     )
@@ -64,7 +64,43 @@ class ScenarioSplitTest(unittest.TestCase):
                     self.assertFalse(output.exists())
 
 
+class AndroidReplayArgumentsTest(unittest.TestCase):
+    def test_baseline_requires_pinned_asset_but_bundled_does_not(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "dummy"
+            path.touch()
+            driver = search.HERE / "android_replay.py"
+            command = [sys.executable, driver, "--input", path, "--dictionary", path, "--sdk", path,
+                       "--build-sdk", path, "--report", path, "--port", "1"]
+            cases = [
+                (["--model", "C", "--config", path], "基準 C には --asset"),
+                (["--model", "C", "--config", path, "--asset", path], "基準 C の SHA-256 が一致しません"),
+                ([], "--port に"),
+            ]
+            for options, message in cases:
+                with self.subTest(message=message):
+                    result = subprocess.run([*command, *options], capture_output=True, encoding="utf-8")
+                    self.assertEqual(2, result.returncode)
+                    self.assertIn(message, result.stderr)
+
+
 class ReportInputsTest(unittest.TestCase):
+    def test_cli_rejects_nonbaseline_asset(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            scenarios = directory / "tune.tsv"
+            scenarios.write_text(ScenarioSplitTest.HEADER + ScenarioSplitTest.TUNE_ROW, encoding="utf-8")
+            different_asset = directory / "different.gz"
+            different_asset.touch()
+            output = directory / "output"
+            result = subprocess.run(
+                [sys.executable, search.__file__, scenarios, different_asset, output, "--baseline-only",
+                 "--c-asset", different_asset], capture_output=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(2, result.returncode)
+            self.assertIn("基準 C の SHA-256 が一致しません", result.stderr)
+            self.assertFalse(output.exists())
+
     def test_report_hashes_personal_dictionary_and_gradle_init_script(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
@@ -72,9 +108,10 @@ class ReportInputsTest(unittest.TestCase):
             path.write_text(ScenarioSplitTest.HEADER + ScenarioSplitTest.TUNE_ROW, encoding="utf-8")
             dictionary = directory / "dictionary"
             dictionary.touch()
-            argv = [search.__file__, str(path), str(dictionary), str(directory / "output"), "--baseline-only"]
+            argv = [search.__file__, str(path), str(dictionary), str(directory / "output"), "--baseline-only", "--c-asset", str(dictionary)]
             with (
                 patch.object(sys, "argv", argv),
+                patch.object(search, "C_ASSET_SHA256", search.digest(dictionary)),
                 patch.object(search, "ReplayServer"),
                 patch.object(search, "measure") as measure,
             ):
@@ -164,6 +201,9 @@ class OptunaPipelineTest(unittest.TestCase):
                     candidate = output / asset
                     if not candidate.is_file() or candidate.name != f"{label}.tsv.gz":
                         raise AssertionError(candidate)
+                if label in ("C", "B", "D") or label.startswith(("promotion_", "ranking_")):
+                    if asset != output / "C.gz":
+                        raise AssertionError(asset)
                 total = {"tpe_000": 13, "tpe_001": primary_totals[0], "tpe_002": primary_totals[1],
                          "random_002": 6}.get(label, 10)
                 search.write_properties(output / f"{label}.properties", config)
@@ -196,7 +236,7 @@ class OptunaPipelineTest(unittest.TestCase):
             output=output, scenarios=None, dictionary=None, mode="seeded", timeout=1,
             loaded_pool={"candidates": []}, asset_factory=Factory(), baseline_only=False, fixed_only=False,
             phase="tune", minutes=1, study_workers=3,
-            prior_asset=search.C_ASSET, learned=search.HERE / "search-learned.json",
+            prior_asset=output / "A.gz", c_asset=output / "C.gz", learned=search.HERE / "search-learned.json",
         )
         report = {"entries": {}, "studies": {}, "selection_sha256": None, "selection_asset_sha256": None}
         metric = Mock()
@@ -288,6 +328,53 @@ class OptunaPipelineTest(unittest.TestCase):
             self.assertEqual(report["selected"], "tpe_001")
             self.assertEqual(report["entries"][report["selected"]]["action_ratio"], 1.1)
             self.assertIsNotNone(search.frozen_asset(output / "selection.properties"))
+
+
+class CandidateReplayTest(unittest.TestCase):
+    def test_assetless_candidate_escapes_fallback_path_and_preserves_properties(self):
+        original = b"# selected\r\npromotion=false\r\n"
+        keys = {(domain, domain, "1", layout)
+                for domain in ("web", "chat") for layout in ("ten", "qwerty")}
+        rows = dict.fromkeys(keys, ReplayRow(10, 1, "ok"))
+        for failed in (False, True):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary)
+                candidate = output / "candidate.properties"
+                candidate.write_bytes(original)
+                c_asset = output / r"c\release.gz"
+                c_asset.touch()
+                args = SimpleNamespace(
+                    output=output, scenarios=None, loaded_pool=None, c_asset=c_asset, baseline_only=False,
+                    phase="test", candidate=candidate, candidate_asset=None,
+                )
+                report = {"entries": {}, "inputs": {"candidate": {"sha256": search.digest(candidate)}}}
+
+                def run(label, config):
+                    if label == "selected_candidate":
+                        expected = b"asset=" + output.as_posix().encode("utf-8") + rb"/c\\release.gz"
+                        self.assertEqual(original + b"\n\n" + expected + b"\n", config.read_bytes())
+                        if failed:
+                            raise RuntimeError("再生失敗")
+                    return rows, 0.0
+
+                server = Mock()
+                server.run.side_effect = run
+                with (
+                    patch.object(search.ordinary, "Ordinary"),
+                    patch.object(search, "fixed_configs", return_value={}),
+                    patch.object(search, "manual_diagnostics", return_value={}),
+                    patch.object(search, "evaluate_model", return_value={
+                        "action_ratio": 1.0, "cells": {}, "ordinary_units": {"added_actions": 0},
+                        "new_failures": 0,
+                    }),
+                ):
+                    if failed:
+                        with self.assertRaisesRegex(RuntimeError, "再生失敗"):
+                            search.measure(args, report, server, keys)
+                    else:
+                        search.measure(args, report, server, keys)
+                self.assertEqual(original, candidate.read_bytes())
+                self.assertEqual(original, (output / "selected_candidate.properties").read_bytes())
 
 
 class PairedReplayTest(unittest.TestCase):

@@ -162,7 +162,7 @@ def read_chunk_keys(asset):
         return chunks
 
 
-def check_trial(directory, name, label, entry, trial, candidates, inventory_space):
+def check_trial(directory, name, label, entry, trial, candidates, inventory_space, c_asset=None):
     if (trial.state != optuna.trial.TrialState.COMPLETE or trial.datetime_start is None
             or trial.datetime_complete is None or trial.datetime_complete < trial.datetime_start
             or entry["trial"] != {"params": trial.params}):
@@ -201,6 +201,8 @@ def check_trial(directory, name, label, entry, trial, candidates, inventory_spac
         replay_config["asset"] = path.name
     elif asset is not None:
         raise ValueError(f"基準語彙を使う試行の語彙設定が不正です ({label})")
+    elif c_asset is not None:
+        replay_config["asset"] = c_asset
     with TemporaryDirectory() as temp:
         canonical = Path(temp) / f"{label}.properties"
         search.write_properties(canonical, replay_config)
@@ -250,7 +252,8 @@ def check_tune_selection(directory, report, candidates):
                 label = f"{name}_{index:03d}"
                 if trial.number != index or label not in entries:
                     raise ValueError(f"tune の試行結果がそろっていません ({name})")
-                check_trial(directory, name, label, entries[label], trial, candidates, inventory_space)
+                check_trial(directory, name, label, entries[label], trial, candidates, inventory_space,
+                            entries["C"].get("config", {}).get("asset"))
                 searched.add(label)
             if not trials or report["studies"][name] != {
                 "trials": len(trials), "best_trial": f"{name}_{study.best_trial.number:03d}",
@@ -330,7 +333,7 @@ def analyze(tune, test, tune_scenarios, test_scenarios, asset, pool_path=None):
     if test is not None:
         test_report = load_report(test, "test")
         output["selected_test_model"] = check_test(test, tune_report, test_report)
-        output["test"] = summarize(test, test_report, test_scenarios, baseline_asset, pool_endings)
+        output["test"] = summarize(test, test_report, test_scenarios, asset, pool_endings)
     return output
 
 
@@ -340,7 +343,7 @@ def main():
     parser.add_argument("--test", type=Path, help="完了した test の出力ディレクトリー")
     parser.add_argument("--tune-scenarios", type=Path, help="移動した tune の再生入力")
     parser.add_argument("--test-scenarios", type=Path, help="移動した test の再生入力")
-    parser.add_argument("--asset-c", default=search.C_ASSET, type=Path, help="基準 C の同梱語彙")
+    parser.add_argument("--asset-c", type=Path, help="基準 C の語彙（既定値は計測時のパス）")
     parser.add_argument("--pool", type=Path, help="移動した固定の連語候補集合")
     args = parser.parse_args()
     if args.test_scenarios is not None and args.test is None:

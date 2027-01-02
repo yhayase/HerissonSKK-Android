@@ -29,7 +29,7 @@ else:
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-C_ASSET = ROOT / "core/src/main/resources/se/haya/skk/core/prediction/screen-v1.tsv.gz"
+C_ASSET_SHA256 = "8bf2fd9d9ae30e3ba8a5a92cf46e56ee1628f5107dca671f4fce91bfce231a19"
 REPLAY_BUILD_FILES = (
     "build.gradle.kts", "settings.gradle.kts", "gradle.properties", "gradlew",
     "app/build.gradle.kts", "core/build.gradle.kts", "test-editor/build.gradle.kts",
@@ -276,16 +276,19 @@ def manual_diagnostics(path, baseline):
 
 def atomic_write(path, body):
     pending = path.with_name(path.name + ".tmp")
-    pending.write_text(body, encoding="utf-8")
+    pending.write_bytes(body.encode("utf-8") if isinstance(body, str) else body)
     pending.replace(path)
 
 
+def property_line(key, value):
+    if isinstance(value, bool):
+        value = str(value).lower()
+    encoded = str(value).replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+    return f"{key}={encoded}\n"
+
+
 def write_properties(path, config):
-    def encode(value):
-        if isinstance(value, bool):
-            return str(value).lower()
-        return str(value).replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
-    atomic_write(path, "".join(f"{key}={encode(value)}\n" for key, value in sorted(config.items())))
+    atomic_write(path, "".join(property_line(key, value) for key, value in sorted(config.items())))
 
 
 class ReplayServer:
@@ -361,6 +364,11 @@ class ReplayServer:
 def digest(path):
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def check_c_asset(path):
+    if digest(path) != C_ASSET_SHA256:
+        raise ValueError(f"基準 C の SHA-256 が一致しません ({path})")
 
 
 def replay_source(root):
@@ -486,13 +494,13 @@ def measure(args, report, server, expected):
         atomic_write(report_path, json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2) + "\n")
 
     server.wait_ready()
-    baseline, baseline_time = server.run("C", {})
+    baseline, baseline_time = server.run("C", {"asset": args.c_asset})
     if baseline.keys() != expected:
         raise ValueError("再生入力と基準 C の文・配列の組が一致しません")
     paired = Paired(baseline)
     pool_endings = {item["surface"] for item in args.loaded_pool["candidates"]} if args.loaded_pool else ()
-    ordinary_units = ordinary.Ordinary(args.scenarios, C_ASSET, args.output, baseline, pool_endings)
-    entries["C"] = {"seconds": baseline_time, "config": {},
+    ordinary_units = ordinary.Ordinary(args.scenarios, args.c_asset, args.output, baseline, pool_endings)
+    entries["C"] = {"seconds": baseline_time, "config": {"asset": str(args.c_asset)},
                     **evaluate_model(paired, ordinary_units, "C", baseline)}
     report["manual_diagnostics"] = {
         "method": "手入力を実際に再生し、連続する直接ひらがな入力の各区間と、"
@@ -503,8 +511,10 @@ def measure(args, report, server, expected):
 
     def evaluate(label, config, *, replay=server, asset=None, trial_record=None):
         replay_config = config
-        if asset is not None:
-            replay_config = dict(config, asset=asset["path"])
+        if isinstance(config, dict):
+            replay_config = {"asset": args.c_asset, **config}
+            if asset is not None:
+                replay_config["asset"] = asset["path"]
         rows, seconds = replay.run(label, replay_config)
         if rows.keys() != expected:
             raise ValueError(f"再生入力と再生結果の文・配列の組が一致しません ({label})")
@@ -533,13 +543,22 @@ def measure(args, report, server, expected):
             if args.candidate_asset is not None:
                 shutil.copyfile(args.candidate_asset, args.output / SELECTION_ASSET)
             copied = args.output / "selected_candidate.properties"
-            atomic_write(copied, args.candidate.read_text(encoding="utf-8"))
+            original = args.candidate.read_bytes()
+            atomic_write(copied, original)
             candidate_asset = frozen_asset(copied)
             if digest(copied) != report["inputs"]["candidate"]["sha256"]:
                 raise ValueError("test で使用する設定の SHA-256 が計測開始時と一致しません")
             if candidate_asset is not None and digest(candidate_asset) != report["inputs"]["candidate_asset"]["sha256"]:
                 raise ValueError("test で使用する語彙の SHA-256 が計測開始時と一致しません")
-            evaluate("selected_candidate", copied)
+            if candidate_asset is None:
+                try:
+                    # 選定済み設定の末尾に継続行があっても追加の設定を独立させます。
+                    atomic_write(copied, original + b"\n\n" + property_line("asset", args.c_asset).encode("utf-8"))
+                    evaluate("selected_candidate", copied)
+                finally:
+                    atomic_write(copied, original)
+            else:
+                evaluate("selected_candidate", copied)
         report["complete"] = True
         save()
         return
@@ -636,6 +655,7 @@ def main():
     parser.add_argument("--study-workers", type=int, default=1, help="同時に稼働させる再生 JVM の数")
     parser.add_argument("--timeout", type=float, default=1800, help="リプレイの要求ごとの制限時間（秒）")
     parser.add_argument("--pool", type=Path, help="探索対象の固定した広い連語候補集合")
+    parser.add_argument("--c-asset", type=Path, required=True, help="基準 C の #77 の同梱資産")
     parser.add_argument("--prior-asset", type=Path, help="e62b934 の同梱資産")
     parser.add_argument("--learned", type=Path, default=HERE / "search-learned.json")
     parser.add_argument("--candidate", type=Path, help="選定済みの設定ファイル（test 専用）")
@@ -651,7 +671,7 @@ def main():
         parser.error("A の計測には --prior-asset が必要です")
     if args.candidate and (args.phase != "test" or args.baseline_only):
         parser.error("--candidate は test でのみ指定できます")
-    for name in ("scenarios", "dictionary", "prior_asset", "learned", "candidate", "pool"):
+    for name in ("scenarios", "dictionary", "c_asset", "prior_asset", "learned", "candidate", "pool"):
         path = getattr(args, name)
         if path is not None:
             if not path.is_file():
@@ -666,17 +686,20 @@ def main():
     if args.pool is None and not args.baseline_only and not args.fixed_only:
         parser.error("探索と最終評価には --pool が必要です")
     try:
+        check_c_asset(args.c_asset)
         args.loaded_pool = inventory.load_pool(args.pool) if args.pool is not None else None
+        if args.loaded_pool is not None and args.loaded_pool["base_sha256"] != C_ASSET_SHA256:
+            raise ValueError("基準 C と連語候補の SHA-256 が一致しません")
         args.candidate_asset = frozen_asset(args.candidate) if args.candidate is not None else None
         if args.phase == "tune" and not args.baseline_only and not args.fixed_only:
-            args.asset_factory = inventory.AssetFactory(C_ASSET, args.loaded_pool, prior_path=args.prior_asset)
+            args.asset_factory = inventory.AssetFactory(args.c_asset, args.loaded_pool, prior_path=args.prior_asset)
     except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     if next(args.output.iterdir(), None) is not None:
         parser.error(f"空の出力ディレクトリを指定します {args.output}")
-    inputs = {"scenarios": args.scenarios, "dictionary": args.dictionary, "asset_c": C_ASSET,
+    inputs = {"scenarios": args.scenarios, "dictionary": args.dictionary, "asset_c": args.c_asset,
               "ranker_patch": HERE / "ranker.patch", "search": Path(__file__),
               "ordinary": HERE / "ordinary.py",
               "replay_script": HERE / "replay.sh", "replay": HERE / "SentenceReplay.kt",

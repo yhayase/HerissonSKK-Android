@@ -125,15 +125,24 @@ def main():
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--jvm", type=Path, help="同じ入力・条件の JVM 出力ディレクトリー")
     parser.add_argument("--port", type=int, default=5576)
-    parser.add_argument("--model", default="C")
+    parser.add_argument("--model", default="bundled")
     parser.add_argument("--config", type=Path, help="実験用の順位設定（Properties 形式）")
     parser.add_argument("--asset", type=Path, help="実験設定で参照する予測用の資産")
     parser.add_argument("--scenario", choices=("fresh", "seeded", "learning"), default="seeded")
     args = parser.parse_args()
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", args.model) or bool(args.config) != (args.model != "C"):
-        parser.error("C 以外は --model と --config を同時に指定してください")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", args.model) or bool(args.config) != (args.model != "bundled"):
+        parser.error("実験モデルには --model と --config を同時に指定してください")
     if args.asset and not args.config:
         parser.error("--asset は --config と同時に指定してください")
+    if args.model == "C":
+        if args.asset is None:
+            parser.error("基準 C には --asset で #77 の同梱資産を指定してください")
+        expected = json.loads((HERE / "selection.json").read_text(encoding="utf-8"))["cAssetSha256"]
+        try:
+            if sha256(args.asset) != expected:
+                parser.error("基準 C の SHA-256 が一致しません")
+        except OSError as error:
+            parser.error(str(error))
     if args.port < 5554 or args.port > 5584 or args.port % 2:
         parser.error("--port に 5554 から 5584 までの偶数を指定してください")
     spec = importlib.util.spec_from_file_location("pinned_e2e", ROOT / "scripts/run-pinned-android-e2e.py")

@@ -371,7 +371,7 @@
 +
 +        @JvmStatic
 +        fun loadExperiment(config: File?): ScreenPredictionRanker {
-+            val configuration = ScreenPredictionExperiment(config)
++            val configuration = ScreenPredictionExperiment(config, production = config == null)
 +            val asset = configuration.asset?.inputStream()?.use(::read) ?: experimentBase
 +            return ScreenPredictionRanker(asset.words, asset.ids, asset.transitions, configuration)
 +                .also { experimentRanker = it }

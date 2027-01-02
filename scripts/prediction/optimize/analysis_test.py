@@ -232,7 +232,7 @@ class AnalysisTest(unittest.TestCase):
             write_asset(asset)
             tune = self.make_run(root, "tune", asset)
             test = self.make_run(root, "test", asset, tune / "selection.properties")
-            summary = analysis.analyze(tune, test, None, None, asset)
+            summary = analysis.analyze(tune, test, None, None, None)
             alternative = summary["test"]["models"]["A"]
             self.assertAlmostEqual(alternative["overall_savings_vs_c_fraction"], -0.2)
             self.assertEqual(alternative["overall_savings_vs_c_bootstrap_95"], [-0.2, -0.2])

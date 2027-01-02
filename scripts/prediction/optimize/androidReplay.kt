@@ -33,7 +33,7 @@ class AndroidSentenceReplayTest {
         require(hash == "d3ff9ed7f6b614cda8fff11faedb509fe8ce9892e8412eb04f1e0883743327ff") {
             "SKK-JISYO.L の SHA-256 が一致しません"
         }
-        val settings = if (model == "C") null else asset("settings.properties").also { file ->
+        val settings = if (model == "bundled") null else asset("settings.properties").also { file ->
             val properties = Properties()
             file.reader(Charsets.UTF_8).use { properties.load(it) }
             if (arguments.getString("asset") == "true") {
@@ -47,8 +47,7 @@ class AndroidSentenceReplayTest {
         }
         val ranker = ScreenPredictionRanker::class.java
         val load = ranker.methods.firstOrNull { it.name == "loadExperiment" && it.parameterCount == 1 }
-        val layout = ranker.methods.firstOrNull { it.name == "setExperimentQwerty" && it.parameterCount == 1 }
-        check(settings == null || load != null && layout != null) { "実験用の予測順位パッチが必要です" }
+        check(settings == null || load != null) { "実験用の予測順位パッチが必要です" }
         load?.invoke(null, settings)
         val sentences = readReplaySentences(input)
         // Android の View と InputConnection をメインスレッドで作成します。
@@ -57,7 +56,7 @@ class AndroidSentenceReplayTest {
             evaluated = runCatching {
                 SentenceReplay(context, official, personal).use { replay ->
                     replay.evaluate(sentences, model, scenario, work.resolve("results.tsv"),
-                        work.resolve("results.trace.tsv")) { layout?.invoke(null, it) }
+                        work.resolve("results.trace.tsv"))
                 }
             }
         }

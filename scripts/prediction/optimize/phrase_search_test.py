@@ -41,6 +41,7 @@ class MainTest(unittest.TestCase):
                 with (
                     self.subTest(early=early),
                     patch.object(sys, "argv", argv),
+                    patch.object(search, "C_ASSET_SHA256", search.digest(input_file)),
                     patch.object(phrase_search.inventory, "load_fixed_pool", return_value={"candidates": []}),
                     patch.object(phrase_search.inventory, "AssetFactory"),
                     patch.object(search, "ReplayServer", return_value=server),

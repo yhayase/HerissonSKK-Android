@@ -390,7 +390,7 @@ class AssetFactory:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base", type=Path, default=screen.ASSET, help="基準 C の配布資産")
+    parser.add_argument("--base", type=Path, required=True, help="基準 C の配布資産")
     parser.add_argument("--kwdlc", type=Path, required=True, help="京都大学ウェブ文書リードコーパスの展開先")
     parser.add_argument("--chat", type=Path, required=True, help="RealPersonaChat の展開先")
     parser.add_argument("--output", type=Path, required=True, help="候補の集計 JSON の新規生成先")
