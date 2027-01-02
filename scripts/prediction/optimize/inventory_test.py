@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -14,27 +15,71 @@ def model(words, transitions):
     return gzip.compress(data, mtime=0)
 
 
-class InventoryTest(unittest.TestCase):
-    def test_counts_all_overlapping_hiragana_substrings_at_each_length(self):
-        long = "あいうえおかきくけこ"
-        lines = ["ああああ", long, "読んであ", "あ\tあ", "あ。あ"]
-        pool = {entry["surface"]: entry for entry in inventory.count_substrings(lines, {"読んで"})}
+def segment(words_by_line):
+    def token_spans(lines):
+        for raw in lines:
+            line = raw.decode()
+            end = 0
+            spans = []
+            for word in words_by_line[line]:
+                start = line.index(word, end)
+                end = start + len(word)
+                spans.append((start, end, word))
+            yield spans
+    return token_spans
 
+
+class InventoryTest(unittest.TestCase):
+    def test_formats_utf8_offsets_with_skipped_whitespace_and_empty_lines(self):
+        output = "0\t3\tあ\n5\t11\tござ\nEOS\nEOS\n".encode()
+        with patch.object(inventory.subprocess, "run", return_value=SimpleNamespace(stdout=output)) as run:
+            spans = list(inventory.token_spans(["あ \tござ".encode(), b""]))
+        self.assertEqual([[(0, 1, "あ"), (3, 5, "ござ")], []], spans)
+        self.assertEqual("あ \tござ\n\n".encode(), run.call_args.kwargs["input"])
+
+    def test_counts_overlaps_at_word_boundaries_and_raw_initials(self):
+        full = "こちらこそありがとうございました"
+        words = {
+            full: ("こちら", "こそ", "ありがとう", "ござい", "まし", "た"),
+            "たたたた": ("た", "た", "た", "た"),
+            "読んでたた": ("読ん", "で", "た", "た"),
+            "た漢た": ("た", "漢", "た"),
+            "た。た": ("た", "。", "た"),
+            "た \tた": ("た", "た"),
+            "た": ("た",),
+        }
+        with (patch.object(inventory, "token_spans", side_effect=segment(words)),
+              patch.object(inventory, "MIN_PHRASE_COUNT", 1)):
+            rows, initials, extracted = inventory.count_phrases([*words, "た"], {"読んで"})
+        pool = {entry["surface"]: entry for entry in rows}
+        self.assertIn(full, pool)
+        self.assertIn("こちらこそありがとうございまし", pool)
+        for missing in ("こちら", "ちらこそありがとうございました", "こちらこ", "た", "たたたたた"):
+            self.assertNotIn(missing, pool)
+        self.assertEqual(15, initials["た"])
+        self.assertEqual(4, pool["たた"]["count"])
+        self.assertEqual(4 / 15, pool["たた"]["association"])
+        self.assertEqual(2, pool["たたた"]["count"])
+        self.assertEqual(1, pool["たたたた"]["count"])
         self.assertEqual({
-            "surface": long, "count": 1, "association": 0.1, "successors": {},
-        }, pool[long])
-        self.assertEqual(10, pool["あ"]["count"])
-        self.assertEqual(1.0, pool["あ"]["association"])
-        self.assertEqual(3, pool["ああ"]["count"])
-        self.assertEqual(0.3, pool["ああ"]["association"])
-        self.assertEqual(2, pool["あああ"]["count"])
-        self.assertEqual(1, pool["ああああ"]["count"])
-        self.assertEqual({
-            "a:読んで": 1, "s:あ": 3, "s:ああ": 2, "s:あああ": 1, "s:で": 1, "s:んで": 1,
-        }, pool["あ"]["successors"])
-        self.assertEqual({"s:あ": 2, "s:ああ": 1}, pool["ああ"]["successors"])
-        self.assertEqual({"s:うえお": 1, "s:えお": 1, "s:お": 1}, pool["かきくけこ"]["successors"])
-        self.assertNotIn("読んであ", pool)
+            "a:読んで": 1, "s:た": 2, "s:たた": 1, "s:で": 1, "s:んで": 1,
+        }, pool["たた"]["successors"])
+        self.assertEqual(extracted, len(pool))
+
+    def test_applies_count_and_probability_thresholds_to_fixed_pool(self):
+        words = {
+            "あし": ("あ", "し"),
+            "あ": ("あ",),
+            "いし": ("い", "し"),
+            "い": ("い",),
+            "うし": ("う", "し"),
+        }
+        lines = ["あし"] * 5 + ["あ"] * 9_995 + ["いし"] * 5 + ["い"] * 9_996 + ["うし"] * 4
+        with patch.object(inventory, "token_spans", side_effect=segment(words)):
+            rows, initials, extracted = inventory.count_phrases(lines, set())
+        self.assertEqual([{"surface": "あし", "count": 5, "association": 0.0005, "successors": {}}], rows)
+        self.assertEqual({"あ": 10_000}, initials)
+        self.assertEqual(3, extracted)
 
     def test_fit_manifest_identifies_raw_documents_in_both_sources(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(inventory, "HERE", Path(directory)):
@@ -61,14 +106,23 @@ class InventoryTest(unittest.TestCase):
             stock = ("あい", "あい")
             base.write_bytes(model({stock: ("hira", 1, 0)}, {"a:読んで": {stock: 1}}))
 
-            result = inventory.build_pool(base, kwdlc, chat)
+            words = {
+                "読んでああ。": ("読ん", "で", "あ", "あ", "。"),
+                "あああ": ("あ", "あ", "あ"),
+                "あ": ("あ",),
+            }
+            self.enterContext(patch.object(inventory, "token_spans", side_effect=segment(words)))
+            self.enterContext(patch.object(inventory, "MIN_PHRASE_COUNT", 1))
+            self.enterContext(patch.object(inventory, "PHRASE_COUNT", 4))
+            result = inventory.build_pool(base, kwdlc, chat, fixed_phrases=True)
             path = root / "pool.json"
             path.write_text(json.dumps(result), encoding="utf-8")
-            self.assertEqual(result, inventory.load_pool(path))
+            self.assertEqual(result, inventory.load_fixed_pool(path))
             self.assertEqual(2, result["fit_document_count"])
             pool = {entry["surface"]: entry for entry in result["candidates"]}
             self.assertNotIn("はずれ", pool)
-            self.assertEqual(7, pool["あ"]["count"])
+            self.assertEqual({"あ": 7, "で": 1}, result["initial_counts"])
+            self.assertNotIn("あ", pool)
             self.assertEqual(3, pool["ああ"]["count"])
             self.assertEqual(1, pool["ああ"]["successors"]["a:読んで"])
             self.assertEqual(1, pool["あああ"]["count"])
@@ -77,13 +131,21 @@ class InventoryTest(unittest.TestCase):
             result["candidates"][0]["association"] = 0.2
             path.write_text(json.dumps(result), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "確率"):
-                inventory.load_pool(path)
+                inventory.load_fixed_pool(path)
+
+            legacy = inventory.build_pool(base, kwdlc, chat)
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            self.assertEqual(legacy, inventory.load_pool(path))
+            with self.assertRaisesRegex(ValueError, "形式"):
+                inventory.load_fixed_pool(path)
+            legacy_counts = {entry["surface"]: entry["count"] for entry in legacy["candidates"]}
+            self.assertEqual(7, legacy_counts["あ"])
 
             (root / inventory.EXCLUDED_MANIFESTS[0]).write_text(
                 f"doc_sha256\n{inventory.corpus.text_digest('chat-00001')}\n", encoding="ascii",
             )
             with self.assertRaisesRegex(ValueError, "重複"):
-                inventory.build_pool(base, kwdlc, chat)
+                inventory.build_pool(base, kwdlc, chat, fixed_phrases=True)
 
 
 class AssetFactoryTest(unittest.TestCase):
@@ -92,7 +154,6 @@ class AssetFactoryTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.context = "s:でき"
-        self.short = "あ"
         self.long = "できるかもしれません"
         self.stock = "ます", "ます"
         self.words = {self.stock: ("aux", 50, 7), ("に", "に"): ("particle", 30, 0)}
@@ -108,12 +169,11 @@ class AssetFactoryTest(unittest.TestCase):
             ("ました", "ました"): ("chunk", 3_000, 0),
         }, self.transitions))
         self.pool = {
+            "version": inventory.FIXED_POOL_VERSION,
             "base_sha256": hashlib.sha256(self.base.read_bytes()).hexdigest(),
             "candidates": [
-                {"surface": self.short, "count": 10, "association": 1.0, "successors": {}},
                 {"surface": self.long, "count": 6, "association": 0.5, "successors": {self.context: 3}},
-                {"surface": "でした", "count": 9, "association": 0.25, "successors": {self.context: 9}},
-                {"surface": "ました", "count": 3, "association": 0.6, "successors": {self.context: 3}},
+                {"surface": "ました", "count": 6, "association": 0.5, "successors": {self.context: 3}},
                 {"surface": "ます", "count": 6, "association": 0.5, "successors": {self.context: 6}},
             ],
         }
@@ -121,25 +181,22 @@ class AssetFactoryTest(unittest.TestCase):
     def factory(self):
         return inventory.AssetFactory(self.base, self.pool, prior_path=self.prior)
 
-    def config(self, *, count=6, probability=0.5, transition=2, scale=0.5):
+    def config(self, *included, transition=2, scale=0.5):
         return {
-            "inventoryMinCount": count,
-            "inventoryMinProbability": probability,
             "inventoryTransitionMinCount": transition,
             "inventoryTransitionScale": scale,
+            **{"phrase_" + entry["surface"]: entry["surface"] in included for entry in self.pool["candidates"]},
         }
 
-    def test_only_frequency_and_probability_select_chunks_including_single_and_long(self):
+    def test_equal_frequency_and_probability_allow_independent_selection(self):
         factory = self.factory()
-        self.assertEqual((10, 9), (factory.max_count, factory.max_transition_count))
         path = self.root / "selected.gz"
-        stats = factory.write(path, self.config())
-        self.assertEqual([self.short, self.long, "ます"], stats["chunks"])
+        stats = factory.write(path, self.config(self.long, "ます"))
+        self.assertEqual([self.long, "ます"], stats["chunks"])
         self.assertEqual(["です", "ました"], stats["removed_chunks"])
         words, transitions = inventory.screen.read_base(path)
         self.assertEqual({
             **self.words,
-            (self.short, self.short): ("chunk", 10, 0),
             (self.long, self.long): ("chunk", 6, 0),
             self.stock: ("chunk", 6, 7),
         }, words)
@@ -147,15 +204,22 @@ class AssetFactoryTest(unittest.TestCase):
             {self.context: {self.stock: 3, ("に", "に"): 1, (self.long, self.long): 2}}, transitions,
         )
 
+    def test_false_preserves_existing_word_and_transition_when_another_phrase_is_true(self):
+        path = self.root / "selected.gz"
+        self.factory().write(path, self.config(self.long))
+        words, transitions = inventory.screen.read_base(path)
+        self.assertEqual(self.words[self.stock], words[self.stock])
+        self.assertEqual(self.transitions[self.context][self.stock], transitions[self.context][self.stock])
+
     def test_transition_threshold_and_scale_change_only_transitions(self):
         factory = self.factory()
         high = self.root / "high.gz"
         off = self.root / "off.gz"
         for path, config in (
-            (high, self.config(transition=5, scale=2)),
-            (off, self.config(transition=1, scale=0)),
+            (high, self.config(self.long, "ます", transition=5, scale=2)),
+            (off, self.config(self.long, "ます", transition=1, scale=0)),
         ):
-            self.assertEqual([self.short, self.long, "ます"], factory.write(path, config)["chunks"])
+            self.assertEqual([self.long, "ます"], factory.write(path, config)["chunks"])
         high_words, high_transitions = inventory.screen.read_base(high)
         off_words, off_transitions = inventory.screen.read_base(off)
         self.assertEqual(high_words, off_words)
@@ -164,9 +228,36 @@ class AssetFactoryTest(unittest.TestCase):
 
     def test_empty_selection_restores_stock_asset(self):
         path = self.root / "empty.gz"
-        stats = self.factory().write(path, self.config(count=11))
+        stats = self.factory().write(path, self.config())
         self.assertEqual([], stats["chunks"])
         self.assertEqual(self.prior.read_bytes(), path.read_bytes())
+
+    def test_requires_explicit_boolean_for_each_phrase(self):
+        path = self.root / "invalid.gz"
+        config = self.config()
+        config.pop("phrase_" + self.long)
+        with self.assertRaises(KeyError):
+            self.factory().write(path, config)
+        config["phrase_" + self.long] = 1
+        with self.assertRaisesRegex(ValueError, "真偽値"):
+            self.factory().write(path, config)
+        self.assertFalse(path.exists())
+
+    def test_legacy_pool_retains_shared_thresholds(self):
+        self.pool["version"] = inventory.POOL_VERSION
+        self.pool["candidates"][1]["count"] = 5
+        factory = self.factory()
+        self.assertEqual((6, 6), (factory.max_count, factory.max_transition_count))
+        path = self.root / "legacy.gz"
+        stats = factory.write(path, {
+            "inventoryMinCount": 6, "inventoryMinProbability": 0.5,
+            "inventoryTransitionMinCount": 1, "inventoryTransitionScale": 0,
+        })
+        self.assertEqual([self.long, "ます"], stats["chunks"])
+
+    def test_missing_prior_requires_an_explicit_asset(self):
+        with self.assertRaisesRegex(ValueError, "--prior-asset"):
+            inventory.AssetFactory(self.base, self.pool)
 
     def test_candidates_are_tied_to_reference_asset_with_sha256(self):
         self.pool["base_sha256"] = "0" * 64
