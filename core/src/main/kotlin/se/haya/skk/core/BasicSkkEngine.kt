@@ -284,6 +284,7 @@ class BasicSkkEngine(
         ((List<DictionaryCandidate>, Int, Boolean, Boolean) -> TouchCandidatePageMeasurement)? = null,
     private val physicalPredictionPageCapacityProvider: ((List<DictionaryCandidate>, Int) -> Int?)? = null,
     initialMode: InputMode = InputMode.HIRAGANA,
+    private val predictionQwerty: () -> Boolean = { false },
 ) {
     constructor(dictionary: BasicSkkDictionary) : this(dictionary, RegistrationPolicy())
 
@@ -635,11 +636,11 @@ class BasicSkkEngine(
             commonReading = idle?.direct == true || touchReading,
             alternativePrefixes = prefixes.drop(1),
             limit = PREDICTION_BATCH_SIZE,
-            screen = idleScreen ?: screenContext?.takeIf { !abbrev }?.let {
+            screen = (idleScreen ?: screenContext?.takeIf { !abbrev }?.let {
                 ScreenPredictionQuery(it, buffer.text + romanizer.pending,
                     alternativePrefixes = prefixes.takeIf { romanizer.pending.isNotEmpty() }.orEmpty(),
                     options = predictionOptions)
-            },
+            })?.copy(qwerty = physicalPrediction || predictionQwerty()),
         )
         val key = PredictionDemandKey(query, fallback, mode, readingStartMode, phase, predictionDemandEpoch, physicalPrediction)
         if (predictionDemand.key != key) {

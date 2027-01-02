@@ -18,6 +18,39 @@ import se.haya.skk.core.romaji.RomanRuleSet
 import se.haya.skk.core.romaji.RomajiRule
 
 class ScreenPredictionRankerTest {
+    @Test fun `個人履歴のない文脈でも語彙の遷移回数で候補の順位を変更する`() {
+        val model = model(
+            "L\tあ\t亜\tkanji\t1\t0",
+            "L\tあ\t阿\tkanji\t1\t0",
+            "T\ta:直前\tあ\t阿\t9",
+        )
+        val query = ScreenPredictionQuery(ScreenPredictionContext().afterCommit("直前"), "あ")
+        assertEquals(listOf("阿", "亜"), model.rank(query).items.map { it.surface })
+        val withoutContext = query.copy(options = query.options.copy(context = false))
+        assertEquals(listOf("亜", "阿"), model.rank(withoutContext).items.map { it.surface })
+    }
+
+    @Test fun `配列を切り替えると同じ読みでも推定キー数に応じて候補順が変わる`() {
+        val model = model(
+            "L\tあいう\tあいう\thira\t8\t0",
+            "L\tあか\t赤\tkanji\t8\t0",
+        )
+        val dictionary = QueryRecorder(model)
+        var qwerty = false
+        val engine = BasicSkkEngine(dictionary, RegistrationPolicy(), predictionQwerty = { qwerty })
+        engine.dispatch(BasicSkkAction.SetTouchPrediction(true))
+        val context = ScreenPredictionContext()
+        engine.configureScreenPrediction(context, ScreenPredictionQuery(context, "あ", direct = true))
+
+        fun suggestions() = engine.dispatch(BasicSkkAction.RefreshPrediction).view.prediction!!
+            .items.map { it.committedText }
+
+        assertEquals(listOf("赤", "あいう"), suggestions())
+        qwerty = true
+        assertEquals(listOf("あいう", "赤"), suggestions())
+        assertEquals(listOf(false, true), dictionary.queries.map { it.qwerty })
+    }
+
     @Test fun `追記だけが参照する接尾辞の履歴で既存の補完順を変えない`() {
         val model = model(
             "L\tか\t仮\tkanji\t1\t0",
@@ -35,7 +68,7 @@ class ScreenPredictionRankerTest {
             model.rankIndexed(query, emptyMap(), HistoryIndex(history).view).items.map { it.surface })
     }
 
-    @Test fun `直接入力の接続候補は完全一致の辞書候補を保ち接尾辞から最初のページに出す`() {
+    @Test fun `直接入力の接続候補は完全一致の辞書候補と読みの補完の後に表示する`() {
         val model = model(
             "L\tき\t奇\tkanji\t200\t0",
             "L\tき\t機\tkanji\t300\t0",
@@ -43,9 +76,11 @@ class ScreenPredictionRankerTest {
             "L\tました\tました\tchunk\t20\t0",
             "L\tます\tます\tchunk\t20\t0",
             "L\tません\tません\tchunk\t20\t0",
-            "T\ts:でき\tました\tました\t20",
-            "T\ts:でき\tます\tます\t15",
-            "T\ts:でき\tません\tません\t10",
+            "T\ts:ができ\tました\tました\t20",
+            "T\ts:ができ\tます\tます\t15",
+            "T\ts:ができ\tません\tません\t10",
+            "T\ts:でき\tました\tました\t8",
+            "T\ts:でき\tます\tます\t7",
         )
         val context = ScreenPredictionContext().afterCommit("用意").afterDirectKana("がで")
         val query = ScreenPredictionQuery(context, "き", direct = true)
@@ -53,10 +88,14 @@ class ScreenPredictionRankerTest {
         val sources = mapOf("き" to listOf(protected))
         val endings = setOf("ました", "ます", "ません")
         assertEquals(listOf("ができ", "でき", "き"), query.prefixes)
-        val first = model.rank(query, sources).page(0, 4)
-        assertSame(protected, first.first().skk)
-        assertEquals(endings, first.drop(1).map { it.surface }.toSet())
-        assertTrue(first.drop(1).all { it.replaceLength == 0 })
+        val ranked = model.rank(query, sources).items
+        assertSame(protected, ranked.first().skk)
+        assertTrue(ranked.take(4).all { it.replaceLength == 1 })
+        assertEquals(endings, ranked.drop(4).map { it.surface }.toSet())
+        assertTrue(ranked.drop(4).all { it.replaceLength == 0 })
+        val weak = model.rank(query.copy(context = ScreenPredictionContext().afterDirectKana("で")), sources).items
+        assertTrue(weak.take(4).none { it.replaceLength == 0 })
+        assertEquals(listOf("ました"), weak.drop(4).filter { it.replaceLength == 0 }.map { it.surface })
         val partial = query.copy(context = context.afterDirectKana("き"), typed = "ま")
         val completions = model.rank(partial).items
         assertEquals(endings, completions.map { it.surface }.toSet())
@@ -71,15 +110,46 @@ class ScreenPredictionRankerTest {
         assertTrue(model.rank(pending, sources).items.none { it.surface in endings })
     }
 
+    @Test fun `2文字の接続候補は回数と割合の両方を満たし3文字では回数を満たせば表示する`() {
+        val model = model(
+            "L\tか\t蚊\tkanji\t1\t0",
+            "L\tました\tました\tchunk\t20\t0",
+            "T\ts:ができ\tか\t蚊\t1000",
+            "T\ts:ができ\tました\tました\t2",
+            "T\ts:でき\tか\t蚊\t793",
+            "T\ts:でき\tました\tました\t8",
+            "T\ts:みた\tか\t蚊\t792",
+            "T\ts:みた\tました\tました\t8",
+        )
+        fun continuations(before: String, typed: String) = model.rank(
+            ScreenPredictionQuery(ScreenPredictionContext().afterDirectKana(before), typed, direct = true),
+        ).items.filter { it.replaceLength == 0 }.map { it.surface }
+
+        assertEquals(listOf("ました"), continuations("がで", "き"))
+        assertTrue(continuations("で", "き").isEmpty())
+        assertEquals(listOf("ました"), continuations("み", "た"))
+    }
+
+    @Test fun `同梱モデルは直接入力のできからできますとできましたを補完する`() {
+        val context = ScreenPredictionContext().afterDirectKana("で")
+        for (qwerty in listOf(false, true)) {
+            val query = ScreenPredictionQuery(context, "き", direct = true, qwerty = qwerty)
+            val results = asset.rank(query).items
+            assertEquals("できます", results.first().surface)
+            assertEquals(2, results.first().replaceLength)
+            assertEquals(2, results.single { it.surface == "できました" }.replaceLength)
+        }
+    }
+
     @Test fun `接続候補と補完で確定本文が重複する場合は長い読みの候補を残す`() {
         val model = model(
             "L\tしました\tしました\tchunk\t20\t0",
             "L\tました\tました\tchunk\t20\t0",
             "T\ts:い\tました\tました\t1",
-            "T\ts:し\tました\tました\t25",
-            "T\ts:ま\tました\tました\t25",
+            "T\ts:にし\tました\tました\t25",
+            "T\ts:にま\tました\tました\t25",
         )
-        val context = ScreenPredictionContext()
+        val context = ScreenPredictionContext().afterCommit("に")
         val query = ScreenPredictionQuery(context, "し", direct = true)
         val source = skk("しました", "しました")
         val result = model.rank(query, mapOf("し" to listOf(source))).items.single()
@@ -190,13 +260,13 @@ class ScreenPredictionRankerTest {
     }
 
     @Test
-    fun shippedAssetMatchesLabForContextAndSentenceBoundary() {
+    fun `同梱モデルは文脈と文の区切りに応じて候補順を変える`() {
         val flower = ScreenPredictionContext().afterCommit("花")
         val context = asset.rank(ScreenPredictionQuery(flower))
         assertEquals(listOf("の", "を", "が", "は"), context.page(0, 4).map { it.surface })
         assertEquals(ScreenPredictionZeroKind.CONTEXT, context.zeroKind)
         val prefix = asset.rank(ScreenPredictionQuery(flower, "の"))
-        assertEquals(listOf("の", "ので", "のに", "之"), prefix.page(0, 4).map { it.surface })
+        assertEquals(listOf("の", "のです", "のお", "のか"), prefix.page(0, 4).map { it.surface })
         assertNull(prefix.zeroKind)
         assertEquals(ScreenPredictionZeroKind.OPENING, asset.rank(ScreenPredictionQuery(ScreenPredictionContext())).zeroKind)
 
@@ -356,10 +426,8 @@ class ScreenPredictionRankerTest {
     @Test
     fun `記録を無効にしても文頭と直前の語と接尾辞の履歴を文脈設定に従って使う`() {
         val model = model(
-            "L\tあ\t亜\tkanji\t8\t40",
+            "L\tあ\t亜\tkanji\t2\t40",
             "L\tあ\t阿\tkanji\t1\t1",
-            "T\ta:前の語\tあ\t亜\t32",
-            "T\ts:前の語\tあ\t亜\t32",
         )
         val previous = ScreenPredictionContext().afterCommit("前の語")
         val options = PredictionOptions.EXTENDED.copy(learning = false)
@@ -371,8 +439,9 @@ class ScreenPredictionRankerTest {
 
         assertEquals("亜", model.rank(opening, history = listOf(pairHistory, suffixHistory)).items.first().surface)
         assertEquals("阿", model.rank(opening, history = listOf(openingHistory)).items.first().surface)
-        assertEquals("亜", model.rank(continuation, history = listOf(openingHistory, pairHistory)).items.first().surface)
-        assertEquals("亜", model.rank(continuation, history = listOf(openingHistory, suffixHistory)).items.first().surface)
+        assertEquals("亜", model.rank(continuation, history = listOf(openingHistory)).items.first().surface)
+        assertEquals("阿", model.rank(continuation, history = listOf(openingHistory, pairHistory)).items.first().surface)
+        assertEquals("阿", model.rank(continuation, history = listOf(openingHistory, suffixHistory)).items.first().surface)
         assertEquals("阿", model.rank(continuation, history = listOf(pairHistory, suffixHistory)).items.first().surface)
         val withoutContext = continuation.copy(options = continuation.options.copy(context = false))
         assertEquals("亜", model.rank(withoutContext, history = listOf(pairHistory, suffixHistory)).items.first().surface)
@@ -403,9 +472,9 @@ class ScreenPredictionRankerTest {
             "L\tあ\t亜\tkanji\t100\t0",
             "L\tい\t位\tkanji\t4\t0",
             "L\tう\t雨\tkanji\t100\t0",
-            "T\ta:𠮷\tあ\t亜\t15",
+            "T\ta:𠮷\tあ\t亜\t3",
             "T\ta:𠮷\tい\t位\t3",
-            "T\ta:𠮷\tう\t雨\t31",
+            "T\ta:𠮷\tう\t雨\t15",
             "T\ts:た𠮷\tい\t位\t31",
             "T\ts:𠮷\tい\t位\t7",
         )

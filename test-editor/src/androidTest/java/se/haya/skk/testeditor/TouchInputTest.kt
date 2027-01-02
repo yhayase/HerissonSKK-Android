@@ -151,9 +151,10 @@ class TouchInputTest {
             awaitText(editor, "あくまで")
             awaitNoComposition(editor)
 
+            val beforeHana = firstTouchableCandidate()
             touchRomaji("Hana")
             awaitText(editor, "あくまではな")
-            tap("花")
+            tapAcrossPredictionPages("花", beforeHana)
             awaitText(editor, "あくまで花")
             awaitNoComposition(editor)
             val beforeN = firstTouchableCandidate()

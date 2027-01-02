@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""固定した入力から画面予測データを再生成し、HEAD の同梱データと照合します。"""
+"""固定した原文から採用済みの画面予測データを再生成し、同梱データと照合します。"""
 
 import argparse
-import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -12,10 +12,13 @@ import zlib
 
 if __package__:
     from .build_screen_asset import ASSET, ROOT, SOURCE_DIR
+    from .extend_screen_asset import check_hash
 else:
-    from build_screen_asset import ASSET, ROOT, SOURCE_DIR
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from prediction.build_screen_asset import ASSET, ROOT, SOURCE_DIR
+    from prediction.extend_screen_asset import check_hash
 
-BASE_COMMIT = "e7426a70e3bcb1680626de855ef687ab26abc564"
+SELECTION = SOURCE_DIR / "optimize" / "selection.json"
 
 
 def git_asset(revision):
@@ -24,43 +27,59 @@ def git_asset(revision):
         cwd=ROOT, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, capture_output=True,
     )
     if result.returncode:
-        hint = "--base に基礎資産を指定してください" if revision == BASE_COMMIT else "配布データを含む版を取得してください"
-        raise ValueError(f"Git の {revision} から資産を読み出せません。{hint}。")
+        raise ValueError(f"Git の {revision} から資産を読み出せません。固定版を含む履歴を取得してください。")
     return result.stdout
 
 
 def main():
+    # 旧版の連語生成も git_asset を使うため、実行時に読み込みます。
+    if __package__:
+        from .optimize.inventory import AssetFactory, load_fixed_pool
+    else:
+        from prediction.optimize.inventory import AssetFactory, load_fixed_pool
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--inputs", type=Path, required=True, help="NWC2010 の1.xz〜3.xzの保存先")
-    parser.add_argument("--ipadic", type=Path, required=True, help="EUC-JP 版 IPADIC の CSV 保存先")
+    parser.add_argument("--c-asset", type=Path, required=True, help="集計時の基準 C の配布資産")
+    parser.add_argument("--prior-asset", type=Path, required=True, help="連語追加前の基準 A の配布資産")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--pool", type=Path, help="集計済みの固定連語候補")
+    inputs.add_argument("--kwdlc", type=Path, help="京都大学ウェブ文書リードコーパスの展開先")
+    parser.add_argument("--chat", type=Path, help="RealPersonaChat の real_persona_chat ディレクトリー")
     parser.add_argument("--output-dir", type=Path, required=True, help="結果を保存する新規ディレクトリー")
-    parser.add_argument("--base", type=Path, help="青空文庫の基礎資産。省略時は Git の固定版を使用")
     args = parser.parse_args()
+    if (args.kwdlc is None) != (args.chat is None):
+        parser.error("--kwdlc と --chat を一緒に指定してください")
 
     try:
         args.output_dir.mkdir(parents=True)
         print(f"Python {platform.python_version()} / zlib {zlib.ZLIB_RUNTIME_VERSION}", flush=True)
-        expected = git_asset("HEAD")
-        base = args.base
-        if base is None:
-            base = args.output_dir / "base.tsv.gz"
-            base.write_bytes(git_asset(BASE_COMMIT))
-        katakana = args.output_dir / "katakana.tsv.gz"
-        output = args.output_dir / ASSET.name
-        for script, source, destination in (
-            ("extend_screen_asset.py", base, katakana),
-            ("extend_phrase_asset.py", katakana, output),
-        ):
+        selected = json.loads(SELECTION.read_text(encoding="utf-8"))
+        check_hash(args.c_asset, selected["cAssetSha256"])
+        check_hash(args.prior_asset, selected["priorAssetSha256"])
+        pool_path = args.pool
+        if pool_path is None:
+            pool_path = args.output_dir / "pool.json"
             subprocess.run(
-                [sys.executable, SOURCE_DIR / script, "--base", source, "--inputs", args.inputs,
-                 "--ipadic", args.ipadic, "--output", destination],
+                [sys.executable, SOURCE_DIR / "optimize" / "inventory.py", "--fixed-phrases",
+                 "--base", args.c_asset, "--kwdlc", args.kwdlc, "--chat", args.chat, "--output", pool_path],
                 check=True,
             )
-        print(f"IPADIC 2.7.0-20070801 (EUC-JP) / 基礎資産 {base}")
-        print(f"HEAD SHA-256 {hashlib.sha256(expected).hexdigest()}")
-        if output.read_bytes() != expected:
-            raise ValueError(f"HEAD の同梱データとバイト単位で一致しません [{output}]")
-        print(f"HEAD の同梱データとバイト単位で一致しました [{output}]")
+        check_hash(pool_path, selected["poolSha256"])
+        pool = load_fixed_pool(pool_path)
+        phrases = set(selected["selectedPhrases"])
+        surfaces = {entry["surface"] for entry in pool["candidates"]}
+        if len(phrases) != len(selected["selectedPhrases"]) or not phrases <= surfaces:
+            raise ValueError("収録連語の一覧に重複または候補外の連語があります")
+        config = {**selected["inventory"],
+                  **{f"phrase_{surface}": surface in phrases for surface in surfaces}}
+        output = args.output_dir / ASSET.name
+        result = AssetFactory(args.c_asset, pool, prior_path=args.prior_asset).write(output, config)
+        check_hash(output, selected["assetSha256"])
+        if output.read_bytes() != ASSET.read_bytes():
+            raise ValueError(f"同梱データとバイト単位で一致しません [{output}]")
+        print(f"ひらがな列 {len(result['chunks'])} 件、語彙 {result['words']} 件、"
+              f"文脈 {result['contexts']} 件、遷移 {result['transitions']} 件、{result['bytes']} バイト")
+        print(f"同梱データとバイト単位で一致しました（SHA-256 {result['sha256']}） [{output}]")
     except FileExistsError:
         parser.exit(1, f"新規ディレクトリーを指定してください [{args.output_dir}]\n")
     except (OSError, ValueError) as error:

@@ -88,6 +88,7 @@ class EditorSession(
     physicalPredictionPageCapacityProvider: ((List<DictionaryCandidate>, Int) -> Int?)? = null,
     private val predictionHistoryRecorder: ((PredictionHistoryEntry, String?, String?, Boolean) -> Unit)? = null,
     initialMode: InputMode = InputMode.HIRAGANA,
+    predictionQwerty: () -> Boolean = { false },
 ) {
     private var connection = connection
     private val editPortFactory = editPortFactory
@@ -130,7 +131,7 @@ class EditorSession(
         candidatePageCapacityProvider = candidatePageCapacityProvider,
         touchCandidatePageCapacityProvider = touchCandidatePageCapacityProvider,
         physicalPredictionPageCapacityProvider = physicalPredictionPageCapacityProvider,
-        initialMode = initialMode)
+        initialMode = initialMode, predictionQwerty = predictionQwerty)
     private var predictionPublication = predictionDictionary.predictionPublication
     private var conversionScopePublication = predictionDictionary.conversionScopePublication
     var view = BasicSkkView(null, null, null)
@@ -1444,6 +1445,15 @@ class EditorSession(
         configurePrediction(query)
         refreshPredictionStateOnly()
         schedulePredictionFirstPageGrowth(notifyPublished = true)
+    }
+
+    internal fun refreshPredictionLayout() {
+        if (!active || failed) return
+        advancePredictionInputRevision()
+        if (refreshPredictionStateOnly()) {
+            onStateChanged()
+            schedulePredictionFirstPageGrowth()
+        }
     }
 
     /** 辞書公開版の変更後に、現在の読みだけを新しい版へ問い合わせ直します。 */

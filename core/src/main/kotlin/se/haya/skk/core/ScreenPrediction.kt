@@ -134,6 +134,7 @@ data class ScreenPredictionQuery(
     val direct: Boolean = false,
     val alternativePrefixes: List<String> = emptyList(),
     val options: PredictionOptions = PredictionOptions.EXTENDED,
+    val qwerty: Boolean = false,
 ) {
     internal data class View(
         val prefix: String,

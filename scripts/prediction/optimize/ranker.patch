@@ -1,0 +1,382 @@
+--- a/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt
++++ b/app/src/main/java/se/haya/skk/input/AsyncPredictionDictionary.kt
+@@ -48,7 +48,8 @@
+     private val callbackExecutor: Executor,
+     private val currentRevision: () -> AsyncPredictionRevision,
+     private val predictionHistoryAllowed: Boolean = true,
+-    private val screenRanker: Lazy<ScreenPredictionRanker> = sharedScreenRanker,
++    private val screenRanker: Lazy<ScreenPredictionRanker> =
++        ScreenPredictionRanker.experimentRanker?.let { lazyOf(it) } ?: sharedScreenRanker,
+     private val onReady: (AsyncPredictionRevision, PredictionQuery) -> Unit,
+ ) : BasicSkkDictionary by delegate, Closeable {
+     override fun predictionHistory(prefix: String, previousWord: String?, exact: Boolean) =
+--- /dev/null
++++ b/core/src/main/kotlin/se/haya/skk/core/ScreenPredictionExperiment.kt
+@@ -0,0 +1,97 @@
++package se.haya.skk.core
++
++import java.io.File
++import java.util.Properties
++import kotlin.math.ln1p
++
++/** リプレイを行う使い捨てコピーだけで読み込む設定です。 */
++internal class ScreenPredictionExperiment(source: File? = null, production: Boolean = false) {
++    private val fields = Properties().apply {
++        if (source != null) source.reader(Charsets.UTF_8).use { load(it) }
++    }
++
++    val asset = fields.getProperty("asset")?.let { path ->
++        val file = File(path)
++        if (file.isAbsolute) file else checkNotNull(source).absoluteFile.parentFile.resolve(path)
++    }?.canonicalFile
++    // 明示的な再生設定で省略した値は #77 の設定 C を使います。
++    val append = flag("append", true)
++    val promotion = flag("promotion", !production)
++    val weakSlots = integer("weakSlots", if (production) 2 else 1, 0..4)
++    val strongSlots = integer("strongSlots", if (production) 2 else 3, 0..4)
++    val weakCount = integer("weakCount", 8, 1..Int.MAX_VALUE)
++    val strongCount = integer("strongCount", 2, 1..Int.MAX_VALUE)
++    val minContextLength = integer("minContextLength", if (production) 2 else 1, 1..3)
++    val strongMinLength = integer("strongMinLength", if (production) 3 else 2, 2..3)
++    val weakShare = number("weakShare", if (production) 0.01 else 0.0).also { require(it in 0.0..1.0) }
++    val strongShare = number("strongShare", 0.0).also { require(it in 0.0..1.0) }
++    val promotionMaxRank = integer("promotionMaxRank", if (production) 16 else Int.MAX_VALUE, 1..Int.MAX_VALUE)
++    val frequencyWeight = number("frequencyWeight", if (production) 0.5 else 0.25)
++    val openingWeight = number("openingWeight", if (production) 0.4 else 0.25)
++    val anchorWeight = number("anchorWeight", 1.0)
++    val suffixWeight = number("suffixWeight", 1.0)
++    val recentWeight = number("recentWeight", if (production) 0.30000000000000004 else 0.25)
++    val skkOrderWeight = number("skkOrderWeight", 0.0)
++    val keysWeight = number("keysWeight", if (production) -0.09999999999999998 else 0.0)
++    val chunkBonus = number("chunkBonus", if (production) 1.25 else 0.0)
++    val lengthBonus = number("lengthBonus", if (production) 0.1 else 0.0)
++    val learned = flag("learned", false)
++
++    private val learnedFields = listOf(
++        "log_frequency", "log_opening", "log_anchor", "anchor_fraction", "weighted_log_suffix",
++        "suffix_fraction", "suffix_length", "replacement", "append", "chunk", "estimated_keys",
++        "append_suffix", "estimated_keys_suffix",
++    )
++    private val learnedWeights = if (learned) learnedFields.map { name ->
++        requireNotNull(fields.getProperty("learned.$name")) { "学習済み係数がありません $name" }
++        number("learned.$name", 0.0)
++    } else emptyList()
++
++    fun score(
++        anchor: Double, suffix: Double, frequency: Double, opening: Double, recent: Double,
++        isChunk: Boolean, lengthGain: Int, skkOrder: Int?, keys: Double,
++    ): Double {
++        val chunk = if (isChunk) chunkBonus + lengthBonus * lengthGain else 0.0
++        val skk = if (skkOrder == null) 0.0 else skkOrderWeight / (1 + skkOrder)
++        return anchorWeight * anchor + suffixWeight * suffix + (frequency + opening + recent) / 4 +
++            (frequencyWeight - 0.25) * frequency + (openingWeight - 0.25) * opening +
++            (recentWeight - 0.25) * recent + chunk + skk + keysWeight * keys
++    }
++
++    fun estimatedKeysSaved(reading: String, replaced: String, hasPendingRomaji: Boolean, qwerty: Boolean): Double =
++        (estimatedKeys(reading, qwerty) - estimatedKeys(replaced, qwerty) -
++            if (hasPendingRomaji) 1 else 0).coerceAtLeast(0).toDouble()
++
++    fun learnedScore(
++        frequency: Int, opening: Int, anchor: Double, anchorFraction: Double, suffix: Double,
++        suffixFraction: Double, suffixLength: Int, replacement: Int, append: Boolean, chunk: Boolean,
++        reading: String, replaced: String, hasPendingRomaji: Boolean, qwerty: Boolean,
++    ): Double {
++        val keys = estimatedKeysSaved(reading, replaced, hasPendingRomaji, qwerty)
++        val appendValue = if (append) 1.0 else 0.0
++        val features = doubleArrayOf(
++            ln1p(frequency.toDouble()), ln1p(opening.toDouble()), anchor, anchorFraction, suffix,
++            suffixFraction, suffixLength.toDouble(), replacement.toDouble(), appendValue,
++            if (chunk) 1.0 else 0.0, keys, appendValue * suffix, keys * suffix,
++        )
++        return features.indices.sumOf { features[it] * learnedWeights[it] }
++    }
++
++    private fun estimatedKeys(reading: String, qwerty: Boolean): Int {
++        if (!qwerty) return reading.codePointCount(0, reading.length)
++        return reading.indices.sumOf { index ->
++            val char = reading[index]
++            val contracted = char in "ゃゅょぁぃぅぇぉ" && index > 0 && reading[index - 1] !in "あいうえおんっ"
++            if (contracted || char in "あいうえおんっー") 1 else 2
++        }
++    }
++
++    private fun flag(name: String, default: Boolean) =
++        fields.getProperty(name)?.toBooleanStrict() ?: default
++
++    private fun integer(name: String, default: Int, range: IntRange): Int =
++        (fields.getProperty(name)?.toInt() ?: default).also { require(it in range) { "範囲外の設定です $name" } }
++
++    private fun number(name: String, default: Double): Double =
++        (fields.getProperty(name)?.toDouble() ?: default).also { require(it.isFinite()) { "有限の値が必要です $name" } }
++}
+--- a/core/src/main/kotlin/se/haya/skk/core/ScreenPredictionRanker.kt
++++ b/core/src/main/kotlin/se/haya/skk/core/ScreenPredictionRanker.kt
+@@ -1,5 +1,6 @@
+ package se.haya.skk.core
+
++import java.io.File
+ import java.io.IOException
+ import java.io.InputStream
+ import java.text.Normalizer
+@@ -11,6 +12,7 @@
+     private val words: List<Word>,
+     private val ids: Map<HistoryTerm, Int>,
+     private val transitions: Map<String, IntArray>,
++    private val experiment: ScreenPredictionExperiment = ScreenPredictionExperiment(production = true),
+ ) {
+     private data class Word(val term: HistoryTerm, val frequency: Int, val openings: Int, val chunk: Boolean)
+     private class UserCounts : HistoryCounts {
+@@ -36,13 +38,27 @@
+             return user?.score(term, count, total) ?: logCount(count)
+         }
+
+-        fun supportsChunk(id: Int): Boolean {
++        fun baseLogCount(id: Int?) = logCount(base[id] ?: 0)
++
++        fun fraction(id: Int?) = if (total == 0L) 0.0 else (base[id] ?: 0).toDouble() / total
++
++        fun chunkEvidence(id: Int, experiment: ScreenPredictionExperiment): ChunkEvidence {
+             val count = base[id] ?: 0
+-            return when {
+-                length >= 3 -> count >= 2
+-                length == 2 -> count >= 8 && count.toDouble() / total >= 0.01
+-                else -> false
+-            }
++            val strong = length >= experiment.strongMinLength
++            val minimum = if (strong) experiment.strongCount else experiment.weakCount
++            val share = if (strong) experiment.strongShare else experiment.weakShare
++            return if (length >= experiment.minContextLength && count >= minimum &&
++                (share == 0.0 || fraction(id) >= share)
++            ) ChunkEvidence(length, count) else ChunkEvidence.NONE
++        }
++    }
++
++    private data class ChunkEvidence(val length: Int, val count: Int) : Comparable<ChunkEvidence> {
++        override fun compareTo(other: ChunkEvidence): Int =
++            length.compareTo(other.length).takeIf { it != 0 } ?: count.compareTo(other.count)
++
++        companion object {
++            val NONE = ChunkEvidence(0, 0)
+         }
+     }
+
+@@ -51,7 +67,7 @@
+         val value: Double,
+         val protectedPosition: Int?,
+         val readingSkk: Boolean,
+-        val supportedChunk: Boolean,
++        val chunk: ChunkEvidence,
+     )
+
+     private val frequencyOrder = words.indices.sortedByDescending { words[it].frequency }
+@@ -89,9 +105,13 @@
+             }
+         } else null
+
+-        val append = query.directContinuationView()
++        val directContinuation = query.directContinuationView()
++        val append = directContinuation.takeIf { experiment.append }
+         val pending = query.alternativePrefixes.isNotEmpty()
+-        val directTail = if (query.direct) query.context.directPrefix(if (pending) "" else query.typed) else ""
++        val estimateKeys = experiment.learned || experiment.keysWeight != 0.0
++        val directTail = if (estimateKeys && query.direct) {
++            query.context.directPrefix(if (pending) "" else query.typed)
++        } else ""
+         val rankedViews = if (append == null) views else views + append
+         val keysForView = rankedViews.associateWith { view ->
+             if (query.options.context) view.keys.map { key ->
+@@ -177,6 +197,7 @@
+             view: ScreenPredictionQuery.View,
+             source: PredictionCandidate? = null,
+             firstInView: Int = 0,
++            skkOrder: Int? = null,
+         ) {
+             PredictionCancellation.check()
+             if (term.surface == view.directText) return
+@@ -195,15 +216,29 @@
+             val word = id?.let(words::get)
+             var anchor = 0.0
+             var suffix = 0.0
+-            var supportedChunk = false
++            var anchorFraction = 0.0
++            var suffixFraction = 0.0
++            var suffixLength = 0
++            var chunk = ChunkEvidence.NONE
+             val single = frequency[term]
+             var latest = single?.lastUsedSequence ?: -1
+             for (signal in contextSignals.getValue(view)) {
+-                val score = signal.score(term, id)
+-                if (signal.length == 0) anchor = score
+-                else suffix = maxOf(suffix, score * signal.length / PredictionHistoryEntry.MAX_SUFFIX_CODE_POINTS)
+-                if (append != null && id != null && word?.chunk == true && signal.supportsChunk(id)) {
+-                    supportedChunk = true
++                val score = if (experiment.learned) signal.baseLogCount(id) else signal.score(term, id)
++                if (signal.length == 0) {
++                    anchor = score
++                    if (experiment.learned) anchorFraction = signal.fraction(id)
++                } else {
++                    val weighted = score * signal.length / PredictionHistoryEntry.MAX_SUFFIX_CODE_POINTS
++                    if (weighted > suffix) {
++                        suffix = weighted
++                        if (experiment.learned) {
++                            suffixFraction = signal.fraction(id)
++                            suffixLength = signal.length
++                        }
++                    }
++                }
++                if (directContinuation != null && id != null && word?.chunk == true) {
++                    chunk = maxOf(chunk, signal.chunkEvidence(id, experiment))
+                 }
+                 latest = maxOf(latest, signal.user?.get(term)?.lastUsedSequence ?: -1)
+             }
+@@ -222,22 +257,28 @@
+             val protected = if (firstSkk && priorSkk) pool.size else null
+             val readingSkk = source != null && !query.direct && readingSkkCount < FIRST_PAGE_SIZE
+             if (readingSkk) readingSkkCount++
+-            val replaced = if (query.direct) directTail.takeLast(view.replaceLength) else query.typed
+-            val keys = (estimatedKeys(term.reading, query.qwerty) - estimatedKeys(replaced, query.qwerty) -
+-                if (pending) 1 else 0).coerceAtLeast(0).toDouble()
+-            val chunkScore = if (word?.chunk == true) {
+-                1.25 + 0.1 * (term.surface.length - view.replaceLength)
+-            } else 0.0
+-            // 試行54で選んだ係数と計算順序を使います。
+-            val score = anchor + suffix + (frequencyScore + opening + recent) / 4 +
+-                (0.5 - 0.25) * frequencyScore + (0.4 - 0.25) * opening +
+-                (0.30000000000000004 - 0.25) * recent + chunkScore + (-0.09999999999999998) * keys
++            val replaced = when {
++                !estimateKeys -> ""
++                query.direct -> directTail.takeLast(view.replaceLength)
++                else -> query.typed
++            }
++            val score = if (experiment.learned) {
++                experiment.learnedScore(
++                    word?.frequency ?: 0, if (scoreOpening && view.keys.isEmpty()) word?.openings ?: 0 else 0,
++                    anchor, anchorFraction, suffix, suffixFraction, suffixLength, view.replaceLength,
++                    view === append, word?.chunk == true, term.reading, replaced, pending, query.qwerty,
++                )
++            } else experiment.score(
++                anchor, suffix, frequencyScore, opening, recent, word?.chunk == true,
++                term.surface.length - view.replaceLength, skkOrder,
++                if (estimateKeys) experiment.estimatedKeysSaved(term.reading, replaced, pending, query.qwerty) else 0.0,
++            )
+             candidates[term.surface] = Score(
+                 ScreenPredictionCandidate(term.reading, term.surface, view.replaceLength, source),
+                 score,
+                 protected,
+                 readingSkk,
+-                supportedChunk,
++                chunk,
+             )
+         }
+
+@@ -245,10 +286,10 @@
+         for (view in views) {
+             if (view.prefix.isNotEmpty()) {
+                 val firstInView = pool.size
+-                for (source in skk[view.prefix].orEmpty().take(PredictionQuery.MAX_RESULTS)) {
++                for ((order, source) in skk[view.prefix].orEmpty().take(PredictionQuery.MAX_RESULTS).withIndex()) {
+                     if (source.candidate.dateExpression || source.historyTarget.dateExpression) continue
+                     if (source.candidate.predictionOnlySource && (!query.options.vocabulary || query.direct && !query.options.direct)) continue
+-                    add(HistoryTerm(source.historyTarget.readingKey, source.committedText), view, source, firstInView)
++                    add(HistoryTerm(source.historyTarget.readingKey, source.committedText), view, source, firstInView, order)
+                 }
+             }
+             for (entry in matching(view.prefix)) add(HistoryTerm(entry.reading, entry.surface), view)
+@@ -260,7 +301,7 @@
+             for (signal in contextSignals.getValue(append)) for (id in signal.base.keys) {
+                 PredictionCancellation.check()
+                 val word = words[id]
+-                if (word.chunk && signal.supportsChunk(id)) add(word.term, append)
++                if (word.chunk && signal.chunkEvidence(id, experiment) != ChunkEvidence.NONE) add(word.term, append)
+             }
+         }
+
+@@ -279,8 +320,9 @@
+         val readingSkk = pool.values.filter(Score::readingSkk)
+         promoteReadingSkk(ranked, readingSkk.take(1), FIRST_PAGE_SIZE)
+         promoteReadingSkk(ranked, readingSkk.drop(1), PREDICTION_BATCH_SIZE)
+-        if (append != null && ranked.any(Score::supportedChunk)) {
+-            mergeDirectResults(ranked, query.context.directPrefix(query.typed))
++        if (directContinuation != null && ranked.any { it.chunk != ChunkEvidence.NONE }) {
++            if (append != null) mergeDirectResults(ranked, query.context.directPrefix(query.typed))
++            if (experiment.promotion) promoteDirectChunks(ranked)
+         }
+         PredictionCancellation.check()
+         val kept = ranked.take(PredictionQuery.MAX_RESULTS)
+@@ -295,18 +337,37 @@
+             val result = tail.dropLast(item.candidate.replaceLength) + item.candidate.surface
+             val previous = results.putIfAbsent(result, index) ?: continue
+             val prior = ranked[previous]
+-            if (item.protectedPosition != null && prior.protectedPosition == null) {
++            val keep = if (item.protectedPosition != null && prior.protectedPosition == null) {
+                 results[result] = index
+                 duplicate[previous] = true
++                index
+             } else {
+                 duplicate[index] = true
+-            }
++                previous
++            }
++            val evidence = maxOf(prior.chunk, item.chunk)
++            if (ranked[keep].chunk < evidence) ranked[keep] = ranked[keep].copy(chunk = evidence)
+         }
+         val labels = HashSet<String>()
+         var index = 0
+         ranked.removeIf { item ->
+             PredictionCancellation.check()
+             duplicate[index++] || !labels.add(item.candidate.surface)
++        }
++    }
++
++    private fun promoteDirectChunks(ranked: MutableList<Score>) {
++        val chunks = ranked.asSequence().take(experiment.promotionMaxRank).filter { it.chunk != ChunkEvidence.NONE }.toList()
++        val strong = chunks.filter { it.chunk.length >= experiment.strongMinLength }
++        // 弱い文脈の候補は通常の補完順位を使って選びます。
++        val selected = if (strong.isEmpty()) chunks.sortedByDescending(Score::value).take(experiment.weakSlots)
++            else strong.sortedByDescending(Score::chunk).take(experiment.strongSlots)
++        val available = (minOf(FIRST_PAGE_SIZE, ranked.size) - 1 downTo 0).filter {
++            ranked[it].protectedPosition == null && ranked[it] !in selected
++        }
++        val outside = selected.map(ranked::indexOf).filter { it >= FIRST_PAGE_SIZE }
++        for ((from, to) in outside.zip(available.take(outside.size).asReversed())) {
++            java.util.Collections.swap(ranked, from, to)
+         }
+     }
+
+@@ -319,15 +380,6 @@
+             !ranked[it].readingSkk && ranked[it].protectedPosition == null
+         }.take(outside.size).asReversed()
+         for ((from, to) in outside.zip(available)) java.util.Collections.swap(ranked, from, to)
+-    }
+-
+-    private fun estimatedKeys(reading: String, qwerty: Boolean): Int {
+-        if (!qwerty) return reading.codePointCount(0, reading.length)
+-        return reading.indices.sumOf { index ->
+-            val char = reading[index]
+-            val contracted = char in "ゃゅょぁぃぅぇぉ" && index > 0 && reading[index - 1] !in "あいうえおんっ"
+-            if (contracted || char in "あいうえおんっー") 1 else 2
+-        }
+     }
+
+     private fun matchingWords(prefix: String): List<Int> {
+@@ -344,6 +396,19 @@
+     }
+
+     companion object {
++        // 設定は一つのリプレイ JVM 内で試行ごとに切り替えます。
++        private val experimentBase by lazy(::load)
++        @Volatile var experimentRanker: ScreenPredictionRanker? = null
++            private set
++
++        @JvmStatic
++        fun loadExperiment(config: File?): ScreenPredictionRanker {
++            val configuration = ScreenPredictionExperiment(config, production = config == null)
++            val asset = configuration.asset?.inputStream()?.use(::read) ?: experimentBase
++            return ScreenPredictionRanker(asset.words, asset.ids, asset.transitions, configuration)
++                .also { experimentRanker = it }
++        }
++
+         private const val ASSET = "/se/haya/skk/core/prediction/screen-v1.tsv.gz"
+         private const val FIRST_PAGE_SIZE = 4
+         private val kinds = setOf("kanji", "hira", "kata", "particle", "aux", "conjunction", "punct", "chunk")

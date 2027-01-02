@@ -119,7 +119,7 @@ class ScreenPredictionIntegrationTest {
         touchOptions: PredictionOptions = PredictionOptions.EXTENDED,
         candidateDisplayConfig: CandidateDisplayConfig = CandidateDisplayConfig(),
         editorAction: Int = android.view.inputmethod.EditorInfo.IME_ACTION_NONE, confirmOnlyEnter: Boolean = false,
-        emacsEnabled: Boolean = false) {
+        emacsEnabled: Boolean = false, qwerty: Boolean = false) {
         val connection = Connection().also {
             it.editable.append(initial)
             Selection.setSelection(it.editable, initial.length)
@@ -190,7 +190,7 @@ class ScreenPredictionIntegrationTest {
             candidateDisplayConfig = candidateDisplayConfig,
             touchPredictionOptions = touchOptions, physicalPredictionOptions = physicalOptions,
             touchEditorAction = editorAction, confirmOnlyEnter = confirmOnlyEnter,
-            emacsEnabled = emacsEnabled,
+            emacsEnabled = emacsEnabled, predictionQwerty = { qwerty },
         ).also { it.setTouchCandidatePresentation(true) }
 
         val text: String get() = connection.editable.toString()
@@ -215,6 +215,19 @@ class ScreenPredictionIntegrationTest {
             val index = menu.items.indexOfFirst { it.committedText == surface }
             assertTrue(surface, index in menu.pageStart until menu.pageStart + menu.pageSize)
             return BasicSkkAction.CommitPrediction(index, menu.items[index], menu)
+        }
+
+        fun tapAcrossPages(surface: String): BasicSkkAction.CommitPrediction {
+            while (true) {
+                val menu = checkNotNull(session.view.prediction)
+                if (menu.items.drop(menu.pageStart).take(menu.pageSize).any { it.committedText == surface }) {
+                    return tap(surface)
+                }
+                assertTrue(surface, menu.canNextPage)
+                assertTrue(session.handleTouch(BasicSkkAction.NextCandidatePage))
+                drain()
+                assertTrue(surface, checkNotNull(session.view.prediction).pageStart > menu.pageStart)
+            }
         }
 
         fun selectFlower() {
@@ -738,43 +751,41 @@ class ScreenPredictionIntegrationTest {
     }
 
     @Test fun `直入力の接続候補は確定済みのかなを残して追記し学習に末尾を渡す`() {
-        val f = Fixture(initial = "元", pageSize = 4, extraTerms = mapOf("ようい" to "用意"))
-        f.touch("ようい", boundary = true)
+        val f = Fixture(initial = "元", pageSize = 4, extraTerms = mapOf("おと" to "音"))
+        f.touch("おと", boundary = true)
         f.session.handleTouchSpaceOrConvert()
         f.session.handleTouchPrimary()
         f.drain()
         f.searched.clear()
         f.historyReads.clear()
-        f.touch("ができ")
+        f.touch("がいいじゃ")
         f.drain()
 
-        val endings = setOf("ました", "ます", "ません")
         val prediction = checkNotNull(f.session.view.prediction)
         assertEquals(PredictionPhase.DIRECT, prediction.phase)
-        assertTrue(prediction.items.take(4).map { it.committedText }.containsAll(endings))
         assertTrue(f.searched.isNotEmpty())
         assertTrue(f.searched.none(String::isEmpty))
         assertTrue(f.historyReads.none { it.first.isEmpty() })
-        val item = f.tap("ました")
+        val item = f.tapAcrossPages("ないですか")
         assertEquals(0, item.expectedCandidate?.replaceLength)
         val commits = f.connection.commits
         f.connection.refuseRegion = true
         assertTrue(f.session.handleTouch(item))
-        assertEquals("元用意ができました", f.text)
+        assertEquals("元音がいいじゃないですか", f.text)
         assertEquals(commits + 1, f.connection.commits)
         assertEquals(0, f.connection.deletions)
         assertEquals(-1, BaseInputConnection.getComposingSpanStart(f.connection.editable))
-        assertEquals("ました", f.history.last().first.surface)
+        assertEquals("ないですか", f.history.last().first.surface)
         assertNull(f.history.last().second)
-        assertEquals("ができ", f.suffixes.last())
+        assertEquals("いじゃ", f.suffixes.last())
 
         for (typed in listOf("ま", "まし")) {
-            val partial = Fixture(initial = "用意", pageSize = 4)
+            val partial = Fixture(initial = "用意", pageSize = 16)
             partial.touch("ができ")
             typed.forEach { partial.touch(it.toString()) }
             partial.drain()
-            val completion = partial.tap("ました")
-            assertEquals(typed.length, completion.expectedCandidate?.replaceLength)
+            val completion = partial.tap("ができました")
+            assertEquals(typed.length + 3, completion.expectedCandidate?.replaceLength)
             assertTrue(partial.session.handleTouch(completion))
             assertEquals("用意ができました", partial.text)
         }
@@ -784,10 +795,10 @@ class ScreenPredictionIntegrationTest {
         val direct = Fixture(pageSize = 4)
         direct.touch("し")
         direct.drain()
-        val completion = direct.tap("しました")
+        val completion = direct.tap("しかし")
         assertEquals(1, completion.expectedCandidate?.replaceLength)
         assertTrue(direct.session.handleTouch(completion))
-        assertEquals("しました", direct.text)
+        assertEquals("しかし", direct.text)
 
         val continuation = Fixture(pageSize = 4, extraTerms = mapOf("かくにん" to "確認"))
         continuation.touch("かくにん", boundary = true)
@@ -796,8 +807,8 @@ class ScreenPredictionIntegrationTest {
         continuation.session.handleTouchCandidateRow(BasicSkkAction.SelectCandidate(item.index, item.candidate))
         continuation.drain()
         assertEquals(PredictionPhase.CONTINUATION, continuation.session.view.prediction?.phase)
-        assertTrue(continuation.session.handleTouch(continuation.tap("しました")))
-        assertEquals("確認しました", continuation.text)
+        assertTrue(continuation.session.handleTouch(continuation.tap("して")))
+        assertEquals("確認して", continuation.text)
     }
 
     @Test fun `直入力の追記候補は設定と表示後の入力欄の状態を確かめる`() {
@@ -810,9 +821,10 @@ class ScreenPredictionIntegrationTest {
             { it.changeScope(false, { emptyList() }, notify = false) },
         )) {
             val f = Fixture()
-            f.touch("ができ")
+            f.touch("いいじゃ")
             f.drain()
-            val item = f.tap("ました")
+            val item = f.tapAcrossPages("ないですか")
+            assertEquals(0, item.expectedCandidate?.replaceLength)
             change(f)
             val before = f.text
             val commits = f.connection.commits
@@ -824,9 +836,29 @@ class ScreenPredictionIntegrationTest {
         for (options in listOf(PredictionOptions.TRADITIONAL,
             PredictionOptions.EXTENDED.copy(context = false), PredictionOptions.EXTENDED.copy(continuation = false))) {
             val f = Fixture(touchOptions = options)
-            f.touch("ができ")
+            f.touch("いいじゃ")
             f.drain()
-            assertTrue(f.session.view.prediction?.items.orEmpty().none { it.committedText == "ました" })
+            assertTrue(f.session.view.prediction?.items.orEmpty().none { it.replaceLength == 0 })
+        }
+    }
+
+    @Test fun `10キーとQWERTYでできからできますとできましたを確定できる`() {
+        for (qwerty in listOf(false, true)) {
+            for (surface in listOf("できます", "できました")) {
+                val f = Fixture(pageSize = 4, qwerty = qwerty)
+                if (qwerty) {
+                    listOf("d", "e", "k", "i").forEach(f.session::handleTouchText)
+                } else {
+                    f.touch("で")
+                    f.touch("き")
+                }
+                f.drain()
+                assertEquals("でき", f.text)
+                val item = f.tapAcrossPages(surface)
+                assertEquals(2, item.expectedCandidate?.replaceLength)
+                assertTrue(f.session.handleTouch(item))
+                assertEquals(surface, f.text)
+            }
         }
     }
 

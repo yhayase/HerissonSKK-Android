@@ -62,18 +62,19 @@ class ScreenPhraseAssetTest(unittest.TestCase):
         self.assertNotIn("s:わかり", transitions)
         self.assertEqual(12, len(original))
 
-    def test_bundle_contains_bounded_chunks_and_successors(self):
+    def test_bundle_contains_selected_chunks_and_successors(self):
         words, transitions = extension.read_base(extension.ASSET)
-        chunks = {surface for (reading, surface), (kind, count, _) in words.items()
-                  if kind == "chunk" and reading == surface and count > 0}
-        self.assertTrue({"しました", "ました", "ません", "でした", "だった", "ている", "ています"} <= chunks)
-        self.assertLessEqual(len(chunks), phrase.MAX_CHUNKS)
-        self.assertTrue(all(2 <= len(surface) <= 6 for surface in chunks))
-        self.assertGreater(transitions["a:確認"]["しました", "しました"], 0)
-        self.assertGreater(transitions["s:し"]["ました", "ました"], 0)
-        for context in ("s:でき", "s:ができ", "s:わかり", "s:あり", "s:なり"):
-            for target in ("ます", "ました", "ません"):
-                self.assertGreater(transitions[context][target, target], 0)
+        for (reading, surface), (kind, count, _) in words.items():
+            if kind == "chunk":
+                self.assertEqual(reading, surface)
+                self.assertIsNotNone(phrase.HIRAGANA.fullmatch(surface))
+                self.assertGreaterEqual(len(surface), 2)
+                self.assertGreaterEqual(count, 5)
+        self.assertEqual(("chunk", 353, 0), words["しました", "しました"])
+        self.assertEqual(("chunk", 79, 0), words["ませんでした", "ませんでした"])
+        self.assertEqual(1, transitions["a:確認"]["してください", "してください"])
+        self.assertEqual(137, transitions["s:し"]["ている", "ている"])
+        self.assertEqual(673, transitions["s:て"]["います", "います"])
 
 
 if __name__ == "__main__":
