@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -19,6 +20,41 @@ REPLAY_PARAMS = {
     "chunkBonus": 1.5, "lengthBonus": 0.20,
 }
 TRANSITION_PARAMS = {"inventoryTransitionMinCount": 14_148, "inventoryTransitionScale": 0.5}
+
+
+class MainTest(unittest.TestCase):
+    def test_closes_replay_server_on_success_and_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scenarios = root / "tune.tsv"
+            scenarios.write_text("\t".join(search.SCENARIO_FIELDS) + "\n" + "".join(
+                f"tune\t{domain}\tdoc\t{sentence}\tあ\tあ\n"
+                for domain in ("web", "chat") for sentence in range(200)
+            ), encoding="utf-8")
+            input_file = root / "input"
+            input_file.touch()
+            for early in (False, True):
+                output = root / f"output-{early}"
+                argv = ["phrase_search.py", str(scenarios), str(input_file), str(output), "--pool", str(input_file),
+                        "--c-asset", str(input_file), "--prior-asset", str(input_file)]
+                server = Mock(spec=search.ReplayServer)
+                with (
+                    self.subTest(early=early),
+                    patch.object(sys, "argv", argv),
+                    patch.object(phrase_search.inventory, "load_fixed_pool", return_value={"candidates": []}),
+                    patch.object(phrase_search.inventory, "AssetFactory"),
+                    patch.object(search, "ReplayServer", return_value=server),
+                    patch.object(optuna.logging, "set_verbosity"),
+                    patch.object(phrase_search, "run", side_effect=ValueError("試行失敗") if early else None) as run,
+                ):
+                    if early:
+                        with self.assertRaisesRegex(ValueError, "試行失敗"):
+                            phrase_search.main()
+                        server.close.assert_called_once_with(early=True)
+                    else:
+                        phrase_search.main()
+                        server.close.assert_called_once_with()
+                    self.assertIs(run.call_args.args[1], server)
 
 
 class SearchSpaceTest(unittest.TestCase):

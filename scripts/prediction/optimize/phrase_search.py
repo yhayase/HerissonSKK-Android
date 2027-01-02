@@ -182,8 +182,13 @@ def main():
     inputs = {name: {"path": str(path), "sha256": search.digest(path)} for name, path in paths.items()}
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     replay = search.ReplayServer(paths["scenarios"], paths["dictionary"], output, "seeded", STUDY_TIMEOUT)
-    with replay:
+    try:
         run(output, replay, paths["c_asset"], factory, surfaces, expected, inputs)
+    except BaseException:
+        replay.close(early=True)
+        raise
+    else:
+        replay.close()
 
 
 if __name__ == "__main__":
