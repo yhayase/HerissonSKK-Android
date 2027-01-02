@@ -298,7 +298,7 @@ class AsyncPredictionDictionaryTest {
         val result = dictionary.predict(PredictionQuery("な", limit = 16, screen = screen)) as PredictionSearchResult.Ready
         val surfaces = result.items.map { it.committedText }
 
-        assertTrue("なってきました" in surfaces)
+        assertTrue("なって" in surfaces)
         assertTrue("那津" in surfaces)
         assertTrue(result.items.all { it.replaceLength == 0 })
         assertEquals(false, result.hasMore)

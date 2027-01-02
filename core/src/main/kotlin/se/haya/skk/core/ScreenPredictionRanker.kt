@@ -36,23 +36,13 @@ class ScreenPredictionRanker private constructor(
             return user?.score(term, count, total) ?: logCount(count)
         }
 
-        fun chunkEvidence(id: Int): ChunkEvidence {
+        fun supportsChunk(id: Int): Boolean {
             val count = base[id] ?: 0
-            val qualifies = when {
-                length >= 3 -> count >= 2 && count.toDouble() / total >= 0.05
-                length == 2 -> count >= 4
+            return when {
+                length >= 3 -> count >= 2
+                length == 2 -> count >= 8 && count.toDouble() / total >= 0.01
                 else -> false
             }
-            return if (qualifies) ChunkEvidence(length, count) else ChunkEvidence.NONE
-        }
-    }
-
-    private data class ChunkEvidence(val length: Int, val count: Int) : Comparable<ChunkEvidence> {
-        override fun compareTo(other: ChunkEvidence): Int =
-            length.compareTo(other.length).takeIf { it != 0 } ?: count.compareTo(other.count)
-
-        companion object {
-            val NONE = ChunkEvidence(0, 0)
         }
     }
 
@@ -61,7 +51,7 @@ class ScreenPredictionRanker private constructor(
         val value: Double,
         val protectedPosition: Int?,
         val readingSkk: Boolean,
-        val chunk: ChunkEvidence,
+        val supportedChunk: Boolean,
     )
 
     private val frequencyOrder = words.indices.sortedByDescending { words[it].frequency }
@@ -205,14 +195,16 @@ class ScreenPredictionRanker private constructor(
             val word = id?.let(words::get)
             var anchor = 0.0
             var suffix = 0.0
-            var chunk = ChunkEvidence.NONE
+            var supportedChunk = false
             val single = frequency[term]
             var latest = single?.lastUsedSequence ?: -1
             for (signal in contextSignals.getValue(view)) {
                 val score = signal.score(term, id)
                 if (signal.length == 0) anchor = score
                 else suffix = maxOf(suffix, score * signal.length / PredictionHistoryEntry.MAX_SUFFIX_CODE_POINTS)
-                if (append != null && id != null && word?.chunk == true) chunk = maxOf(chunk, signal.chunkEvidence(id))
+                if (append != null && id != null && word?.chunk == true && signal.supportsChunk(id)) {
+                    supportedChunk = true
+                }
                 latest = maxOf(latest, signal.user?.get(term)?.lastUsedSequence ?: -1)
             }
             val opening = if (scoreOpening && view.keys.isEmpty()) {
@@ -234,18 +226,18 @@ class ScreenPredictionRanker private constructor(
             val keys = (estimatedKeys(term.reading, query.qwerty) - estimatedKeys(replaced, query.qwerty) -
                 if (pending) 1 else 0).coerceAtLeast(0).toDouble()
             val chunkScore = if (word?.chunk == true) {
-                -0.5 + 0.15000000000000002 * (term.surface.length - view.replaceLength)
+                1.25 + 0.1 * (term.surface.length - view.replaceLength)
             } else 0.0
-            // 探索で選んだ係数と計算順序を使います。
-            val score = 0.5 * anchor + 1.5 * suffix + (frequencyScore + opening + recent) / 4 +
-                (0.2 - 0.25) * frequencyScore + (0.30000000000000004 - 0.25) * opening +
-                (0.75 - 0.25) * recent + chunkScore + (-0.04999999999999999) * keys
+            // 試行54で選んだ係数と計算順序を使います。
+            val score = anchor + suffix + (frequencyScore + opening + recent) / 4 +
+                (0.5 - 0.25) * frequencyScore + (0.4 - 0.25) * opening +
+                (0.30000000000000004 - 0.25) * recent + chunkScore + (-0.09999999999999998) * keys
             candidates[term.surface] = Score(
                 ScreenPredictionCandidate(term.reading, term.surface, view.replaceLength, source),
                 score,
                 protected,
                 readingSkk,
-                chunk,
+                supportedChunk,
             )
         }
 
@@ -268,7 +260,7 @@ class ScreenPredictionRanker private constructor(
             for (signal in contextSignals.getValue(append)) for (id in signal.base.keys) {
                 PredictionCancellation.check()
                 val word = words[id]
-                if (word.chunk && signal.chunkEvidence(id) != ChunkEvidence.NONE) add(word.term, append)
+                if (word.chunk && signal.supportsChunk(id)) add(word.term, append)
             }
         }
 
@@ -287,9 +279,8 @@ class ScreenPredictionRanker private constructor(
         val readingSkk = pool.values.filter(Score::readingSkk)
         promoteReadingSkk(ranked, readingSkk.take(1), FIRST_PAGE_SIZE)
         promoteReadingSkk(ranked, readingSkk.drop(1), PREDICTION_BATCH_SIZE)
-        if (append != null && ranked.any { it.chunk != ChunkEvidence.NONE }) {
+        if (append != null && ranked.any(Score::supportedChunk)) {
             mergeDirectResults(ranked, query.context.directPrefix(query.typed))
-            promoteDirectChunks(ranked)
         }
         PredictionCancellation.check()
         val kept = ranked.take(PredictionQuery.MAX_RESULTS)
@@ -304,34 +295,18 @@ class ScreenPredictionRanker private constructor(
             val result = tail.dropLast(item.candidate.replaceLength) + item.candidate.surface
             val previous = results.putIfAbsent(result, index) ?: continue
             val prior = ranked[previous]
-            val keep = if (item.protectedPosition != null && prior.protectedPosition == null) {
+            if (item.protectedPosition != null && prior.protectedPosition == null) {
                 results[result] = index
                 duplicate[previous] = true
-                index
             } else {
                 duplicate[index] = true
-                previous
             }
-            val evidence = maxOf(prior.chunk, item.chunk)
-            if (ranked[keep].chunk < evidence) ranked[keep] = ranked[keep].copy(chunk = evidence)
         }
         val labels = HashSet<String>()
         var index = 0
         ranked.removeIf { item ->
             PredictionCancellation.check()
             duplicate[index++] || !labels.add(item.candidate.surface)
-        }
-    }
-
-    private fun promoteDirectChunks(ranked: MutableList<Score>) {
-        val selected = ranked.take(8).filter { it.chunk.length >= 3 }
-            .sortedByDescending(Score::chunk).take(3)
-        val available = (minOf(FIRST_PAGE_SIZE, ranked.size) - 1 downTo 0).filter {
-            ranked[it].protectedPosition == null && ranked[it] !in selected
-        }
-        val outside = selected.map(ranked::indexOf).filter { it >= FIRST_PAGE_SIZE }
-        for ((from, to) in outside.zip(available.take(outside.size).asReversed())) {
-            java.util.Collections.swap(ranked, from, to)
         }
     }
 
