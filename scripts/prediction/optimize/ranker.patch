@@ -12,7 +12,7 @@
      override fun predictionHistory(prefix: String, previousWord: String?, exact: Boolean) =
 --- /dev/null
 +++ b/core/src/main/kotlin/se/haya/skk/core/ScreenPredictionExperiment.kt
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,97 @@
 +package se.haya.skk.core
 +
 +import java.io.File
@@ -20,7 +20,7 @@
 +import kotlin.math.ln1p
 +
 +/** リプレイを行う使い捨てコピーだけで読み込む設定です。 */
-+internal class ScreenPredictionExperiment(source: File? = null) {
++internal class ScreenPredictionExperiment(source: File? = null, production: Boolean = false) {
 +    private val fields = Properties().apply {
 +        if (source != null) source.reader(Charsets.UTF_8).use { load(it) }
 +    }
@@ -29,26 +29,27 @@
 +        val file = File(path)
 +        if (file.isAbsolute) file else checkNotNull(source).absoluteFile.parentFile.resolve(path)
 +    }?.canonicalFile
++    // 明示的な再生設定で省略した値は #77 の設定 C を使います。
 +    val append = flag("append", true)
 +    val promotion = flag("promotion", true)
-+    val weakSlots = integer("weakSlots", 1, 0..4)
++    val weakSlots = integer("weakSlots", if (production) 0 else 1, 0..4)
 +    val strongSlots = integer("strongSlots", 3, 0..4)
-+    val weakCount = integer("weakCount", 8, 1..Int.MAX_VALUE)
++    val weakCount = integer("weakCount", if (production) 4 else 8, 1..Int.MAX_VALUE)
 +    val strongCount = integer("strongCount", 2, 1..Int.MAX_VALUE)
-+    val minContextLength = integer("minContextLength", 1, 1..3)
-+    val strongMinLength = integer("strongMinLength", 2, 2..3)
++    val minContextLength = integer("minContextLength", if (production) 2 else 1, 1..3)
++    val strongMinLength = integer("strongMinLength", if (production) 3 else 2, 2..3)
 +    val weakShare = number("weakShare", 0.0).also { require(it in 0.0..1.0) }
-+    val strongShare = number("strongShare", 0.0).also { require(it in 0.0..1.0) }
-+    val promotionMaxRank = integer("promotionMaxRank", Int.MAX_VALUE, 1..Int.MAX_VALUE)
-+    val frequencyWeight = number("frequencyWeight", 0.25)
-+    val openingWeight = number("openingWeight", 0.25)
-+    val anchorWeight = number("anchorWeight", 1.0)
-+    val suffixWeight = number("suffixWeight", 1.0)
-+    val recentWeight = number("recentWeight", 0.25)
++    val strongShare = number("strongShare", if (production) 0.05 else 0.0).also { require(it in 0.0..1.0) }
++    val promotionMaxRank = integer("promotionMaxRank", if (production) 8 else Int.MAX_VALUE, 1..Int.MAX_VALUE)
++    val frequencyWeight = number("frequencyWeight", if (production) 0.2 else 0.25)
++    val openingWeight = number("openingWeight", if (production) 0.30000000000000004 else 0.25)
++    val anchorWeight = number("anchorWeight", if (production) 0.5 else 1.0)
++    val suffixWeight = number("suffixWeight", if (production) 1.5 else 1.0)
++    val recentWeight = number("recentWeight", if (production) 0.75 else 0.25)
 +    val skkOrderWeight = number("skkOrderWeight", 0.0)
-+    val keysWeight = number("keysWeight", 0.0)
-+    val chunkBonus = number("chunkBonus", 0.0)
-+    val lengthBonus = number("lengthBonus", 0.0)
++    val keysWeight = number("keysWeight", if (production) -0.04999999999999999 else 0.0)
++    val chunkBonus = number("chunkBonus", if (production) -0.5 else 0.0)
++    val lengthBonus = number("lengthBonus", if (production) 0.15000000000000002 else 0.0)
 +    val learned = flag("learned", false)
 +
 +    private val learnedFields = listOf(
@@ -122,23 +123,27 @@
      private val words: List<Word>,
      private val ids: Map<HistoryTerm, Int>,
      private val transitions: Map<String, IntArray>,
-+    private val experiment: ScreenPredictionExperiment = ScreenPredictionExperiment(),
++    private val experiment: ScreenPredictionExperiment = ScreenPredictionExperiment(production = true),
  ) {
      private data class Word(val term: HistoryTerm, val frequency: Int, val openings: Int, val chunk: Boolean)
      private class UserCounts : HistoryCounts {
-@@ -36,10 +38,18 @@
+@@ -36,14 +38,18 @@
              return user?.score(term, count, total) ?: logCount(count)
          }
 
 -        fun chunkEvidence(id: Int): ChunkEvidence {
-+        fun baseLogCount(id: Int?) = ScreenPredictionRanker.logCount(base[id] ?: 0)
++        fun baseLogCount(id: Int?) = logCount(base[id] ?: 0)
 +
 +        fun fraction(id: Int?) = if (total == 0L) 0.0 else (base[id] ?: 0).toDouble() / total
 +
 +        fun chunkEvidence(id: Int, experiment: ScreenPredictionExperiment): ChunkEvidence {
              val count = base[id] ?: 0
--            val minimum = if (length == 1) 8 else 2
--            return if (length > 0 && count >= minimum) ChunkEvidence(length, count) else ChunkEvidence.NONE
+-            val qualifies = when {
+-                length >= 3 -> count >= 2 && count.toDouble() / total >= 0.05
+-                length == 2 -> count >= 4
+-                else -> false
+-            }
+-            return if (qualifies) ChunkEvidence(length, count) else ChunkEvidence.NONE
 +            val strong = length >= experiment.strongMinLength
 +            val minimum = if (strong) experiment.strongCount else experiment.weakCount
 +            val share = if (strong) experiment.strongShare else experiment.weakShare
@@ -148,15 +153,15 @@
          }
      }
 
-@@ -95,7 +105,14 @@
+@@ -99,9 +105,13 @@
              }
          } else null
 
 -        val append = query.directContinuationView()
 +        val directContinuation = query.directContinuationView()
 +        val append = directContinuation.takeIf { experiment.append }
-+        val qwerty = experimentQwerty
-+        val pending = query.alternativePrefixes.isNotEmpty()
+         val pending = query.alternativePrefixes.isNotEmpty()
+-        val directTail = if (query.direct) query.context.directPrefix(if (pending) "" else query.typed) else ""
 +        val estimateKeys = experiment.learned || experiment.keysWeight != 0.0
 +        val directTail = if (estimateKeys && query.direct) {
 +            query.context.directPrefix(if (pending) "" else query.typed)
@@ -164,7 +169,7 @@
          val rankedViews = if (append == null) views else views + append
          val keysForView = rankedViews.associateWith { view ->
              if (query.options.context) view.keys.map { key ->
-@@ -181,6 +198,7 @@
+@@ -187,6 +197,7 @@
              view: ScreenPredictionQuery.View,
              source: PredictionCandidate? = null,
              firstInView: Int = 0,
@@ -172,7 +177,7 @@
          ) {
              PredictionCancellation.check()
              if (term.surface == view.directText) return
-@@ -199,14 +217,30 @@
+@@ -205,14 +216,30 @@
              val word = id?.let(words::get)
              var anchor = 0.0
              var suffix = 0.0
@@ -207,34 +212,40 @@
                  latest = maxOf(latest, signal.user?.get(term)?.lastUsedSequence ?: -1)
              }
              val opening = if (scoreOpening && view.keys.isEmpty()) {
-@@ -224,9 +258,25 @@
+@@ -230,16 +257,22 @@
              val protected = if (firstSkk && priorSkk) pool.size else null
              val readingSkk = source != null && !query.direct && readingSkkCount < FIRST_PAGE_SIZE
              if (readingSkk) readingSkkCount++
+-            val replaced = if (query.direct) directTail.takeLast(view.replaceLength) else query.typed
+-            val keys = (estimatedKeys(term.reading, query.qwerty) - estimatedKeys(replaced, query.qwerty) -
+-                if (pending) 1 else 0).coerceAtLeast(0).toDouble()
+-            val chunkScore = if (word?.chunk == true) {
+-                -0.5 + 0.15000000000000002 * (term.surface.length - view.replaceLength)
+-            } else 0.0
+-            // 探索で選んだ係数と計算順序を使います。
+-            val score = 0.5 * anchor + 1.5 * suffix + (frequencyScore + opening + recent) / 4 +
+-                (0.2 - 0.25) * frequencyScore + (0.30000000000000004 - 0.25) * opening +
+-                (0.75 - 0.25) * recent + chunkScore + (-0.04999999999999999) * keys
 +            val replaced = when {
 +                !estimateKeys -> ""
 +                query.direct -> directTail.takeLast(view.replaceLength)
 +                else -> query.typed
 +            }
-+            val value = if (experiment.learned) {
++            val score = if (experiment.learned) {
 +                experiment.learnedScore(
 +                    word?.frequency ?: 0, if (scoreOpening && view.keys.isEmpty()) word?.openings ?: 0 else 0,
 +                    anchor, anchorFraction, suffix, suffixFraction, suffixLength, view.replaceLength,
-+                    view === append, word?.chunk == true, term.reading, replaced, pending, qwerty,
++                    view === append, word?.chunk == true, term.reading, replaced, pending, query.qwerty,
 +                )
 +            } else experiment.score(
 +                anchor, suffix, frequencyScore, opening, recent, word?.chunk == true,
 +                term.surface.length - view.replaceLength, skkOrder,
-+                if (estimateKeys) experiment.estimatedKeysSaved(term.reading, replaced, pending, qwerty) else 0.0,
++                if (estimateKeys) experiment.estimatedKeysSaved(term.reading, replaced, pending, query.qwerty) else 0.0,
 +            )
              candidates[term.surface] = Score(
                  ScreenPredictionCandidate(term.reading, term.surface, view.replaceLength, source),
--                anchor + suffix + (frequencyScore + opening + recent) / 4,
-+                value,
-                 protected,
-                 readingSkk,
-                 chunk,
-@@ -237,10 +287,10 @@
+                 score,
+@@ -253,10 +286,10 @@
          for (view in views) {
              if (view.prefix.isNotEmpty()) {
                  val firstInView = pool.size
@@ -247,7 +258,7 @@
                  }
              }
              for (entry in matching(view.prefix)) add(HistoryTerm(entry.reading, entry.surface), view)
-@@ -252,7 +302,7 @@
+@@ -268,7 +301,7 @@
              for (signal in contextSignals.getValue(append)) for (id in signal.base.keys) {
                  PredictionCancellation.check()
                  val word = words[id]
@@ -256,7 +267,7 @@
              }
          }
 
-@@ -271,9 +321,9 @@
+@@ -287,9 +320,9 @@
          val readingSkk = pool.values.filter(Score::readingSkk)
          promoteReadingSkk(ranked, readingSkk.take(1), FIRST_PAGE_SIZE)
          promoteReadingSkk(ranked, readingSkk.drop(1), PREDICTION_BATCH_SIZE)
@@ -269,15 +280,12 @@
          }
          PredictionCancellation.check()
          val kept = ranked.take(PredictionQuery.MAX_RESULTS)
-@@ -308,11 +358,11 @@
+@@ -324,8 +357,11 @@
      }
 
      private fun promoteDirectChunks(ranked: MutableList<Score>) {
--        val chunks = ranked.filter { it.chunk != ChunkEvidence.NONE }
--        val strong = chunks.filter { it.chunk.length > 1 }
--        // 1 文字の接尾辞だけでは、通常の補完でも有力な候補を 1 件だけ選びます。
--        val selected = if (strong.isEmpty()) listOfNotNull(chunks.maxByOrNull(Score::value))
--            else strong.sortedByDescending(Score::chunk).take(FIRST_PAGE_SIZE - 1)
+-        val selected = ranked.take(8).filter { it.chunk.length >= 3 }
+-            .sortedByDescending(Score::chunk).take(3)
 +        val chunks = ranked.asSequence().take(experiment.promotionMaxRank).filter { it.chunk != ChunkEvidence.NONE }.toList()
 +        val strong = chunks.filter { it.chunk.length >= experiment.strongMinLength }
 +        // 弱い文脈の候補は通常の補完順位を使って選びます。
@@ -286,15 +294,30 @@
          val available = (minOf(FIRST_PAGE_SIZE, ranked.size) - 1 downTo 0).filter {
              ranked[it].protectedPosition == null && ranked[it] !in selected
          }
-@@ -347,11 +397,27 @@
+@@ -344,15 +380,6 @@
+             !ranked[it].readingSkk && ranked[it].protectedPosition == null
+         }.take(outside.size).asReversed()
+         for ((from, to) in outside.zip(available)) java.util.Collections.swap(ranked, from, to)
+-    }
+-
+-    private fun estimatedKeys(reading: String, qwerty: Boolean): Int {
+-        if (!qwerty) return reading.codePointCount(0, reading.length)
+-        return reading.indices.sumOf { index ->
+-            val char = reading[index]
+-            val contracted = char in "ゃゅょぁぃぅぇぉ" && index > 0 && reading[index - 1] !in "あいうえおんっ"
+-            if (contracted || char in "あいうえおんっー") 1 else 2
+-        }
+     }
+
+     private fun matchingWords(prefix: String): List<Int> {
+@@ -369,6 +396,19 @@
      }
 
      companion object {
-+        // 設定の切り替えと配列ごとの計測は、一つのリプレイ JVM 内で直列に行います。
++        // 設定は一つのリプレイ JVM 内で試行ごとに切り替えます。
 +        private val experimentBase by lazy(::load)
 +        @Volatile var experimentRanker: ScreenPredictionRanker? = null
 +            private set
-+        @Volatile private var experimentQwerty = false
 +
 +        @JvmStatic
 +        fun loadExperiment(config: File?): ScreenPredictionRanker {
@@ -304,64 +327,9 @@
 +                .also { experimentRanker = it }
 +        }
 +
-+        @JvmStatic
-+        fun setExperimentQwerty(qwerty: Boolean) {
-+            experimentQwerty = qwerty
-+        }
-+
          private const val ASSET = "/se/haya/skk/core/prediction/screen-v1.tsv.gz"
          private const val FIRST_PAGE_SIZE = 4
--        private const val MAX_WORDS = 13_032
--        private const val MAX_CONTEXTS = 20_000
--        private const val MAX_TRANSITIONS = 12
          private val kinds = setOf("kanji", "hira", "kata", "particle", "aux", "conjunction", "punct", "chunk")
-         private val termOrder = compareBy<HistoryTerm, String>(CODE_POINT_ORDER) { it.reading }
-             .thenBy(CODE_POINT_ORDER) { it.surface }
-@@ -370,12 +436,11 @@
-             val ids = HashMap<HistoryTerm, Int>()
-             val contexts = HashMap<String, IntArray>()
-             var key = ""
--            val row = IntArray(MAX_TRANSITIONS * 2)
--            var size = 0
-+            val row = ArrayList<Int>()
-             fun finishContext() {
--                if (size == 0) return
--                checkAsset(contexts.size < MAX_CONTEXTS && contexts.put(key, row.copyOf(size)) == null)
--                size = 0
-+                if (row.isEmpty()) return
-+                checkAsset(contexts.put(key, row.toIntArray()) == null)
-+                row.clear()
-             }
-             GZIPInputStream(source).bufferedReader(Charsets.UTF_8).use { reader ->
-                 checkAsset(reader.readLine() == "screen-prediction\t1")
-@@ -386,10 +451,10 @@
-                     val fields = line.split('\t')
-                     when (fields.first()) {
-                         "L" -> {
--                            checkAsset(fields.size == 6 && words.size < MAX_WORDS && key.isEmpty())
-+                            checkAsset(fields.size == 6 && key.isEmpty())
-                             val term = HistoryTerm(fields[1], fields[2])
-                             checkAsset(fields[3] in kinds &&
-                                 (words.isEmpty() || termOrder.compare(words.last().term, term) < 0))
-                             val chunk = fields[3] == "chunk"
--                            if (chunk) checkAsset(term.reading == term.surface && term.reading.length in 2..6 &&
-+                            if (chunk) checkAsset(term.reading == term.surface && term.reading.isNotEmpty() &&
-                                 term.reading.all { it in 'ぁ'..'ゖ' })
-@@ -402,10 +467,11 @@
-                                 finishContext()
-                                 key = fields[1]
-                             }
--                            checkAsset(size < row.size && (key.startsWith("a:") || key.startsWith("s:")))
--                            row[size++] = ids[HistoryTerm(fields[2], fields[3])]
-+                            checkAsset(key.startsWith("a:") || key.startsWith("s:"))
-+                            val target = ids[HistoryTerm(fields[2], fields[3])]
-                                 ?: throw IOException("画面予測の遷移先が語彙にありません")
--                            row[size++] = count(fields[4])
-+                            row.add(target)
-+                            row.add(count(fields[4]))
-                         }
-                         else -> checkAsset(false)
-                     }
 --- a/core/src/test/kotlin/se/haya/skk/core/ScreenPredictionRankerTest.kt
 +++ b/core/src/test/kotlin/se/haya/skk/core/ScreenPredictionRankerTest.kt
 @@ -18,6 +18,18 @@
@@ -380,6 +348,6 @@
 +        assertEquals(listOf("亜", "阿"), model.rank(withoutContext).items.map { it.surface })
 +    }
 +
-     @Test fun `追記だけが参照する接尾辞の履歴で既存の補完順を変えない`() {
+     @Test fun `配列を切り替えると同じ読みでも推定キー数に応じて候補順が変わる`() {
          val model = model(
-             "L\tか\t仮\tkanji\t1\t0",
+             "L\tあいう\tあいう\thira\t8\t0",
